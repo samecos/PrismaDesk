@@ -265,6 +265,9 @@ pub struct LocalMonitorRect {
     pub work_bottom: i32,
     /// Whether Windows reports this monitor as the primary monitor.
     pub is_primary: bool,
+    /// Original OS monitor index matching `winit`'s `available_monitors()` order (used on macOS
+    /// for `ViewportCommand::SetMonitor`).
+    pub os_monitor_index: Option<usize>,
 }
 
 impl LocalMonitorRect {
@@ -3005,6 +3008,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     work_right: info.rcWork.right,
                     work_bottom: info.rcWork.bottom,
                     is_primary: (info.dwFlags & 1) != 0,
+                    os_monitor_index: None,
                 });
             }
             BOOL(1)
@@ -4125,6 +4129,7 @@ pub fn synthetic_monitor() -> LocalMonitorRect {
         work_right: 1920,
         work_bottom: 1040,
         is_primary: true,
+        os_monitor_index: None,
     }
 }
 
@@ -4233,34 +4238,50 @@ fn windows_invalidated_by_sync(
     invalidated
 }
 
-/// Builds a [`LocalMonitorRect`] from macOS CoreGraphics bounds (logical points) and backing
-/// pixel dimensions.
+/// Builds a [`LocalMonitorRect`] from macOS CoreGraphics bounds (logical points) and explicit
+/// non-overlapping desktop pixel origin `(pixel_left, pixel_top)` computed by
+/// [`crate::local_displays::compute_pixel_desktop_positions`].
 ///
-/// `left/top/right/bottom` carry `(origin_x, origin_y, origin_x + pixel_width, origin_y + pixel_height)`
+/// `left/top/right/bottom` carry `(pixel_left, pixel_top, pixel_left + pixel_width, pixel_top + pixel_height)`
 /// so `display_switch::satellite_monitor_slots` matches `DisplayMappingReport::entries[].requested`
 /// one-to-one, while `work_left/work_top/work_right/work_bottom` carry CoreGraphics logical
 /// points (`CGDisplayBounds`) matching `winit`/`egui` `LogicalPosition` and `LogicalSize`.
-pub fn build_macos_monitor_rect(
+pub fn build_macos_monitor_rect_with_pixel_origin(
     bounds: &crate::local_displays::LocalDisplayBounds,
+    pixel_left: i32,
+    pixel_top: i32,
 ) -> LocalMonitorRect {
-    let left = bounds.origin_x.round() as i32;
-    let top = bounds.origin_y.round() as i32;
+    let work_left = bounds.origin_x.round() as i32;
+    let work_top = bounds.origin_y.round() as i32;
     let px_w = bounds.pixel_width.max(1) as i32;
     let px_h = bounds.pixel_height.max(1) as i32;
     let log_w = bounds.logical_width.round().max(1.0) as i32;
     let log_h = bounds.logical_height.round().max(1.0) as i32;
     LocalMonitorRect {
         device_id: u64::from(bounds.display_id),
-        left,
-        top,
-        right: left.saturating_add(px_w),
-        bottom: top.saturating_add(px_h),
-        work_left: left,
-        work_top: top,
-        work_right: left.saturating_add(log_w),
-        work_bottom: top.saturating_add(log_h),
+        left: pixel_left,
+        top: pixel_top,
+        right: pixel_left.saturating_add(px_w),
+        bottom: pixel_top.saturating_add(px_h),
+        work_left,
+        work_top,
+        work_right: work_left.saturating_add(log_w),
+        work_bottom: work_top.saturating_add(log_h),
         is_primary: bounds.is_primary,
+        os_monitor_index: Some(bounds.os_monitor_index),
     }
+}
+
+/// Convenience wrapper for single-display tests using logical origin as pixel origin.
+#[cfg(test)]
+pub fn build_macos_monitor_rect(
+    bounds: &crate::local_displays::LocalDisplayBounds,
+) -> LocalMonitorRect {
+    build_macos_monitor_rect_with_pixel_origin(
+        bounds,
+        bounds.origin_x.round() as i32,
+        bounds.origin_y.round() as i32,
+    )
 }
 
 /// Cross-platform egui multi-viewport satellite window backend used on macOS and other
@@ -4268,6 +4289,15 @@ pub fn build_macos_monitor_rect(
 /// remote frames render with zero extra RGBA copies.
 pub(crate) mod viewport_backend {
     use super::*;
+
+    /// Queued fullscreen action sent to a viewport-backed satellite window.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum ViewportFullscreenAction {
+        /// Enter borderless/native fullscreen on the given `winit` monitor index (or current).
+        EnterOnMonitor(Option<usize>),
+        /// Exit fullscreen back to normal window geometry.
+        Exit,
+    }
 
     /// Immutable snapshot of one viewport-backed satellite window for one UI frame.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4290,8 +4320,8 @@ pub(crate) mod viewport_backend {
         pub fullscreen: bool,
         /// Whether this viewport should be visible.
         pub visible: bool,
-        /// Pending fullscreen command queued by `toggle_fullscreen`, if any.
-        pub pending_fullscreen_cmd: Option<bool>,
+        /// Pending fullscreen command queued by `toggle_fullscreen` or the staggered scheduler.
+        pub pending_fullscreen_action: Option<ViewportFullscreenAction>,
     }
 
     struct ViewportWindowEntry {
@@ -4301,7 +4331,8 @@ pub(crate) mod viewport_backend {
         lifecycle: u64,
         fullscreen: bool,
         visible: bool,
-        pending_fullscreen_cmd: Option<bool>,
+        pending_fullscreen_action: Option<ViewportFullscreenAction>,
+        pending_style_cmd: Option<(bool, bool, (f32, f32), (f32, f32))>,
         telemetry: SwapChainTelemetry,
         closed: bool,
     }
@@ -4464,6 +4495,7 @@ pub(crate) mod viewport_backend {
             let generation = self.allocate_generation();
             let lifecycle = self.allocate_lifecycle();
             let binding = (spec.track_id, spec.track_generation);
+            let _ = borderless_fullscreen;
             self.windows.insert(
                 display_id,
                 ViewportWindowEntry {
@@ -4471,13 +4503,16 @@ pub(crate) mod viewport_backend {
                     monitor,
                     generation,
                     lifecycle,
-                    fullscreen: borderless_fullscreen,
+                    // Start un-fullscreened so the staggered fullscreen sequencer can promote each
+                    // monitor cleanly via `SetMonitor` without concurrent Cocoa transitions.
+                    fullscreen: false,
                     visible: self.show_windows,
-                    pending_fullscreen_cmd: None,
+                    pending_fullscreen_action: None,
+                    pending_style_cmd: None,
                     telemetry: SwapChainTelemetry {
                         display_id,
                         generation,
-                        fullscreen: borderless_fullscreen,
+                        fullscreen: false,
                         ..Default::default()
                     },
                     closed: false,
@@ -4554,14 +4589,60 @@ pub(crate) mod viewport_backend {
                 let next_fs = !entry.fullscreen;
                 entry.fullscreen = next_fs;
                 entry.telemetry.fullscreen = next_fs;
-                entry.pending_fullscreen_cmd = Some(next_fs);
+                entry.pending_fullscreen_action = Some(if next_fs {
+                    ViewportFullscreenAction::EnterOnMonitor(entry.monitor.os_monitor_index)
+                } else {
+                    ViewportFullscreenAction::Exit
+                });
             }
         }
 
-        pub fn take_pending_fullscreen_cmd(&mut self, display_id: u32) -> Option<bool> {
+        pub fn request_fullscreen_action(
+            &mut self,
+            display_id: u32,
+            action: ViewportFullscreenAction,
+        ) {
+            if let Some(entry) = self.windows.get_mut(&display_id) {
+                entry.pending_fullscreen_action = Some(action);
+            }
+        }
+
+        pub fn set_window_fullscreen_state(&mut self, display_id: u32, fullscreen: bool) {
+            if let Some(entry) = self.windows.get_mut(&display_id) {
+                entry.fullscreen = fullscreen;
+                entry.telemetry.fullscreen = fullscreen;
+            }
+        }
+
+        pub fn take_pending_fullscreen_action(
+            &mut self,
+            display_id: u32,
+        ) -> Option<ViewportFullscreenAction> {
             self.windows
                 .get_mut(&display_id)
-                .and_then(|entry| entry.pending_fullscreen_cmd.take())
+                .and_then(|entry| entry.pending_fullscreen_action.take())
+        }
+
+        pub fn request_window_style(
+            &mut self,
+            display_id: u32,
+            decorations: bool,
+            resizable: bool,
+            pos: (f32, f32),
+            size: (f32, f32),
+        ) {
+            if let Some(entry) = self.windows.get_mut(&display_id) {
+                entry.pending_style_cmd = Some((decorations, resizable, pos, size));
+            }
+        }
+
+        pub fn take_pending_window_style(
+            &mut self,
+            display_id: u32,
+        ) -> Option<(bool, bool, (f32, f32), (f32, f32))> {
+            self.windows
+                .get_mut(&display_id)
+                .and_then(|entry| entry.pending_style_cmd.take())
         }
 
         pub fn set_visible(&mut self, display_id: u32, visible: bool) {
@@ -4655,7 +4736,7 @@ pub(crate) mod viewport_backend {
                     monitor: entry.monitor,
                     fullscreen: entry.fullscreen,
                     visible: entry.visible,
-                    pending_fullscreen_cmd: entry.pending_fullscreen_cmd,
+                    pending_fullscreen_action: entry.pending_fullscreen_action,
                 })
                 .collect();
             list.sort_by_key(|snap| snap.display_id);
@@ -4917,9 +4998,14 @@ impl SatelliteWindowManager {
         }
         #[cfg(target_os = "macos")]
         {
-            crate::local_displays::enumerate_macos_display_bounds()
+            let bounds = crate::local_displays::enumerate_macos_display_bounds();
+            let pixel_positions = crate::local_displays::compute_pixel_desktop_positions(&bounds);
+            bounds
                 .iter()
-                .map(build_macos_monitor_rect)
+                .zip(pixel_positions)
+                .map(|(b, (px_left, px_top))| {
+                    build_macos_monitor_rect_with_pixel_origin(b, px_left, px_top)
+                })
                 .collect()
         }
         #[cfg(not(any(windows, target_os = "macos")))]
@@ -5158,8 +5244,11 @@ impl SatelliteWindowManager {
         }
     }
 
-    /// Consumes a queued fullscreen command for a viewport-backed satellite window.
-    pub fn take_pending_fullscreen_cmd(&mut self, display_id: u32) -> Option<bool> {
+    /// Consumes a queued fullscreen action for a viewport-backed satellite window.
+    pub fn take_pending_fullscreen_action(
+        &mut self,
+        display_id: u32,
+    ) -> Option<viewport_backend::ViewportFullscreenAction> {
         #[cfg(windows)]
         {
             let _ = display_id;
@@ -5167,7 +5256,71 @@ impl SatelliteWindowManager {
         }
         #[cfg(not(windows))]
         {
-            self.inner.take_pending_fullscreen_cmd(display_id)
+            self.inner.take_pending_fullscreen_action(display_id)
+        }
+    }
+
+    /// Queues an explicit fullscreen transition action for a viewport-backed satellite window.
+    pub fn request_fullscreen_action(
+        &mut self,
+        display_id: u32,
+        action: viewport_backend::ViewportFullscreenAction,
+    ) {
+        #[cfg(windows)]
+        {
+            let _ = (display_id, action);
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner.request_fullscreen_action(display_id, action);
+        }
+    }
+
+    /// Queues a window chrome/geometry update for a viewport-backed satellite window.
+    pub fn request_window_style(
+        &mut self,
+        display_id: u32,
+        decorations: bool,
+        resizable: bool,
+        pos: (f32, f32),
+        size: (f32, f32),
+    ) {
+        #[cfg(windows)]
+        {
+            let _ = (display_id, decorations, resizable, pos, size);
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner
+                .request_window_style(display_id, decorations, resizable, pos, size);
+        }
+    }
+
+    /// Consumes a queued window chrome/geometry update for a viewport-backed satellite window.
+    pub fn take_pending_window_style(
+        &mut self,
+        display_id: u32,
+    ) -> Option<(bool, bool, (f32, f32), (f32, f32))> {
+        #[cfg(windows)]
+        {
+            let _ = display_id;
+            None
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner.take_pending_window_style(display_id)
+        }
+    }
+
+    /// Mirrors the OS-reported fullscreen flag back into a viewport-backed satellite window.
+    pub fn set_window_fullscreen_state(&mut self, display_id: u32, fullscreen: bool) {
+        #[cfg(windows)]
+        {
+            let _ = (display_id, fullscreen);
+        }
+        #[cfg(not(windows))]
+        {
+            self.inner.set_window_fullscreen_state(display_id, fullscreen);
         }
     }
 
@@ -5396,6 +5549,7 @@ mod tests {
             work_right: (index as i32 + 1) * 1920,
             work_bottom: 1040,
             is_primary: index == 0,
+            os_monitor_index: None,
         };
         let requested = [monitor(0), monitor(1), monitor(0)];
         let err = sync_topology_windows(&mut backend, &displays, &requested).unwrap_err();
@@ -5504,6 +5658,7 @@ mod tests {
             work_right: 1920,
             work_bottom: 1040,
             is_primary: true,
+            os_monitor_index: None,
         };
         let displays = vec![descriptor(10), descriptor(20), descriptor(30)];
         let requested = [monitor, monitor, monitor];
@@ -5622,6 +5777,7 @@ mod tests {
             work_right: 1920,
             work_bottom: 1040,
             is_primary: true,
+            os_monitor_index: None,
         };
         let displays = vec![descriptor(10), descriptor(20)];
         let requested = [monitor, monitor];
@@ -5870,6 +6026,7 @@ mod tests {
             work_right: left + width as i32,
             work_bottom: height as i32 - 40,
             is_primary: left == 0,
+            os_monitor_index: None,
         };
         let displays = vec![descriptor(102), descriptor(101), descriptor(103)];
         let monitors = vec![monitor(11, -1920, 1920, 1080), monitor(22, 0, 2560, 1440)];
@@ -5970,6 +6127,7 @@ mod tests {
             work_right: left + 1920,
             work_bottom: top + 1040,
             is_primary: false,
+            os_monitor_index: None,
         };
         let m0 = monitor(1, 0, 0);
         let m1 = monitor(2, 1920, 0);
@@ -6793,37 +6951,55 @@ mod tests {
         use crate::local_displays::LocalDisplayBounds;
         use prismadesk_proto::{ClientMonitorSpec, DisplayMappingEntry, DisplayMappingStatus};
 
-        let left = build_macos_monitor_rect(&LocalDisplayBounds {
-            display_id: 2,
-            origin_x: -1920.0,
-            origin_y: 0.0,
-            logical_width: 1920.0,
-            logical_height: 1080.0,
-            pixel_width: 1920,
-            pixel_height: 1080,
-            is_primary: false,
-        });
-        let center = build_macos_monitor_rect(&LocalDisplayBounds {
-            display_id: 1,
-            origin_x: 0.0,
-            origin_y: 0.0,
-            logical_width: 1512.0,
-            logical_height: 982.0,
-            pixel_width: 3024,
-            pixel_height: 1964,
-            is_primary: true,
-        });
-        let right = build_macos_monitor_rect(&LocalDisplayBounds {
-            display_id: 3,
-            origin_x: 1512.0,
-            origin_y: 0.0,
-            logical_width: 1920.0,
-            logical_height: 1080.0,
-            pixel_width: 3840,
-            pixel_height: 2160,
-            is_primary: false,
-        });
+        let left = build_macos_monitor_rect_with_pixel_origin(
+            &LocalDisplayBounds {
+                display_id: 2,
+                origin_x: -1920.0,
+                origin_y: 0.0,
+                logical_width: 1920.0,
+                logical_height: 1080.0,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                is_primary: false,
+                os_monitor_index: 1,
+            },
+            -1920,
+            0,
+        );
+        let center = build_macos_monitor_rect_with_pixel_origin(
+            &LocalDisplayBounds {
+                display_id: 1,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                logical_width: 1512.0,
+                logical_height: 982.0,
+                pixel_width: 3024,
+                pixel_height: 1964,
+                is_primary: true,
+                os_monitor_index: 0,
+            },
+            0,
+            0,
+        );
+        let right = build_macos_monitor_rect_with_pixel_origin(
+            &LocalDisplayBounds {
+                display_id: 3,
+                origin_x: 1512.0,
+                origin_y: 0.0,
+                logical_width: 1920.0,
+                logical_height: 1080.0,
+                pixel_width: 3840,
+                pixel_height: 2160,
+                is_primary: false,
+                os_monitor_index: 2,
+            },
+            3024,
+            0,
+        );
         assert_eq!((center.left, center.top, center.width(), center.height()), (0, 0, 3024, 1964));
+        assert_eq!(center.os_monitor_index, Some(0));
+        assert_eq!(right.left, 3024);
+        assert_eq!(right.os_monitor_index, Some(2));
         assert_eq!(
             (
                 center.work_left,
@@ -6878,7 +7054,7 @@ mod tests {
                     display_index: 2,
                     requested: ClientMonitorSpec {
                         display_index: 2,
-                        desktop_x: 1512,
+                        desktop_x: 3024,
                         desktop_y: 0,
                         width: 3840,
                         height: 2160,
@@ -6914,6 +7090,7 @@ mod tests {
                 work_right: 1920,
                 work_bottom: 1080,
                 is_primary: true,
+                os_monitor_index: Some(0),
             },
             LocalMonitorRect {
                 device_id: 2,
@@ -6926,6 +7103,7 @@ mod tests {
                 work_right: 3840,
                 work_bottom: 1080,
                 is_primary: false,
+                os_monitor_index: Some(1),
             },
             LocalMonitorRect {
                 device_id: 3,
@@ -6938,6 +7116,7 @@ mod tests {
                 work_right: 0,
                 work_bottom: 1080,
                 is_primary: false,
+                os_monitor_index: Some(2),
             },
         ];
         mgr.set_monitors_override(monitors);
@@ -6970,9 +7149,14 @@ mod tests {
         assert_eq!(telem.last_capture_pts_us, 500);
 
         mgr.toggle_fullscreen(0);
-        assert_eq!(mgr.take_pending_fullscreen_cmd(0), Some(true));
-        assert_eq!(mgr.take_pending_fullscreen_cmd(0), None);
+        assert_eq!(
+            mgr.take_pending_fullscreen_action(0),
+            Some(viewport_backend::ViewportFullscreenAction::EnterOnMonitor(Some(0)))
+        );
+        assert_eq!(mgr.take_pending_fullscreen_action(0), None);
         assert!(mgr.telemetry(0).unwrap().fullscreen);
+        mgr.set_window_fullscreen_state(0, false);
+        assert!(!mgr.telemetry(0).unwrap().fullscreen);
 
         mgr.close_window(100);
         assert_eq!(mgr.active_display_ids(), vec![0, 101]);
@@ -6995,6 +7179,7 @@ mod tests {
             work_right: 1920,
             work_bottom: 1080,
             is_primary: true,
+            os_monitor_index: Some(0),
         };
         let mon_b = LocalMonitorRect {
             left: 1920,

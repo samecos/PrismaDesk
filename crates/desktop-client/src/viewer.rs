@@ -2836,6 +2836,7 @@ mod tests {
             work_right: left + 1920,
             work_bottom: top + 1040,
             is_primary: left == 0,
+            os_monitor_index: None,
         };
         let report = |request_id: u64| DisplayMappingReport {
             request_id,
@@ -2998,6 +2999,7 @@ mod tests {
             work_right: right,
             work_bottom,
             is_primary: left == 0,
+            os_monitor_index: None,
         };
         let report = |request_id: u64| DisplayMappingReport {
             request_id,

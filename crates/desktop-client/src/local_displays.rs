@@ -62,6 +62,264 @@ pub struct LocalDisplayBounds {
     pub pixel_height: u32,
     /// Whether this display is `CGMainDisplayID`.
     pub is_primary: bool,
+    /// Original index returned by `CGGetActiveDisplayList`, matching `winit`'s monitor ordering
+    /// for `ViewportCommand::SetMonitor`.
+    pub os_monitor_index: usize,
+}
+
+/// Computes non-overlapping desktop pixel coordinates `(desktop_x, desktop_y)` from macOS
+/// CoreGraphics logical bounds and backing pixel dimensions.
+///
+/// The primary display (or index 0 when none is marked primary) is anchored at `(0, 0)`.
+/// Edge-adjacent monitors snap flush in pixel space while preserving top/bottom/left/right
+/// alignment; isolated or overlapping monitors are pushed apart until no two rectangles intersect.
+#[allow(dead_code)]
+pub fn compute_pixel_desktop_positions(bounds: &[LocalDisplayBounds]) -> Vec<(i32, i32)> {
+    const EDGE_TOLERANCE_PT: f64 = 2.0;
+
+    fn ranges_overlap(a0: f64, a1: f64, b0: f64, b1: f64) -> bool {
+        a0.max(b0) < a1.min(b1)
+    }
+
+    fn align_axis(
+        a_log_start: f64,
+        a_log_len: f64,
+        a_px_start: i32,
+        a_px_len: u32,
+        b_log_start: f64,
+        b_log_len: f64,
+        b_px_len: u32,
+    ) -> i32 {
+        let a_log_end = a_log_start + a_log_len;
+        let b_log_end = b_log_start + b_log_len;
+        if (b_log_start - a_log_start).abs() <= EDGE_TOLERANCE_PT {
+            a_px_start
+        } else if (b_log_end - a_log_end).abs() <= EDGE_TOLERANCE_PT {
+            a_px_start
+                .saturating_add(a_px_len as i32)
+                .saturating_sub(b_px_len as i32)
+        } else {
+            let scale = if a_log_len.abs() > f64::EPSILON {
+                f64::from(a_px_len) / a_log_len
+            } else {
+                1.0
+            };
+            a_px_start.saturating_add(((b_log_start - a_log_start) * scale).round() as i32)
+        }
+    }
+
+    fn rects_intersect(ax: i32, ay: i32, aw: u32, ah: u32, bx: i32, by: i32, bw: u32, bh: u32) -> bool {
+        let ax2 = i64::from(ax) + i64::from(aw.max(1));
+        let ay2 = i64::from(ay) + i64::from(ah.max(1));
+        let bx2 = i64::from(bx) + i64::from(bw.max(1));
+        let by2 = i64::from(by) + i64::from(bh.max(1));
+        i64::from(ax) < bx2 && i64::from(bx) < ax2 && i64::from(ay) < by2 && i64::from(by) < ay2
+    }
+
+    let n = bounds.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let anchor_idx = bounds.iter().position(|b| b.is_primary).unwrap_or(0);
+    let mut placed: Vec<Option<(i32, i32)>> = vec![None; n];
+    placed[anchor_idx] = Some((0, 0));
+    let mut remaining = n - 1;
+
+    while remaining > 0 {
+        let mut snapped: Option<(usize, (i32, i32))> = None;
+        'outer: for (i, b) in bounds.iter().enumerate() {
+            if placed[i].is_some() {
+                continue;
+            }
+            for (j, a) in bounds.iter().enumerate() {
+                let Some((ax, ay)) = placed[j] else {
+                    continue;
+                };
+                let y_overlap = ranges_overlap(
+                    a.origin_y,
+                    a.origin_y + a.logical_height,
+                    b.origin_y,
+                    b.origin_y + b.logical_height,
+                );
+                let x_overlap = ranges_overlap(
+                    a.origin_x,
+                    a.origin_x + a.logical_width,
+                    b.origin_x,
+                    b.origin_x + b.logical_width,
+                );
+                if y_overlap && (b.origin_x - (a.origin_x + a.logical_width)).abs() <= EDGE_TOLERANCE_PT {
+                    let px_x = ax.saturating_add(a.pixel_width.max(1) as i32);
+                    let px_y = align_axis(
+                        a.origin_y,
+                        a.logical_height,
+                        ay,
+                        a.pixel_height.max(1),
+                        b.origin_y,
+                        b.logical_height,
+                        b.pixel_height.max(1),
+                    );
+                    snapped = Some((i, (px_x, px_y)));
+                    break 'outer;
+                }
+                if y_overlap && ((b.origin_x + b.logical_width) - a.origin_x).abs() <= EDGE_TOLERANCE_PT {
+                    let px_x = ax.saturating_sub(b.pixel_width.max(1) as i32);
+                    let px_y = align_axis(
+                        a.origin_y,
+                        a.logical_height,
+                        ay,
+                        a.pixel_height.max(1),
+                        b.origin_y,
+                        b.logical_height,
+                        b.pixel_height.max(1),
+                    );
+                    snapped = Some((i, (px_x, px_y)));
+                    break 'outer;
+                }
+                if x_overlap && (b.origin_y - (a.origin_y + a.logical_height)).abs() <= EDGE_TOLERANCE_PT {
+                    let px_y = ay.saturating_add(a.pixel_height.max(1) as i32);
+                    let px_x = align_axis(
+                        a.origin_x,
+                        a.logical_width,
+                        ax,
+                        a.pixel_width.max(1),
+                        b.origin_x,
+                        b.logical_width,
+                        b.pixel_width.max(1),
+                    );
+                    snapped = Some((i, (px_x, px_y)));
+                    break 'outer;
+                }
+                if x_overlap && ((b.origin_y + b.logical_height) - a.origin_y).abs() <= EDGE_TOLERANCE_PT {
+                    let px_y = ay.saturating_sub(b.pixel_height.max(1) as i32);
+                    let px_x = align_axis(
+                        a.origin_x,
+                        a.logical_width,
+                        ax,
+                        a.pixel_width.max(1),
+                        b.origin_x,
+                        b.logical_width,
+                        b.pixel_width.max(1),
+                    );
+                    snapped = Some((i, (px_x, px_y)));
+                    break 'outer;
+                }
+            }
+        }
+
+        if let Some((idx, pos)) = snapped {
+            placed[idx] = Some(pos);
+            remaining -= 1;
+            continue;
+        }
+
+        // Isolated monitor: attach flush to the anchor along the dominant relative direction.
+        let a = &bounds[anchor_idx];
+        let a_cx = a.origin_x + a.logical_width * 0.5;
+        let a_cy = a.origin_y + a.logical_height * 0.5;
+        let next_idx = bounds
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| placed[*i].is_none())
+            .min_by(|(_, left), (_, right)| {
+                let l_dx = left.origin_x + left.logical_width * 0.5 - a_cx;
+                let l_dy = left.origin_y + left.logical_height * 0.5 - a_cy;
+                let r_dx = right.origin_x + right.logical_width * 0.5 - a_cx;
+                let r_dy = right.origin_y + right.logical_height * 0.5 - a_cy;
+                (l_dx * l_dx + l_dy * l_dy)
+                    .partial_cmp(&(r_dx * r_dx + r_dy * r_dy))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .map(|(i, _)| i)
+            .expect("remaining > 0 guarantees an unplaced monitor");
+        let b = &bounds[next_idx];
+        let dx = (b.origin_x + b.logical_width * 0.5) - a_cx;
+        let dy = (b.origin_y + b.logical_height * 0.5) - a_cy;
+        let norm_x = (dx / a.logical_width.max(1.0)).abs();
+        let norm_y = (dy / a.logical_height.max(1.0)).abs();
+        let pos = if norm_x >= norm_y {
+            let px_x = if dx >= 0.0 {
+                a.pixel_width.max(1) as i32
+            } else {
+                -(b.pixel_width.max(1) as i32)
+            };
+            let px_y = align_axis(
+                a.origin_y,
+                a.logical_height,
+                0,
+                a.pixel_height.max(1),
+                b.origin_y,
+                b.logical_height,
+                b.pixel_height.max(1),
+            );
+            (px_x, px_y)
+        } else {
+            let px_y = if dy >= 0.0 {
+                a.pixel_height.max(1) as i32
+            } else {
+                -(b.pixel_height.max(1) as i32)
+            };
+            let px_x = align_axis(
+                a.origin_x,
+                a.logical_width,
+                0,
+                a.pixel_width.max(1),
+                b.origin_x,
+                b.logical_width,
+                b.pixel_width.max(1),
+            );
+            (px_x, px_y)
+        };
+        placed[next_idx] = Some(pos);
+        remaining -= 1;
+    }
+
+    let mut positions: Vec<(i32, i32)> = placed.into_iter().map(|p| p.unwrap_or((0, 0))).collect();
+    let max_rounds = n.saturating_mul(4).max(1);
+    for _ in 0..max_rounds {
+        let mut moved = false;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let (ax, ay) = positions[i];
+                let (bx, by) = positions[j];
+                let aw = bounds[i].pixel_width.max(1);
+                let ah = bounds[i].pixel_height.max(1);
+                let bw = bounds[j].pixel_width.max(1);
+                let bh = bounds[j].pixel_height.max(1);
+                if !rects_intersect(ax, ay, aw, ah, bx, by, bw, bh) {
+                    continue;
+                }
+                let (fixed, mover) = if j == anchor_idx { (j, i) } else { (i, j) };
+                let (fx, fy) = positions[fixed];
+                let fw = bounds[fixed].pixel_width.max(1);
+                let fh = bounds[fixed].pixel_height.max(1);
+                let mw = bounds[mover].pixel_width.max(1);
+                let mh = bounds[mover].pixel_height.max(1);
+                let dx = (bounds[mover].origin_x + bounds[mover].logical_width * 0.5)
+                    - (bounds[fixed].origin_x + bounds[fixed].logical_width * 0.5);
+                let dy = (bounds[mover].origin_y + bounds[mover].logical_height * 0.5)
+                    - (bounds[fixed].origin_y + bounds[fixed].logical_height * 0.5);
+                let new_pos = if dx.abs() >= dy.abs() {
+                    if dx < 0.0 {
+                        (fx.saturating_sub(mw as i32), positions[mover].1)
+                    } else {
+                        (fx.saturating_add(fw as i32), positions[mover].1)
+                    }
+                } else if dy < 0.0 {
+                    (positions[mover].0, fy.saturating_sub(mh as i32))
+                } else {
+                    (positions[mover].0, fy.saturating_add(fh as i32))
+                };
+                if positions[mover] != new_pos {
+                    positions[mover] = new_pos;
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    positions
 }
 
 /// Enumerates active macOS display bounds (logical points + backing pixels), ordered by
@@ -321,7 +579,7 @@ mod imp {
         display_ids.truncate((returned_count as usize).min(display_ids.len()));
         let main_display = CGMainDisplayID();
         let mut out = Vec::with_capacity(display_ids.len());
-        for display_id in display_ids {
+        for (os_monitor_index, display_id) in display_ids.into_iter().enumerate() {
             let bounds = CGDisplayBounds(display_id);
             let mode = CGDisplayCopyDisplayMode(display_id);
             let mode_px_w = mode
@@ -361,6 +619,7 @@ mod imp {
                 pixel_width,
                 pixel_height,
                 is_primary: display_id == main_display,
+                os_monitor_index,
             });
         }
         out.sort_by_key(|b| {
@@ -405,10 +664,32 @@ mod imp {
         display_ids.truncate(returned_count as usize);
 
         let main_display = CGMainDisplayID();
-        let displays = display_ids
+        let queried = display_ids
             .into_iter()
-            .map(|display_id| query_display(display_id, main_display))
+            .enumerate()
+            .map(|(os_monitor_index, display_id)| {
+                query_display_with_bounds(display_id, main_display, os_monitor_index)
+            })
             .collect::<Result<Vec<_>, _>>()?;
+        let bounds_list: Vec<LocalDisplayBounds> = queried
+            .iter()
+            .map(|(bounds, _, _)| bounds.clone())
+            .collect();
+        let pixel_positions = super::compute_pixel_desktop_positions(&bounds_list);
+        let displays = queried
+            .into_iter()
+            .zip(pixel_positions)
+            .map(|((bounds, refresh_hz, dpi_scale_percent), (desktop_x, desktop_y))| LocalDisplay {
+                display_index: 0,
+                desktop_x,
+                desktop_y,
+                width: bounds.pixel_width,
+                height: bounds.pixel_height,
+                refresh_hz,
+                dpi_scale_percent,
+                is_primary: bounds.is_primary,
+            })
+            .collect::<Vec<_>>();
         normalize_displays(displays)
     }
 
@@ -432,7 +713,11 @@ mod imp {
     ///
     /// Returns an error when the display has no current mode, reports a non-finite, non-positive
     /// or out-of-range refresh rate, or reports a zero or oversized pixel dimension.
-    fn query_display(display_id: u32, main_display: u32) -> Result<LocalDisplay, String> {
+    fn query_display_with_bounds(
+        display_id: u32,
+        main_display: u32,
+        os_monitor_index: usize,
+    ) -> Result<(LocalDisplayBounds, u16, u16), String> {
         let bounds = CGDisplayBounds(display_id);
         let mode = CGDisplayCopyDisplayMode(display_id).ok_or_else(|| {
             format!("CGDisplayCopyDisplayMode returned no current mode for display {display_id}")
@@ -496,16 +781,21 @@ mod imp {
             100
         };
 
-        Ok(LocalDisplay {
-            display_index: 0,
-            desktop_x: bounds.origin.x.round() as i32,
-            desktop_y: bounds.origin.y.round() as i32,
-            width,
-            height,
+        Ok((
+            LocalDisplayBounds {
+                display_id,
+                origin_x: bounds.origin.x,
+                origin_y: bounds.origin.y,
+                logical_width: bounds.size.width.max(1.0),
+                logical_height: bounds.size.height.max(1.0),
+                pixel_width: width,
+                pixel_height: height,
+                is_primary: display_id == main_display,
+                os_monitor_index,
+            },
             refresh_hz,
             dpi_scale_percent,
-            is_primary: display_id == main_display,
-        })
+        ))
     }
 
     /// Converts a pixel dimension to `u32`, rejecting zero and values that do not fit.
@@ -625,5 +915,92 @@ mod tests {
         assert_eq!((normalized[8].width, normalized[8].height), (1537, 865));
         assert_eq!(normalized[5].refresh_hz, 59);
         assert_eq!(normalized[5].dpi_scale_percent, 133);
+    }
+
+    fn test_bounds(
+        display_id: u32,
+        origin_x: f64,
+        origin_y: f64,
+        logical_width: f64,
+        logical_height: f64,
+        pixel_width: u32,
+        pixel_height: u32,
+        is_primary: bool,
+        os_monitor_index: usize,
+    ) -> super::LocalDisplayBounds {
+        super::LocalDisplayBounds {
+            display_id,
+            origin_x,
+            origin_y,
+            logical_width,
+            logical_height,
+            pixel_width,
+            pixel_height,
+            is_primary,
+            os_monitor_index,
+        }
+    }
+
+    fn assert_no_pixel_overlap(bounds: &[super::LocalDisplayBounds], pos: &[(i32, i32)]) {
+        for i in 0..bounds.len() {
+            for j in (i + 1)..bounds.len() {
+                let ax1 = i64::from(pos[i].0);
+                let ay1 = i64::from(pos[i].1);
+                let ax2 = ax1 + i64::from(bounds[i].pixel_width);
+                let ay2 = ay1 + i64::from(bounds[i].pixel_height);
+                let bx1 = i64::from(pos[j].0);
+                let by1 = i64::from(pos[j].1);
+                let bx2 = bx1 + i64::from(bounds[j].pixel_width);
+                let by2 = by1 + i64::from(bounds[j].pixel_height);
+                let intersects = ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2;
+                assert!(
+                    !intersects,
+                    "display {i} ({ax1},{ay1})-({ax2},{ay2}) overlaps display {j} ({bx1},{by1})-({bx2},{by2})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pixel_desktop_positions_dual_retina_side_by_side() {
+        let bounds = vec![
+            test_bounds(1, 0.0, 0.0, 1512.0, 982.0, 3024, 1964, true, 0),
+            test_bounds(2, 1512.0, 0.0, 1920.0, 1080.0, 3840, 2160, false, 1),
+        ];
+        let pos = super::compute_pixel_desktop_positions(&bounds);
+        assert_eq!(pos, vec![(0, 0), (3024, 0)]);
+        assert_no_pixel_overlap(&bounds, &pos);
+    }
+
+    #[test]
+    fn pixel_desktop_positions_triple_mixed_dpi_with_negative_left() {
+        let bounds = vec![
+            test_bounds(10, -1920.0, 0.0, 1920.0, 1080.0, 1920, 1080, false, 1),
+            test_bounds(20, 0.0, 0.0, 1512.0, 982.0, 3024, 1964, true, 0),
+            test_bounds(30, 1512.0, 0.0, 1920.0, 1080.0, 3840, 2160, false, 2),
+        ];
+        let pos = super::compute_pixel_desktop_positions(&bounds);
+        assert_eq!(pos, vec![(-1920, 0), (0, 0), (3024, 0)]);
+        assert_no_pixel_overlap(&bounds, &pos);
+    }
+
+    #[test]
+    fn pixel_desktop_positions_vertical_stack_and_isolated_non_adjacent() {
+        let vertical = vec![
+            test_bounds(1, 0.0, 0.0, 1920.0, 1080.0, 3840, 2160, true, 0),
+            test_bounds(2, 0.0, -1080.0, 1920.0, 1080.0, 1920, 1080, false, 1),
+        ];
+        let vpos = super::compute_pixel_desktop_positions(&vertical);
+        assert_eq!(vpos, vec![(0, 0), (0, -1080)]);
+        assert_no_pixel_overlap(&vertical, &vpos);
+
+        let isolated = vec![
+            test_bounds(1, 0.0, 0.0, 1512.0, 982.0, 3024, 1964, true, 0),
+            test_bounds(2, 1800.0, 0.0, 1920.0, 1080.0, 3840, 2160, false, 1),
+            test_bounds(3, 1900.0, 0.0, 1920.0, 1080.0, 1920, 1080, false, 2),
+        ];
+        let ipos = super::compute_pixel_desktop_positions(&isolated);
+        assert_eq!(ipos[0], (0, 0));
+        assert_no_pixel_overlap(&isolated, &ipos);
     }
 }

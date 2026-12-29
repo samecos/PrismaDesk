@@ -21,7 +21,7 @@
 //! Windows service integration and the Windows clipboard manager are `#[cfg(windows)]`, while
 //! CJK font lookup and clipboard fallbacks differ per OS.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
@@ -49,7 +49,8 @@ use crate::clipboard_dispatch::{
 };
 use crate::config::{
     self, AppConfig, MAX_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_FPS, MIN_SUPPORTED_BITRATE_KBPS,
-    MIN_SUPPORTED_FPS, ManualPeer, RoleMode, ServerSettings, generate_random_password,
+    MIN_SUPPORTED_FPS, ManualPeer, ProjectionDisplayMode, RoleMode, ServerSettings,
+    generate_random_password,
 };
 use crate::decode::{FrameSlot, RgbaFrameSink, find_ffmpeg};
 use crate::discovery::{Beacon, DiscoveredPeer, Discovery};
@@ -60,10 +61,13 @@ use crate::input_target::{
     FocusOwner, InputRoute, InputTargetState, ReleaseTargets, SessionId, is_release_event,
     release_targets,
 };
+#[cfg(any(not(windows), test))]
+use crate::satellite_win::plan_satellite_monitors;
 use crate::satellite_win::{
-    SatelliteCursorBitmap, SatelliteCursorUpdate, SatelliteInputEvent, SatelliteWindowManager,
-    SequencedSatelliteEvent, SwapChainTelemetry, compute_aspect_viewport, drain_satellite_events,
-    viewport_backend::ViewportWindowSnapshot,
+    LocalMonitorRect, SatelliteCursorBitmap, SatelliteCursorUpdate, SatelliteInputEvent,
+    SatelliteWindowManager, SequencedSatelliteEvent, SwapChainTelemetry, compute_aspect_viewport,
+    drain_satellite_events,
+    viewport_backend::{ViewportFullscreenAction, ViewportWindowSnapshot},
 };
 use crate::viewer::connection_recovery::{
     ConnectionPhase, FailureClass, RecoveryAction, RecoveryState,
@@ -85,6 +89,156 @@ pub(crate) mod cursor_overlay;
 pub(crate) mod display_switch;
 
 use self::display_switch::DisplaySelection;
+
+/// Pure result of splitting a display list for 3-window-in-one projection (ROOT carries the
+/// primary monitor while secondary monitors get dedicated shared-texture viewports).
+#[cfg(any(not(windows), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ViewportProjectionPlan {
+    /// `(remote_display_id, assigned_local_monitor)` rendered directly in the ROOT window.
+    root: Option<(u32, LocalMonitorRect)>,
+    /// Remaining remote displays rendered in secondary egui viewport windows.
+    secondary_displays: Vec<DisplayDescriptor>,
+}
+
+/// Splits remote `displays` across the ROOT window (primary monitor) and secondary viewports so
+/// N physical monitors use exactly N projection windows with zero redundant console window.
+#[cfg(any(not(windows), test))]
+fn plan_viewport_projection(
+    displays: &[DisplayDescriptor],
+    local_monitors: &[LocalMonitorRect],
+    mapping_report: Option<&DisplayMappingReport>,
+) -> ViewportProjectionPlan {
+    if displays.is_empty() {
+        return ViewportProjectionPlan {
+            root: None,
+            secondary_displays: Vec::new(),
+        };
+    }
+    let planned = plan_satellite_monitors(displays, local_monitors, mapping_report);
+    let root_idx = planned
+        .iter()
+        .position(|monitor| monitor.is_primary)
+        .unwrap_or(0);
+    let root = Some((displays[root_idx].display_id, planned[root_idx]));
+    let secondary_displays = displays
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| *idx != root_idx)
+        .map(|(_, desc)| desc.clone())
+        .collect();
+    ViewportProjectionPlan {
+        root,
+        secondary_displays,
+    }
+}
+
+/// Target window promoted into native fullscreen by [`ProjectionFullscreenSequencer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FullscreenTarget {
+    /// Secondary viewport displaying `display_id` on `os_monitor_index`.
+    Secondary {
+        display_id: u32,
+        os_monitor_index: Option<usize>,
+    },
+    /// Root cockpit window displaying the primary remote monitor on `os_monitor_index`.
+    Root { os_monitor_index: Option<usize> },
+}
+
+/// Delay between sequential native fullscreen transitions to prevent concurrent Cocoa animations.
+const FULLSCREEN_STEP_DELAY: Duration = Duration::from_millis(120);
+/// Fallback timeout when the OS does not echo a fullscreen acknowledgement promptly.
+const FULLSCREEN_INFLIGHT_TIMEOUT: Duration = Duration::from_millis(700);
+
+/// Pure time-driven scheduler that staggers native fullscreen transitions one monitor at a time.
+#[derive(Debug)]
+struct ProjectionFullscreenSequencer {
+    queue: VecDeque<FullscreenTarget>,
+    in_flight: Option<(FullscreenTarget, Instant)>,
+    next_ready_at: Instant,
+}
+
+impl Default for ProjectionFullscreenSequencer {
+    fn default() -> Self {
+        Self {
+            queue: VecDeque::new(),
+            in_flight: None,
+            next_ready_at: Instant::now(),
+        }
+    }
+}
+
+impl ProjectionFullscreenSequencer {
+    /// Replaces any queued transitions with `secondaries` followed by `root`.
+    fn enqueue_session(
+        &mut self,
+        secondaries: Vec<(u32, Option<usize>)>,
+        root: Option<Option<usize>>,
+        now: Instant,
+    ) {
+        self.queue.clear();
+        self.in_flight = None;
+        for (display_id, os_monitor_index) in secondaries {
+            self.queue.push_back(FullscreenTarget::Secondary {
+                display_id,
+                os_monitor_index,
+            });
+        }
+        if let Some(os_monitor_index) = root {
+            self.queue
+                .push_back(FullscreenTarget::Root { os_monitor_index });
+        }
+        self.next_ready_at = now + FULLSCREEN_STEP_DELAY;
+    }
+
+    /// Cancels all pending and in-flight fullscreen transitions.
+    fn clear(&mut self) {
+        self.queue.clear();
+        self.in_flight = None;
+    }
+
+    /// Marks the currently in-flight secondary viewport as having entered native fullscreen.
+    fn notify_entered_secondary(&mut self, display_id: u32, now: Instant) {
+        if matches!(
+            self.in_flight,
+            Some((FullscreenTarget::Secondary { display_id: id, .. }, _)) if id == display_id
+        ) {
+            self.in_flight = None;
+            self.next_ready_at = now + FULLSCREEN_STEP_DELAY;
+        }
+    }
+
+    /// Marks the currently in-flight ROOT window as having entered native fullscreen.
+    fn notify_entered_root(&mut self, now: Instant) {
+        if matches!(self.in_flight, Some((FullscreenTarget::Root { .. }, _))) {
+            self.in_flight = None;
+            self.next_ready_at = now + FULLSCREEN_STEP_DELAY;
+        }
+    }
+
+    /// Advances the state machine and returns the next target ready to be dispatched, if any.
+    fn poll_next(&mut self, now: Instant) -> Option<FullscreenTarget> {
+        if let Some((_, started_at)) = self.in_flight {
+            if now.saturating_duration_since(started_at) >= FULLSCREEN_INFLIGHT_TIMEOUT {
+                self.in_flight = None;
+                self.next_ready_at = now;
+            } else {
+                return None;
+            }
+        }
+        if now < self.next_ready_at {
+            return None;
+        }
+        let next = self.queue.pop_front()?;
+        self.in_flight = Some((next, now));
+        Some(next)
+    }
+
+    /// Whether any transition is queued or waiting for acknowledgement.
+    fn is_busy(&self) -> bool {
+        self.in_flight.is_some() || !self.queue.is_empty()
+    }
+}
 
 /// Top-level page selected in the cockpit navigation bar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -806,6 +960,16 @@ struct Viewer {
     /// Displays whose satellite window the user closed manually. Resync skips them until the
     /// user reopens satellites or the display is resubscribed.
     satellite_closed_displays: BTreeSet<u32>,
+    /// Remote display and assigned local monitor rendered directly inside the ROOT window during
+    /// 3-window-in-one projection (non-Windows platforms).
+    root_projected_display: Option<(u32, LocalMonitorRect)>,
+    /// Per-display auto-hide connection bar state machines for viewport-backed satellite windows.
+    satellite_pin_bars: BTreeMap<u32, EdgeHoverGate>,
+    /// Last painted connection bar rectangles in viewport screen coordinates.
+    satellite_pin_bar_rects: BTreeMap<u32, egui::Rect>,
+    /// Latest painted `(display_id, image_rect, pixels_per_point)` per track across viewport
+    /// satellite windows so texture filtering selects sharp 1:1 / 2:1 sampling.
+    satellite_image_rects: BTreeMap<u16, (u32, egui::Rect, f32)>,
     /// Per-display input watermark for the current track generation.
     satellite_input_watermarks: BTreeMap<u32, SatelliteInputWatermark>,
     /// Focused-satellite `(display_id, window_generation)` that last satisfied the input
@@ -855,6 +1019,10 @@ impl Viewer {
         self.satellite_sink_tracks.clear();
         self.satellite_pointers.clear();
         self.satellite_focus_seen.clear();
+        self.root_projected_display = None;
+        self.satellite_pin_bars.clear();
+        self.satellite_pin_bar_rects.clear();
+        self.satellite_image_rects.clear();
     }
 
     /// Advances decoded-frame upload, compatible-takeover replay and track bindings for one
@@ -889,6 +1057,8 @@ impl Viewer {
         self.track_sizes
             .retain(|track_id, _| live_track_ids.contains(track_id));
         self.track_rects
+            .retain(|track_id, _| live_track_ids.contains(track_id));
+        self.satellite_image_rects
             .retain(|track_id, _| live_track_ids.contains(track_id));
         self.track_error_reset_at
             .retain(|track_id, _| live_track_ids.contains(track_id));
@@ -1051,8 +1221,12 @@ impl Viewer {
                     );
                 }
                 let size = (ready.width, ready.height);
-                let target_rect = self.track_rects.get(&track_id).map(|(_, r)| *r);
-                let tex_options = select_texture_options(size, target_rect, ppp, self.scale_mode);
+                let (target_rect, target_ppp) = match self.satellite_image_rects.get(&track_id) {
+                    Some(&(_, r, sat_ppp)) => (Some(r), sat_ppp),
+                    None => (self.track_rects.get(&track_id).map(|(_, r)| *r), ppp),
+                };
+                let tex_options =
+                    select_texture_options(size, target_rect, target_ppp, self.scale_mode);
                 match self.track_textures.get_mut(&track_id) {
                     Some(tex) => tex.set(ready.image, tex_options),
                     None => {
@@ -1580,6 +1754,12 @@ pub struct DesktopApp {
     /// Tracks whether the local RDP hosting warning dialog has already been raised for the current
     /// RDP session so periodic polls do not reopen a dialog the operator dismissed.
     local_rdp_session_warned: bool,
+    /// Staggered native fullscreen scheduler for multi-monitor projection.
+    fullscreen_sequencer: ProjectionFullscreenSequencer,
+    /// Whether the ROOT window currently has borderless span styling applied for projection.
+    root_projection_borderless_applied: bool,
+    /// Saved `(outer_position, inner_size)` of the ROOT window before entering projection.
+    saved_root_window_rect: Option<(egui::Pos2, egui::Vec2)>,
 }
 
 impl DesktopApp {
@@ -1705,6 +1885,9 @@ impl DesktopApp {
             windows_service_running: false,
             rdp_block_dialog: None,
             local_rdp_session_warned: false,
+            fullscreen_sequencer: ProjectionFullscreenSequencer::default(),
+            root_projection_borderless_applied: false,
+            saved_root_window_rect: None,
         };
         app.start_services();
         if let Some(target) = startup_target {
@@ -2219,8 +2402,250 @@ impl DesktopApp {
     }
 
     /// Whether the fullscreen immersive remote layout (no persistent chrome) is active.
+    /// Returns whether the active session is currently projecting its primary display in ROOT.
+    fn root_projection_active(&self) -> bool {
+        self.page == Page::Remote
+            && self
+                .sessions
+                .get(self.active_session_idx)
+                .is_some_and(|v| v.satellites_open && v.root_projected_display.is_some())
+    }
+
     fn immersive_active(&self) -> bool {
-        immersive_layout_active(self.fullscreen, self.page, self.sessions.len())
+        immersive_layout_active(
+            self.fullscreen || self.root_projection_active(),
+            self.page,
+            self.sessions.len(),
+        )
+    }
+
+    /// Saves the ROOT window geometry and applies `mode` across `root_monitor` and `secondaries`.
+    fn enter_root_projection(
+        &mut self,
+        mode: ProjectionDisplayMode,
+        root_monitor: LocalMonitorRect,
+        secondary_targets: Vec<(u32, Option<usize>)>,
+    ) {
+        if self.saved_root_window_rect.is_none() {
+            let saved = self.ctx.input(|i| {
+                let vp = i.viewport();
+                match (vp.outer_rect, vp.inner_rect) {
+                    (Some(outer), Some(inner)) => Some((outer.min, inner.size())),
+                    _ => None,
+                }
+            });
+            self.saved_root_window_rect = saved;
+        }
+        self.pin_bar.reset();
+        self.pin_bar_rect = None;
+        self.fullscreen_sequencer.clear();
+        match mode {
+            ProjectionDisplayMode::NativeFullscreenSpaces => {
+                if self.root_projection_borderless_applied {
+                    self.ctx
+                        .send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                    self.root_projection_borderless_applied = false;
+                }
+                self.fullscreen_sequencer.enqueue_session(
+                    secondary_targets,
+                    Some(root_monitor.os_monitor_index),
+                    Instant::now(),
+                );
+            }
+            ProjectionDisplayMode::BorderlessSpan => {
+                self.fullscreen = false;
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Decorations(false));
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                        root_monitor.work_left as f32,
+                        root_monitor.work_top as f32,
+                    )));
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                        root_monitor.work_width() as f32,
+                        root_monitor.work_height() as f32,
+                    )));
+                self.root_projection_borderless_applied = true;
+            }
+            ProjectionDisplayMode::WindowedMultiScreen => {
+                self.fullscreen = false;
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                if self.root_projection_borderless_applied {
+                    self.ctx
+                        .send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                    if let Some((pos, size)) = self.saved_root_window_rect.take() {
+                        self.ctx
+                            .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                        self.ctx
+                            .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+                    }
+                    self.root_projection_borderless_applied = false;
+                } else {
+                    self.ctx
+                        .send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                }
+            }
+        }
+    }
+
+    /// Reapplies a changed [`ProjectionDisplayMode`] to an already active projection session.
+    fn apply_projection_mode_change(&mut self, mode: ProjectionDisplayMode) {
+        self.cfg.projection_display_mode = mode;
+        self.draft.projection_display_mode = mode;
+        self.save_config();
+        let Some(viewer) = self.sessions.get_mut(self.active_session_idx) else {
+            return;
+        };
+        if !viewer.satellites_open {
+            return;
+        }
+        let Some((_, root_monitor)) = viewer.root_projected_display else {
+            return;
+        };
+        let secondaries: Vec<(u32, Option<usize>)> = viewer
+            .satellites
+            .viewport_windows()
+            .into_iter()
+            .map(|win| {
+                let x = win.monitor.work_left as f32;
+                let y = win.monitor.work_top as f32;
+                let w = win.monitor.work_width() as f32;
+                let h = win.monitor.work_height() as f32;
+                match mode {
+                    ProjectionDisplayMode::NativeFullscreenSpaces => {
+                        viewer
+                            .satellites
+                            .request_window_style(win.display_id, true, true, (x, y), (w, h));
+                    }
+                    ProjectionDisplayMode::BorderlessSpan => {
+                        viewer
+                            .satellites
+                            .request_fullscreen_action(win.display_id, ViewportFullscreenAction::Exit);
+                        viewer
+                            .satellites
+                            .request_window_style(win.display_id, false, false, (x, y), (w, h));
+                    }
+                    ProjectionDisplayMode::WindowedMultiScreen => {
+                        viewer
+                            .satellites
+                            .request_fullscreen_action(win.display_id, ViewportFullscreenAction::Exit);
+                        viewer.satellites.request_window_style(
+                            win.display_id,
+                            true,
+                            true,
+                            (x, y + 28.0),
+                            (w, (h - 28.0).max(200.0)),
+                        );
+                    }
+                }
+                (win.display_id, win.monitor.os_monitor_index)
+            })
+            .collect();
+        self.enter_root_projection(mode, root_monitor, secondaries);
+    }
+
+    /// Exits active multi-screen projection for the given session index (or active session),
+    /// closing secondary viewports and restoring the ROOT cockpit window cleanly.
+    fn exit_active_projection(&mut self, session_idx: Option<usize>) {
+        let old_route = self.target_route();
+        let old_focus = self.input_targets.focus_owner();
+        let target_idx = session_idx.unwrap_or(self.active_session_idx);
+        let had_projection = self.sessions.get(target_idx).is_some_and(|v| {
+            v.satellites_open || v.root_projected_display.is_some()
+        });
+        if had_projection {
+            self.release_dispatched_input_targets();
+        }
+        let mut closed_session = None;
+        if let Some(viewer) = self.sessions.get_mut(target_idx)
+            && (viewer.satellites_open || viewer.root_projected_display.is_some())
+        {
+            for (_tid, _meta, slot) in viewer.remote.tracks.track_snapshots() {
+                slot.set_rgba_sink(None);
+            }
+            viewer.satellites.close_all();
+            viewer.clear_satellite_state();
+            viewer.satellites_user_closed = true;
+            closed_session = Some(viewer.session_id);
+        }
+        self.fullscreen_sequencer.clear();
+        self.pin_bar.reset();
+        self.pin_bar_rect = None;
+        let restored_geometry =
+            self.root_projection_borderless_applied || self.saved_root_window_rect.is_some();
+        if self.fullscreen {
+            self.fullscreen = false;
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        } else if had_projection {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        if self.root_projection_borderless_applied {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            self.root_projection_borderless_applied = false;
+        }
+        if restored_geometry && let Some((pos, size)) = self.saved_root_window_rect.take() {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+        }
+        if had_projection {
+            self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.notify("已退出多屏投送，恢复主控台窗口", false);
+        }
+        if let Some(session_id) = closed_session {
+            self.input_targets
+                .clear_satellite_focus_for_session(session_id);
+            self.release_after_target_change(old_route, old_focus);
+        }
+    }
+
+    /// Synthesizes OS paste (`Ctrl+V` / `Cmd+V`) through checked clipboard dispatch for one or
+    /// more pasted plain-text payloads (shared by the ROOT window and secondary viewports).
+    fn dispatch_pasted_texts(&mut self, pasted_texts: Vec<String>) {
+        for text in pasted_texts {
+            self.last_local_clipboard = text.clone();
+            let scope = self.clipboard_scope();
+            let paste_session_indices: Vec<usize> = {
+                let targets = self.clipboard_targets();
+                let connected_sessions: Vec<usize> =
+                    targets.iter().map(|target| target.session_idx).collect();
+                let result = dispatch_local_clipboard(
+                    &targets,
+                    scope,
+                    ClipboardOrigin::Paste,
+                    &ClipboardPayload::PlainText(text),
+                );
+                paste_key_session_indices(&connected_sessions, paste_key_targets(&result))
+            };
+            let Some(v_key) = input::win32_key(egui::Key::V) else {
+                continue;
+            };
+            let v_events = vec![
+                InputEvent::KeyboardKey {
+                    scancode: v_key.scancode,
+                    vk_code: v_key.vk,
+                    pressed: true,
+                    is_extended: v_key.extended,
+                },
+                InputEvent::KeyboardKey {
+                    scancode: v_key.scancode,
+                    vk_code: v_key.vk,
+                    pressed: false,
+                    is_extended: v_key.extended,
+                },
+            ];
+            for idx in paste_session_indices {
+                self.dispatch_input_batch(idx, false, &v_events);
+            }
+        }
     }
 
     /// Switches the main eframe viewport into or out of native borderless fullscreen.
@@ -2333,7 +2758,19 @@ impl DesktopApp {
             {
                 self.page = Page::Devices;
             }
-            // Never leave the operator inside a chrome-less fullscreen with no session.
+            // Never leave the operator inside a chrome-less fullscreen or borderless projection.
+            self.fullscreen_sequencer.clear();
+            if self.root_projection_borderless_applied {
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+                self.root_projection_borderless_applied = false;
+            }
+            if let Some((pos, size)) = self.saved_root_window_rect.take() {
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+                self.ctx
+                    .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
+            }
             self.set_fullscreen(false);
         } else {
             self.active_session_idx = new_active
@@ -2356,6 +2793,18 @@ impl DesktopApp {
             && self.connecting.is_none()
         {
             self.page = Page::Devices;
+        }
+        self.fullscreen_sequencer.clear();
+        if self.root_projection_borderless_applied {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::Decorations(true));
+            self.root_projection_borderless_applied = false;
+        }
+        if let Some((pos, size)) = self.saved_root_window_rect.take() {
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos));
+            self.ctx
+                .send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
         }
         self.set_fullscreen(false);
     }
@@ -2803,59 +3252,58 @@ impl DesktopApp {
             .get(target_idx)
             .is_some_and(|viewer| viewer.satellites_open);
         if closing {
-            self.release_dispatched_input_targets();
+            self.exit_active_projection(Some(target_idx));
+            return;
         }
         let Some(viewer) = self.sessions.get_mut(target_idx) else {
             return;
         };
-        let mut closed_satellite_session = None;
-        if viewer.satellites_open {
-            for (_tid, _meta, slot) in viewer.remote.tracks.track_snapshots() {
-                slot.set_rgba_sink(None);
+        if viewer.remote.session.topology().is_none() {
+            self.notify("尚未收到远端多屏拓扑，请稍候重试", true);
+            return;
+        }
+        // Reopening projection explicitly clears any manual-close suppression.
+        viewer.satellites_user_closed = false;
+        viewer.satellite_closed_displays.clear();
+        match sync_satellite_windows(viewer) {
+            Ok(0) => {
+                viewer.satellites_open = false;
+                viewer.root_projected_display = None;
+                self.notify("当前没有已订阅且正在解码的显示器，未开启多屏投送", true);
             }
-            viewer.satellites.close_all();
-            viewer.clear_satellite_state();
-            viewer.satellites_user_closed = true;
-            closed_satellite_session = Some(viewer.session_id);
-            self.notify("已关闭独立窗口，返回主窗口查看远端屏幕", false);
-        } else {
-            if viewer.remote.session.topology().is_none() {
-                self.notify("尚未收到远端多屏拓扑，请稍候重试", true);
-                return;
-            }
-            // Reopening satellites explicitly clears any manual-close suppression.
-            viewer.satellites_user_closed = false;
-            viewer.satellite_closed_displays.clear();
-            match sync_satellite_windows(viewer) {
-                Ok(0) => {
-                    viewer.satellites_open = false;
-                    self.notify("当前没有已订阅且正在解码的显示器，未打开独立窗口", true);
+            Ok(count) => {
+                viewer.satellites_open = true;
+                let root_monitor = viewer.root_projected_display.map(|(_, m)| m);
+                let secondaries: Vec<(u32, Option<usize>)> = viewer
+                    .satellites
+                    .viewport_windows()
+                    .into_iter()
+                    .map(|win| (win.display_id, win.monitor.os_monitor_index))
+                    .collect();
+                let mode = self.cfg.projection_display_mode;
+                if let Some(root_mon) = root_monitor {
+                    self.enter_root_projection(mode, root_mon, secondaries);
                 }
-                Ok(count) => {
+                self.notify(
+                    format!(
+                        "已开启 {count} 屏纯净投送（{}）。悬停任意屏幕顶部中央 180ms 可唤出连接条，按 Ctrl+Alt+Shift+W 可一键退出。",
+                        mode.label()
+                    ),
+                    false,
+                );
+            }
+            Err(err) => {
+                let active = viewer.satellites.active_display_ids();
+                let has_root = viewer.root_projected_display.is_some();
+                if active.is_empty() && !has_root {
+                    viewer.clear_satellite_state();
+                } else {
                     viewer.satellites_open = true;
-                    self.notify(
-                        format!(
-                            "已打开 {count} 个独立窗口并分配到本机物理显示器。按 Ctrl+Alt+Shift+F 或悬停窗口顶部可单屏全屏。"
-                        ),
-                        false,
-                    );
                 }
-                Err(err) => {
-                    let active = viewer.satellites.active_display_ids();
-                    if active.is_empty() {
-                        viewer.clear_satellite_state();
-                    } else {
-                        viewer.satellites_open = true;
-                    }
-                    self.notify(format!("开启多屏独立窗口失败：{err}"), true);
-                }
+                self.notify(format!("开启多屏投送失败：{err}"), true);
             }
         }
-        if let Some(session_id) = closed_satellite_session {
-            self.input_targets
-                .clear_satellite_focus_for_session(session_id);
-            self.release_after_target_change(old_route, old_focus);
-        }
+        let _ = (old_route, old_focus);
     }
 
     /// Sends this machine's display topology to the active session (or all sessions in
@@ -3057,6 +3505,10 @@ impl DesktopApp {
                         satellite_track_displays: Vec::new(),
                         satellite_track_bindings: Vec::new(),
                         satellite_closed_displays: BTreeSet::new(),
+                        root_projected_display: None,
+                        satellite_pin_bars: BTreeMap::new(),
+                        satellite_pin_bar_rects: BTreeMap::new(),
+                        satellite_image_rects: BTreeMap::new(),
                         satellite_input_watermarks: BTreeMap::new(),
                         satellite_input_gate: None,
                         satellite_sync_backoff: SatelliteSyncBackoff::default(),
@@ -3286,8 +3738,13 @@ impl DesktopApp {
                         display_id,
                     );
                     viewer.satellites.close_window(display_id);
+                    viewer.satellite_pin_bars.remove(&display_id);
+                    viewer.satellite_pin_bar_rects.remove(&display_id);
+                    viewer.satellite_image_rects.retain(|_, (did, _, _)| *did != display_id);
                     viewer.satellite_closed_displays.insert(display_id);
-                    if viewer.satellites.active_display_ids().is_empty() {
+                    if viewer.satellites.active_display_ids().is_empty()
+                        && viewer.root_projected_display.is_none()
+                    {
                         viewer.clear_satellite_state();
                         viewer.satellites_user_closed = true;
                     }
@@ -3343,6 +3800,8 @@ impl DesktopApp {
         let mut failed_satellite_sessions: Vec<SessionId> = Vec::new();
         let mut satellite_gate_changed = false;
         let mut release_dispatched_after_sync = false;
+        let mut auto_opened_projection: Option<(LocalMonitorRect, Vec<(u32, Option<usize>)>)> =
+            None;
         let focused_satellite = self.input_targets.focused_satellite();
         let all_at_once = self.cfg.multi_screen_all_at_once;
         let switch_now = Instant::now();
@@ -3590,7 +4049,7 @@ impl DesktopApp {
                             sync_satellite_windows_with_preferred(viewer, Some(&ordered_usable))
                                 .err();
                         let active_displays = viewer.satellites.active_display_ids();
-                        if active_displays.is_empty() {
+                        if active_displays.is_empty() && viewer.root_projected_display.is_none() {
                             viewer.clear_satellite_state();
                             release_dispatched_after_sync = true;
                         }
@@ -3681,11 +4140,20 @@ impl DesktopApp {
                                 viewer.satellites_open = true;
                                 let active_displays = viewer.satellites.active_display_ids();
                                 satellite_window_updates.push((viewer.session_id, active_displays));
+                                if let Some((_, root_mon)) = viewer.root_projected_display {
+                                    let secondaries: Vec<(u32, Option<usize>)> = viewer
+                                        .satellites
+                                        .viewport_windows()
+                                        .into_iter()
+                                        .map(|win| (win.display_id, win.monitor.os_monitor_index))
+                                        .collect();
+                                    auto_opened_projection = Some((root_mon, secondaries));
+                                }
                                 mapping_notices.push((
                                     format!(
-                                        "{}：已自动打开 {count} 个独立窗口并分配到本机 {} 块物理显示器（可点击「关闭独立窗口」收回）",
+                                        "{}：已自动开启 {count} 屏纯净投送（{}），悬停顶部中央可唤出连接条（Ctrl+Alt+Shift+W 退出）",
                                         viewer.label,
-                                        local_monitors.len()
+                                        self.cfg.projection_display_mode.label()
                                     ),
                                     false,
                                 ));
@@ -3862,6 +4330,14 @@ impl DesktopApp {
             self.release_after_target_change(old_route, old_focus);
         }
 
+        if let Some((root_mon, secondaries)) = auto_opened_projection {
+            self.enter_root_projection(
+                self.cfg.projection_display_mode,
+                root_mon,
+                secondaries,
+            );
+        }
+
         for (message, is_error) in mapping_notices {
             self.notify(message, is_error);
         }
@@ -3972,6 +4448,7 @@ impl DesktopApp {
         });
         // Leaving the remote page drops input capture immediately so keys do not stick.
         if prev_page == Page::Remote && self.page != Page::Remote {
+            self.exit_active_projection(None);
             self.release_captured_modifiers();
         }
         if let Some(notice) = &self.notice {
@@ -4445,8 +4922,23 @@ impl DesktopApp {
             );
             ui.checkbox(
                 &mut self.draft.auto_open_multi_screen_windows,
-                "多屏连接时自动打开独立窗口，将远端各屏分配到本机对应的物理显示器",
+                "多屏连接时自动开启多屏纯净投送（主窗承接主屏，其余物理屏各开独立视口）",
             );
+            ui.horizontal(|ui| {
+                ui.label("多屏投送方式");
+                egui::ComboBox::from_id_salt("settings-projection-mode")
+                    .selected_text(self.draft.projection_display_mode.label())
+                    .show_ui(ui, |ui| {
+                        for mode in ProjectionDisplayMode::ALL {
+                            ui.selectable_value(
+                                &mut self.draft.projection_display_mode,
+                                mode,
+                                mode.label(),
+                            )
+                            .on_hover_text(mode.description());
+                        }
+                    });
+            });
             ui.checkbox(
                 &mut self.draft.audio_enabled,
                 "连接时默认开启远端低延迟音频同步",
@@ -4758,20 +5250,45 @@ impl DesktopApp {
         let Some(viewer) = self.sessions.get(self.active_session_idx) else {
             return;
         };
+        let root_proj = self.root_projection_active();
+        let root_proj_info = viewer.root_projected_display.map(|(did, _)| {
+            let dims = viewer
+                .remote
+                .session
+                .topology()
+                .and_then(|t| {
+                    t.displays
+                        .iter()
+                        .find(|d| d.display_id == did)
+                        .map(|d| format!(" · {}×{}", d.width, d.height))
+                })
+                .unwrap_or_default();
+            format!(" · 屏 #{did}{dims}")
+        });
         let stats = viewer.remote.session.stats();
         let label = viewer.label.clone();
-        let status = format!(
-            "{} fps · RTT {:.0}ms · {} 屏",
-            stats.fps,
-            stats.rtt_ms,
-            viewer.remote.tracks.track_ids().len().max(1)
-        );
+        let status = if root_proj {
+            format!(
+                "{} · {} fps · RTT {:.0}ms",
+                root_proj_info.unwrap_or_default().trim_start_matches(" · "),
+                stats.fps,
+                stats.rtt_ms,
+            )
+        } else {
+            format!(
+                "{} fps · RTT {:.0}ms · {} 屏",
+                stats.fps,
+                stats.rtt_ms,
+                viewer.remote.tracks.track_ids().len().max(1)
+            )
+        };
         let audio_enabled = viewer.audio_enabled;
         let privacy_active = viewer.privacy_mode_active;
         let privacy_label = viewer.privacy.toolbar_label();
         let privacy_summary = viewer.privacy.component_summary();
         let pinned = self.pin_bar.is_pinned();
         let mut exit_fullscreen = false;
+        let mut exit_projection = false;
         let mut toggle_pin = false;
         let mut toggle_audio = false;
         let mut toggle_privacy = false;
@@ -4800,7 +5317,17 @@ impl DesktopApp {
                                     .color(egui::Color32::from_rgb(175, 190, 205)),
                             );
                             ui.separator();
-                            if ui
+                            if root_proj {
+                                if ui
+                                    .button("🗗 退出多屏投送")
+                                    .on_hover_text(
+                                        "一键关闭所有副屏视口并恢复主控台窗口（快捷键 Ctrl+Alt+Shift+W）",
+                                    )
+                                    .clicked()
+                                {
+                                    exit_projection = true;
+                                }
+                            } else if ui
                                 .button("🗗 退出全屏")
                                 .on_hover_text(
                                     "退出真·全屏并恢复顶部控制栏（快捷键 Ctrl+Alt+Shift+F）",
@@ -4871,7 +5398,9 @@ impl DesktopApp {
         if send_ctrl_alt_del {
             self.send_target_control(ControlMessage::Power(HostPowerCommand::SendCtrlAltDel));
         }
-        if exit_fullscreen {
+        if exit_projection {
+            self.exit_active_projection(Some(self.active_session_idx));
+        } else if exit_fullscreen {
             self.set_fullscreen(false);
         }
         if disconnect {
@@ -5217,6 +5746,7 @@ impl DesktopApp {
         let mut fire_chord: Option<SystemChord> = None;
         let mut fire_power: Option<HostPowerCommand> = None;
         let mut toggle_fullscreen_requested = false;
+        let mut pending_projection_mode: Option<ProjectionDisplayMode> = None;
         let operator_only = !self.cfg.is_hosting_enabled();
         let fullscreen_now = self.fullscreen;
 
@@ -5435,16 +5965,29 @@ impl DesktopApp {
                 }
 
                 let sat_label = if viewer.satellites_open {
-                    "🖥 关闭独立窗口"
+                    "🗗 退出多屏投送"
                 } else {
-                    "🖥 打开独立窗口（分屏到各物理屏）"
+                    "🖥 开始多屏投送"
                 };
                 if ui
                     .selectable_label(viewer.satellites_open, sat_label)
-                    .on_hover_text("按本机物理显示器布局为每块远端屏打开独立窗口（Ctrl+Alt+Shift+W）。支持在每块物理屏独立全屏（Ctrl+Alt+Shift+F 或悬停窗口顶部）与跨屏键鼠操作；F11 继续转发给远端。")
+                    .on_hover_text("主窗口承接主屏、其余物理屏各开独立视口（Ctrl+Alt+Shift+W），零多余主控台遮挡。悬停顶部中央 180ms 唤出微软风格连接条。")
                     .clicked()
                 {
                     toggle_satellites = true;
+                }
+                let current_mode = self.cfg.projection_display_mode;
+                let mut selected_mode = current_mode;
+                egui::ComboBox::from_id_salt("toolbar-projection-mode")
+                    .selected_text(current_mode.label())
+                    .show_ui(ui, |ui| {
+                        for mode in ProjectionDisplayMode::ALL {
+                            ui.selectable_value(&mut selected_mode, mode, mode.label())
+                                .on_hover_text(mode.description());
+                        }
+                    });
+                if selected_mode != current_mode {
+                    pending_projection_mode = Some(selected_mode);
                 }
 
                 // Audio Mute / WASAPI AvSyncClock Status
@@ -5573,23 +6116,28 @@ impl DesktopApp {
         if toggle_fullscreen_requested {
             self.toggle_fullscreen();
         }
+        if let Some(new_mode) = pending_projection_mode {
+            self.apply_projection_mode_change(new_mode);
+        }
         if disconnect_active {
             self.disconnect_session(self.active_session_idx);
             return;
         }
 
-        ui.separator();
-        if let Some(viewer) = self.sessions.get(self.active_session_idx)
-            && viewer.satellites_open
-        {
-            let active_count = viewer.satellites.active_display_ids().len();
-            if active_count > 0 {
-                ui.colored_label(
-                    egui::Color32::from_rgb(120, 210, 255),
-                    format!(
-                        "🖥 已展开 {active_count} 个独立窗口并分配到各物理显示器（点上方「关闭独立窗口」可收回主窗口）"
-                    ),
-                );
+        if !self.immersive_active() {
+            ui.separator();
+            if let Some(viewer) = self.sessions.get(self.active_session_idx)
+                && viewer.satellites_open
+            {
+                let active_count = viewer.satellites.active_display_ids().len();
+                if active_count > 0 {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(120, 210, 255),
+                        format!(
+                            "🖥 已展开 {active_count} 个独立窗口并分配到各物理显示器（点上方「退出多屏投送」可收回主窗口）"
+                        ),
+                    );
+                }
             }
         }
         self.remote_canvas(ui);
@@ -5842,7 +6390,46 @@ impl DesktopApp {
     /// Renders shared-texture egui viewport satellite windows on non-Windows platforms (macOS).
     /// On Windows `viewport_windows()` is always empty so this returns immediately.
     fn draw_viewport_satellites(&mut self, ctx: &egui::Context) {
-        let mut toggle_all_satellites = false;
+        let now = Instant::now();
+        let mode = self.cfg.projection_display_mode;
+
+        // Dispatch at most one staggered native fullscreen transition per cooldown window so
+        // macOS Cocoa never races concurrent `toggleFullScreen` animations across monitors.
+        if let Some(target) = self.fullscreen_sequencer.poll_next(now) {
+            match target {
+                FullscreenTarget::Root { os_monitor_index } => {
+                    self.fullscreen = true;
+                    match os_monitor_index {
+                        Some(idx) => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::SetMonitor(idx));
+                        }
+                        None => {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                        }
+                    }
+                }
+                FullscreenTarget::Secondary {
+                    display_id,
+                    os_monitor_index,
+                } => {
+                    if let Some(viewer) = self.sessions.get_mut(self.active_session_idx) {
+                        viewer.satellites.request_fullscreen_action(
+                            display_id,
+                            ViewportFullscreenAction::EnterOnMonitor(os_monitor_index),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut exit_projection_session: Option<usize> = None;
+        let mut disconnect_session_idx: Option<usize> = None;
+        let mut toggle_audio_session_idx: Option<usize> = None;
+        let mut toggle_privacy_session_idx: Option<usize> = None;
+        let mut send_cad_session_idx: Option<usize> = None;
+        let mut pasted_texts: Vec<String> = Vec::new();
+        let mut focus_secondary_claim: Option<(SessionId, u32)> = None;
+
         for idx in 0..self.sessions.len() {
             if !self.sessions[idx].satellites_open {
                 continue;
@@ -5852,6 +6439,13 @@ impl DesktopApp {
                 continue;
             }
             let session_id = self.sessions[idx].session_id;
+            let host_label = self.sessions[idx].label.clone();
+            let stats = self.sessions[idx].remote.session.stats();
+            let audio_enabled = self.sessions[idx].audio_enabled;
+            let privacy_active = self.sessions[idx].privacy_mode_active;
+            let privacy_label = self.sessions[idx].privacy.toolbar_label();
+            let privacy_summary = self.sessions[idx].privacy.component_summary();
+
             for win in windows {
                 let vp_id = egui::ViewportId::from_hash_of((
                     "prisma-sat",
@@ -5859,25 +6453,88 @@ impl DesktopApp {
                     win.display_id,
                     win.lifecycle,
                 ));
-                let builder = viewport_builder_for_satellite(&win);
+                let builder = viewport_builder_for_satellite(&win, mode);
                 let viewer = &mut self.sessions[idx];
                 let mut toggle_win_fullscreen = false;
                 let mut close_this_win = false;
                 let mut unfocus_escape = false;
+                let mut request_focus = false;
+
                 ctx.show_viewport_immediate(vp_id, builder, |ui, _class| {
-                    if let Some(fs) = viewer
+                    if let Some((decorations, resizable, (px, py), (sw, sh))) = viewer
                         .satellites
-                        .take_pending_fullscreen_cmd(win.display_id)
+                        .take_pending_window_style(win.display_id)
                     {
                         ui.ctx()
-                            .send_viewport_cmd(egui::ViewportCommand::Fullscreen(fs));
-                        viewer.satellites.emit_viewport_fullscreen_toggled(
-                            win.display_id,
-                            win.generation,
-                            win.lifecycle,
-                            fs,
-                        );
+                            .send_viewport_cmd(egui::ViewportCommand::Decorations(decorations));
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Resizable(resizable));
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                                px, py,
+                            )));
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
+                                sw, sh,
+                            )));
                     }
+                    if let Some(action) = viewer
+                        .satellites
+                        .take_pending_fullscreen_action(win.display_id)
+                    {
+                        match action {
+                            ViewportFullscreenAction::EnterOnMonitor(Some(mon_idx)) => {
+                                ui.ctx()
+                                    .send_viewport_cmd(egui::ViewportCommand::SetMonitor(mon_idx));
+                                viewer.satellites.set_window_fullscreen_state(win.display_id, true);
+                                viewer.satellites.emit_viewport_fullscreen_toggled(
+                                    win.display_id,
+                                    win.generation,
+                                    win.lifecycle,
+                                    true,
+                                );
+                            }
+                            ViewportFullscreenAction::EnterOnMonitor(None) => {
+                                ui.ctx()
+                                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                                viewer.satellites.set_window_fullscreen_state(win.display_id, true);
+                                viewer.satellites.emit_viewport_fullscreen_toggled(
+                                    win.display_id,
+                                    win.generation,
+                                    win.lifecycle,
+                                    true,
+                                );
+                            }
+                            ViewportFullscreenAction::Exit => {
+                                ui.ctx()
+                                    .send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+                                viewer
+                                    .satellites
+                                    .set_window_fullscreen_state(win.display_id, false);
+                                viewer.satellites.emit_viewport_fullscreen_toggled(
+                                    win.display_id,
+                                    win.generation,
+                                    win.lifecycle,
+                                    false,
+                                );
+                            }
+                        }
+                    }
+
+                    // Keep internal fullscreen state and the staggered sequencer synced with the
+                    // real OS window state (e.g. if the user exited via green button or Ctrl+Cmd+F).
+                    if let Some(os_fs) = ui.input(|i| i.viewport().fullscreen) {
+                        if os_fs {
+                            self.fullscreen_sequencer
+                                .notify_entered_secondary(win.display_id, now);
+                        }
+                        if os_fs != win.fullscreen {
+                            viewer
+                                .satellites
+                                .set_window_fullscreen_state(win.display_id, os_fs);
+                        }
+                    }
+
                     if ui.input(|i| i.viewport().close_requested()) {
                         viewer.satellites.emit_viewport_closed(
                             win.display_id,
@@ -5901,6 +6558,7 @@ impl DesktopApp {
 
                     let mut over_bar = false;
                     let mut hovered = false;
+                    let mut cursor_drawn = false;
                     let mut image_rect = egui::Rect::NOTHING;
                     egui::CentralPanel::no_frame().show(ui, |ui| {
                         let avail = ui.available_size();
@@ -5940,6 +6598,9 @@ impl DesktopApp {
                         if binding_ready
                             && let Some(texture) = viewer.track_textures.get(&win.track_id)
                         {
+                            viewer
+                                .satellite_image_rects
+                                .insert(win.track_id, (win.display_id, image_rect, vp_ppp));
                             painter.image(
                                 texture.id(),
                                 image_rect,
@@ -5978,7 +6639,7 @@ impl DesktopApp {
                                 .tracks
                                 .note_submitted(win.track_id, win.track_generation)
                             {
-                                viewer.remote.recovery.first_frame(Instant::now());
+                                viewer.remote.recovery.first_frame(now);
                             }
 
                             let cursor = viewer.remote.cursor.snapshot();
@@ -6030,6 +6691,7 @@ impl DesktopApp {
                                             ),
                                             egui::Color32::WHITE,
                                         );
+                                        cursor_drawn = true;
                                     }
                                 }
                             }
@@ -6046,10 +6708,33 @@ impl DesktopApp {
                             );
                         }
 
-                        // Lightweight top-center hover capsule for per-monitor fullscreen/close.
+                        // Microsoft Windows App-style top-center auto-hiding connection bar driven
+                        // by `EdgeHoverGate` (180 ms dwell in the narrow centered band, 600 ms
+                        // linger on leave, independent pin toggle).
                         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-                        let show_bar = pointer_pos.is_some_and(|p| p.y <= rect.min.y + 44.0);
-                        if show_bar {
+                        let in_hot_zone =
+                            pointer_pos.is_some_and(|p| point_in_pin_hot_zone(rect, p));
+                        let prev_bar_rect =
+                            viewer.satellite_pin_bar_rects.get(&win.display_id).copied();
+                        let gate = viewer.satellite_pin_bars.entry(win.display_id).or_default();
+                        let in_bar = gate.is_visible()
+                            && pointer_pos.is_some_and(|p| {
+                                prev_bar_rect.is_some_and(|r| r.expand(6.0).contains(p))
+                            });
+                        let show_bar = gate.update(now, in_hot_zone, in_bar);
+                        let pinned = gate.is_pinned();
+                        if !show_bar {
+                            viewer.satellite_pin_bar_rects.remove(&win.display_id);
+                        } else {
+                            let status = format!(
+                                "屏 #{} ({}×{}) · {} fps · RTT {:.0}ms",
+                                win.display_id,
+                                frame_size.0,
+                                frame_size.1,
+                                stats.fps,
+                                stats.rtt_ms,
+                            );
+                            let mut toggle_pin = false;
                             let bar_area = egui::Area::new(egui::Id::unique(("sat_bar", vp_id)))
                                 .order(egui::Order::Foreground)
                                 .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 8.0))
@@ -6064,34 +6749,124 @@ impl DesktopApp {
                                                 88, 190, 255, 130,
                                             ),
                                         ))
-                                        .corner_radius(egui::CornerRadius::same(16))
-                                        .inner_margin(egui::Margin::symmetric(12, 6))
+                                        .corner_radius(egui::CornerRadius::same(18))
+                                        .inner_margin(egui::Margin::symmetric(14, 8))
                                         .show(ui, |ui| {
                                             ui.horizontal(|ui| {
+                                                ui.label(egui::RichText::new(&host_label).strong());
                                                 ui.label(
-                                                    egui::RichText::new(format!(
-                                                        "屏 #{}",
-                                                        win.display_id
-                                                    ))
-                                                    .strong(),
+                                                    egui::RichText::new(&status).color(
+                                                        egui::Color32::from_rgb(175, 190, 205),
+                                                    ),
                                                 );
+                                                ui.separator();
+                                                let pin_label = if pinned {
+                                                    "📌 已固定"
+                                                } else {
+                                                    "📌 固定"
+                                                };
+                                                if ui
+                                                    .selectable_label(pinned, pin_label)
+                                                    .on_hover_text(
+                                                        "固定连接条：鼠标离开后仍保持显示",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    toggle_pin = true;
+                                                }
+                                                if ui
+                                                    .button("🗗 退出投送")
+                                                    .on_hover_text(
+                                                        "关闭所有投送视口并返回主控台（Ctrl+Alt+Shift+W）",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    exit_projection_session = Some(idx);
+                                                }
                                                 let fs_text = if win.fullscreen {
-                                                    "🗗 退出全屏"
+                                                    "🗗 窗口"
                                                 } else {
                                                     "⛶ 全屏"
                                                 };
-                                                if ui.button(fs_text).clicked() {
+                                                if ui
+                                                    .button(fs_text)
+                                                    .on_hover_text(
+                                                        "仅切换当前屏幕的全屏状态（Ctrl+Alt+Shift+F）",
+                                                    )
+                                                    .clicked()
+                                                {
                                                     toggle_win_fullscreen = true;
                                                 }
-                                                if ui.button("✕ 关闭此屏").clicked() {
+                                                let audio_label = if audio_enabled {
+                                                    "🔊 音频开"
+                                                } else {
+                                                    "🔇 已静音"
+                                                };
+                                                if ui
+                                                    .selectable_label(audio_enabled, audio_label)
+                                                    .on_hover_text(
+                                                        "切换远端音频静音（Ctrl+Alt+Shift+M）",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    toggle_audio_session_idx = Some(idx);
+                                                }
+                                                if ui
+                                                    .selectable_label(
+                                                        privacy_active,
+                                                        &privacy_label,
+                                                    )
+                                                    .on_hover_text(format!(
+                                                        "{privacy_summary}（Ctrl+Alt+Shift+P）"
+                                                    ))
+                                                    .clicked()
+                                                {
+                                                    toggle_privacy_session_idx = Some(idx);
+                                                }
+                                                if ui
+                                                    .button("Ctrl+Alt+Del")
+                                                    .on_hover_text(
+                                                        "向受控端发送安全注意序列 Ctrl+Alt+Del",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    send_cad_session_idx = Some(idx);
+                                                }
+                                                if ui
+                                                    .button("断开")
+                                                    .on_hover_text("断开当前远程会话")
+                                                    .clicked()
+                                                {
+                                                    disconnect_session_idx = Some(idx);
+                                                }
+                                                if ui
+                                                    .small_button("✕")
+                                                    .on_hover_text("仅关闭此副屏视口")
+                                                    .clicked()
+                                                {
                                                     close_this_win = true;
                                                 }
                                             });
                                         });
                                 });
-                            over_bar = pointer_pos.is_some_and(|p| {
-                                bar_area.response.rect.expand(6.0).contains(p)
-                            });
+                            if toggle_pin {
+                                gate.toggle_pin(now);
+                            }
+                            let bar_rect = bar_area.response.rect;
+                            viewer
+                                .satellite_pin_bar_rects
+                                .insert(win.display_id, bar_rect);
+                            over_bar = pointer_pos
+                                .is_some_and(|p| bar_rect.expand(6.0).contains(p));
+                        }
+
+                        // Zero-ghosting cursor: hide the local macOS cursor while hovering the
+                        // live remote surface when the remote hardware cursor is painted, and
+                        // immediately restore the default arrow over the connection bar.
+                        if over_bar {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+                        } else if hovered && cursor_drawn {
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::None);
                         }
                     });
 
@@ -6113,7 +6888,23 @@ impl DesktopApp {
                                 modifiers,
                                 ..
                             } if modifiers.ctrl && modifiers.alt && modifiers.shift => {
-                                toggle_all_satellites = true;
+                                exit_projection_session = Some(idx);
+                            }
+                            egui::Event::Key {
+                                key: egui::Key::M,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } if modifiers.ctrl && modifiers.alt && modifiers.shift => {
+                                toggle_audio_session_idx = Some(idx);
+                            }
+                            egui::Event::Key {
+                                key: egui::Key::P,
+                                pressed: true,
+                                modifiers,
+                                ..
+                            } if modifiers.ctrl && modifiers.alt && modifiers.shift => {
+                                toggle_privacy_session_idx = Some(idx);
                             }
                             egui::Event::Key {
                                 key: egui::Key::Escape,
@@ -6123,10 +6914,29 @@ impl DesktopApp {
                             } if modifiers.ctrl && modifiers.alt && modifiers.shift => {
                                 unfocus_escape = true;
                             }
-                            egui::Event::PointerMoved(_)
-                            | egui::Event::PointerButton { .. }
-                            | egui::Event::MouseWheel { .. }
-                            | egui::Event::PointerGone => {
+                            egui::Event::Paste(text) => {
+                                if focused && !text.is_empty() {
+                                    pasted_texts.push(text.clone());
+                                }
+                            }
+                            egui::Event::PointerButton { pressed: true, .. }
+                            | egui::Event::MouseWheel { .. } => {
+                                if !over_bar {
+                                    if !focused && hovered {
+                                        request_focus = true;
+                                        focus_secondary_claim = Some((session_id, win.display_id));
+                                    }
+                                    if focused || hovered {
+                                        filtered.push(ev);
+                                    }
+                                }
+                            }
+                            egui::Event::PointerMoved(_) | egui::Event::PointerGone => {
+                                if !over_bar && (focused || hovered) {
+                                    filtered.push(ev);
+                                }
+                            }
+                            egui::Event::PointerButton { pressed: false, .. } => {
                                 if !over_bar && (focused || hovered) {
                                     filtered.push(ev);
                                 }
@@ -6140,6 +6950,9 @@ impl DesktopApp {
                             }
                             _ => {}
                         }
+                    }
+                    if request_focus {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                     if !filtered.is_empty() && image_rect.width() > 0.0 && image_rect.height() > 0.0
                     {
@@ -6184,8 +6997,35 @@ impl DesktopApp {
                 }
             }
         }
-        if toggle_all_satellites {
-            self.toggle_active_satellite_windows();
+
+        if let Some((sid, did)) = focus_secondary_claim {
+            self.apply_satellite_focus_change(sid, did, true);
+        }
+        if !pasted_texts.is_empty() {
+            self.dispatch_pasted_texts(pasted_texts);
+        }
+        if let Some(idx) = toggle_audio_session_idx {
+            self.toggle_audio_mute_for_index(idx);
+        }
+        if let Some(idx) = toggle_privacy_session_idx
+            && let Some(v) = self.sessions.get_mut(idx)
+        {
+            request_privacy_mode(v);
+        }
+        if let Some(idx) = send_cad_session_idx
+            && let Some(v) = self.sessions.get(idx)
+        {
+            let _ = v
+                .remote
+                .session
+                .send_control(ControlMessage::Power(HostPowerCommand::SendCtrlAltDel));
+        }
+        if let Some(idx) = disconnect_session_idx {
+            self.disconnect_session(idx);
+            return;
+        }
+        if let Some(idx) = exit_projection_session {
+            self.exit_active_projection(Some(idx));
         }
     }
 }
@@ -6196,10 +7036,17 @@ impl eframe::App for DesktopApp {
     /// revealed, drives cross-platform viewport satellite windows, and schedules the next repaint.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
-        // Auto-exit fullscreen whenever the remote session or remote page is gone so the
-        // operator can never be stranded in a chrome-less window.
+        if ui.input(|i| i.viewport().fullscreen) == Some(true) {
+            self.fullscreen_sequencer
+                .notify_entered_root(Instant::now());
+        }
+        // Auto-exit fullscreen or active projection whenever the remote session or page is gone
+        // so the operator can never be stranded in a chrome-less window.
         if self.fullscreen && (self.page != Page::Remote || self.sessions.is_empty()) {
             self.set_fullscreen(false);
+        }
+        if self.root_projection_active() && self.sessions.is_empty() {
+            self.exit_active_projection(None);
         }
         let now_immersive = self.immersive_active();
         let mut pin_bar_needs_tick = false;
@@ -6231,14 +7078,22 @@ impl eframe::App for DesktopApp {
             .sessions
             .iter()
             .any(|v| v.satellites_open && !v.satellites.viewport_windows().is_empty());
+        let any_sat_bar_tick = self
+            .sessions
+            .iter()
+            .any(|v| v.satellite_pin_bars.values().any(EdgeHoverGate::needs_fast_tick));
         // Peers, status and stats change without input; keep the window ticking, and poll the
-        // pin-bar hover/linger timers or viewport satellites at ~60 Hz while active.
-        let repaint_after =
-            if pin_bar_needs_tick || self.pin_bar.needs_fast_tick() || has_viewport_satellites {
-                Duration::from_millis(16)
-            } else {
-                Duration::from_millis(250)
-            };
+        // pin-bar hover/linger timers, fullscreen sequencer or viewport satellites at ~60 Hz.
+        let repaint_after = if pin_bar_needs_tick
+            || self.pin_bar.needs_fast_tick()
+            || has_viewport_satellites
+            || any_sat_bar_tick
+            || self.fullscreen_sequencer.is_busy()
+        {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(250)
+        };
         self.ctx.request_repaint_after(repaint_after);
     }
 
@@ -6531,44 +7386,8 @@ impl eframe::App for DesktopApp {
 
         // Handle OS paste (`Ctrl+V` / `Cmd+V`): push clipboard text through each target's
         // checked clipboard interface, then synthesize `V` only for targets that queued it.
-        for text in pasted_texts {
-            self.last_local_clipboard = text.clone();
-            let scope = self.clipboard_scope();
-            // `clipboard_targets` is already filtered to connected sessions, so paste key
-            // indices refer to that filtered list; map them back to real session indices before
-            // dispatching through the connected-only input gate.
-            let paste_session_indices: Vec<usize> = {
-                let targets = self.clipboard_targets();
-                let connected_sessions: Vec<usize> =
-                    targets.iter().map(|target| target.session_idx).collect();
-                let result = dispatch_local_clipboard(
-                    &targets,
-                    scope,
-                    ClipboardOrigin::Paste,
-                    &ClipboardPayload::PlainText(text),
-                );
-                paste_key_session_indices(&connected_sessions, paste_key_targets(&result))
-            };
-            let Some(v_key) = input::win32_key(egui::Key::V) else {
-                continue;
-            };
-            let v_events = vec![
-                InputEvent::KeyboardKey {
-                    scancode: v_key.scancode,
-                    vk_code: v_key.vk,
-                    pressed: true,
-                    is_extended: v_key.extended,
-                },
-                InputEvent::KeyboardKey {
-                    scancode: v_key.scancode,
-                    vk_code: v_key.vk,
-                    pressed: false,
-                    is_extended: v_key.extended,
-                },
-            ];
-            for idx in paste_session_indices {
-                self.dispatch_input_batch(idx, false, &v_events);
-            }
+        if !pasted_texts.is_empty() {
+            self.dispatch_pasted_texts(pasted_texts);
         }
 
         // Dispatch keyboard and IME events through the per-session pause filter to the focused
@@ -7839,22 +8658,41 @@ fn should_auto_open_multi_screen_satellites(
 
 /// Builds an egui [`ViewportBuilder`] positioned and sized in logical points using `win.monitor`'s
 /// work area so macOS Retina 2x displays never suffer double-scaling offsets.
-fn viewport_builder_for_satellite(win: &ViewportWindowSnapshot) -> egui::ViewportBuilder {
-    let mut builder = egui::ViewportBuilder::default()
+///
+/// The builder deliberately avoids setting `.with_fullscreen(true)` in `NativeFullscreenSpaces`
+/// mode so the staggered [`ProjectionFullscreenSequencer`] promotes each physical display one at
+/// a time via `ViewportCommand::SetMonitor`.
+fn viewport_builder_for_satellite(
+    win: &ViewportWindowSnapshot,
+    mode: ProjectionDisplayMode,
+) -> egui::ViewportBuilder {
+    let base = egui::ViewportBuilder::default()
         .with_title(win.title.clone())
-        .with_position(egui::pos2(
-            win.monitor.work_left as f32,
-            win.monitor.work_top as f32,
-        ))
-        .with_inner_size(egui::vec2(
-            win.monitor.work_width() as f32,
-            win.monitor.work_height() as f32,
-        ))
         .with_min_inner_size(egui::vec2(320.0, 200.0));
-    if win.fullscreen {
-        builder = builder.with_fullscreen(true);
+    let x = win.monitor.work_left as f32;
+    let y = win.monitor.work_top as f32;
+    let w = win.monitor.work_width() as f32;
+    let h = win.monitor.work_height() as f32;
+    match mode {
+        ProjectionDisplayMode::NativeFullscreenSpaces => base
+            .with_position(egui::pos2(x, y))
+            .with_inner_size(egui::vec2(w, h))
+            .with_fullsize_content_view(true)
+            .with_title_shown(false)
+            .with_titlebar_shown(false)
+            .with_titlebar_buttons_shown(false),
+        ProjectionDisplayMode::BorderlessSpan => base
+            .with_position(egui::pos2(x, y))
+            .with_inner_size(egui::vec2(w, h))
+            .with_decorations(false)
+            .with_has_shadow(false)
+            .with_resizable(false),
+        ProjectionDisplayMode::WindowedMultiScreen => base
+            .with_position(egui::pos2(x, y + 28.0))
+            .with_inner_size(egui::vec2(w, (h - 28.0).max(200.0)))
+            .with_decorations(true)
+            .with_resizable(true),
     }
-    builder
 }
 
 /// Returns whether a satellite input event from `display_id`'s window `generation` may reach
@@ -8075,6 +8913,36 @@ fn sync_satellite_windows_with_preferred(
         &viewer.satellite_closed_displays,
     );
     let subscribed_count = displays.len();
+    #[cfg(not(windows))]
+    let displays = {
+        let local_monitors = SatelliteWindowManager::enumerate_local_monitors();
+        let proj = plan_viewport_projection(&displays, &local_monitors, mapping_report.as_ref());
+        viewer.root_projected_display = proj.root;
+        proj.secondary_displays
+    };
+    #[cfg(windows)]
+    {
+        viewer.root_projected_display = None;
+    }
+    let secondary_ids: BTreeSet<u32> = displays.iter().map(|d| d.display_id).collect();
+    let sync_track_displays: Vec<(u16, u32)> = if cfg!(not(windows)) {
+        track_displays
+            .iter()
+            .copied()
+            .filter(|(_, did)| secondary_ids.contains(did))
+            .collect()
+    } else {
+        track_displays.clone()
+    };
+    let sync_track_bindings: Vec<(u16, u32, u64)> = if cfg!(not(windows)) {
+        track_bindings
+            .iter()
+            .copied()
+            .filter(|(_, did, _)| secondary_ids.contains(did))
+            .collect()
+    } else {
+        track_bindings.clone()
+    };
     // Invalidate held input before any reused window can be rebound or replaced. The dispatch
     // gate retains the generation that actually sent input, so the frame-end gate sample still
     // observes this transition even when it began and ended the tick as not-ready.
@@ -8095,7 +8963,7 @@ fn sync_satellite_windows_with_preferred(
         &mut viewer.satellites,
         &displays,
         mapping_report.as_ref(),
-        &track_bindings,
+        &sync_track_bindings,
         Some(&snapshot_generations),
         &previous_sink_tracks,
         |track_id, sink| match snapshots.iter().find(|(tid, _, _)| *tid == track_id) {
@@ -8113,8 +8981,8 @@ fn sync_satellite_windows_with_preferred(
     viewer.satellite_sink_tracks = next_sink_tracks;
     commit_satellite_sync_cache(
         &report.result,
-        &track_displays,
-        &track_bindings,
+        &sync_track_displays,
+        &sync_track_bindings,
         &report.actual_bindings,
         &mut viewer.satellite_track_displays,
         &mut viewer.satellite_track_bindings,
@@ -8443,7 +9311,13 @@ fn collect_viewer_tile_specs(viewer: &Viewer) -> Vec<WallTileSpec> {
             continue;
         }
 
-        if let MonitorLayoutMode::SingleDisplay(wanted_did) = viewer.layout_mode
+        if viewer.satellites_open
+            && let Some((root_did, _)) = viewer.root_projected_display
+        {
+            if target_display_id != root_did {
+                continue;
+            }
+        } else if let MonitorLayoutMode::SingleDisplay(wanted_did) = viewer.layout_mode
             && target_display_id != wanted_did
             && (snapshots.len() > 1 || viewer.display_switch.is_switching())
         {
@@ -14164,6 +15038,10 @@ mod tests {
             satellite_track_displays: Vec::new(),
             satellite_track_bindings: Vec::new(),
             satellite_closed_displays: BTreeSet::new(),
+            root_projected_display: None,
+            satellite_pin_bars: BTreeMap::new(),
+            satellite_pin_bar_rects: BTreeMap::new(),
+            satellite_image_rects: BTreeMap::new(),
             satellite_input_watermarks: BTreeMap::new(),
             satellite_input_gate: None,
             satellite_sync_backoff: SatelliteSyncBackoff::default(),
@@ -15303,7 +16181,7 @@ mod tests {
     }
 
     #[test]
-    fn viewport_builder_for_satellite_uses_logical_work_area_without_retina_double_scaling() {
+    fn viewport_builder_for_satellite_respects_all_three_projection_modes() {
         let win = ViewportWindowSnapshot {
             display_id: 100,
             track_id: 2,
@@ -15322,19 +16200,128 @@ mod tests {
                 work_right: 1512,
                 work_bottom: 982,
                 is_primary: true,
+                os_monitor_index: Some(0),
             },
             fullscreen: false,
             visible: true,
-            pending_fullscreen_cmd: None,
+            pending_fullscreen_action: None,
         };
-        let builder = viewport_builder_for_satellite(&win);
-        assert_eq!(builder.position, Some(egui::pos2(0.0, 0.0)));
-        assert_eq!(builder.inner_size, Some(egui::vec2(1512.0, 982.0)));
-        assert_eq!(builder.fullscreen, None);
+        let native_fs =
+            viewport_builder_for_satellite(&win, ProjectionDisplayMode::NativeFullscreenSpaces);
+        assert_eq!(native_fs.position, Some(egui::pos2(0.0, 0.0)));
+        assert_eq!(native_fs.inner_size, Some(egui::vec2(1512.0, 982.0)));
+        assert_eq!(native_fs.fullscreen, None);
+        assert_eq!(native_fs.fullsize_content_view, Some(true));
+        assert_eq!(native_fs.title_shown, Some(false));
+        assert_eq!(native_fs.titlebar_shown, Some(false));
+        assert_eq!(native_fs.titlebar_buttons_shown, Some(false));
 
-        let mut fs_win = win;
-        fs_win.fullscreen = true;
-        let fs_builder = viewport_builder_for_satellite(&fs_win);
-        assert_eq!(fs_builder.fullscreen, Some(true));
+        let borderless =
+            viewport_builder_for_satellite(&win, ProjectionDisplayMode::BorderlessSpan);
+        assert_eq!(borderless.decorations, Some(false));
+        assert_eq!(borderless.has_shadow, Some(false));
+        assert_eq!(borderless.resizable, Some(false));
+        assert_eq!(borderless.inner_size, Some(egui::vec2(1512.0, 982.0)));
+
+        let windowed =
+            viewport_builder_for_satellite(&win, ProjectionDisplayMode::WindowedMultiScreen);
+        assert_eq!(windowed.decorations, Some(true));
+        assert_eq!(windowed.resizable, Some(true));
+        assert_eq!(windowed.position, Some(egui::pos2(0.0, 28.0)));
+        assert_eq!(windowed.inner_size, Some(egui::vec2(1512.0, 954.0)));
+    }
+
+    #[test]
+    fn projection_plan_splits_primary_to_root_and_secondaries_to_viewports() {
+        let desc = |id: u32, x: i32, w: u32, h: u32| DisplayDescriptor {
+            display_id: id,
+            name: format!("D{id}"),
+            gpu_adapter_name: "gpu".into(),
+            is_primary: id == 0,
+            is_virtual_idd: id != 0,
+            is_seamless_sandbox: false,
+            desktop_x: x,
+            desktop_y: 0,
+            width: w,
+            height: h,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let mon = |id: u64, left: i32, w: u32, h: u32, is_primary: bool, idx: usize| {
+            LocalMonitorRect {
+                device_id: id,
+                left,
+                top: 0,
+                right: left + w as i32,
+                bottom: h as i32,
+                work_left: left,
+                work_top: 0,
+                work_right: left + w as i32,
+                work_bottom: h as i32,
+                is_primary,
+                os_monitor_index: Some(idx),
+            }
+        };
+        let displays = vec![
+            desc(100, -1920, 1920, 1080),
+            desc(0, 0, 3024, 1964),
+            desc(101, 3024, 3840, 2160),
+        ];
+        let monitors = vec![
+            mon(1, -1920, 1920, 1080, false, 1),
+            mon(2, 0, 3024, 1964, true, 0),
+            mon(3, 3024, 3840, 2160, false, 2),
+        ];
+        let plan = plan_viewport_projection(&displays, &monitors, None);
+        assert_eq!(plan.root.map(|(did, m)| (did, m.device_id)), Some((0, 2)));
+        let sec_ids: Vec<u32> = plan.secondary_displays.iter().map(|d| d.display_id).collect();
+        assert_eq!(sec_ids, vec![100, 101]);
+
+        let single = plan_viewport_projection(&displays[1..2], &monitors[1..2], None);
+        assert_eq!(single.root.map(|(did, _)| did), Some(0));
+        assert!(single.secondary_displays.is_empty());
+
+        let empty = plan_viewport_projection(&[], &monitors, None);
+        assert!(empty.root.is_none());
+        assert!(empty.secondary_displays.is_empty());
+    }
+
+    #[test]
+    fn projection_fullscreen_sequencer_staggers_and_respects_timeout() {
+        let t0 = Instant::now();
+        let mut seq = ProjectionFullscreenSequencer::default();
+        seq.enqueue_session(vec![(100, Some(1)), (101, Some(2))], Some(Some(0)), t0);
+        assert!(seq.is_busy());
+        assert_eq!(seq.poll_next(t0), None);
+        assert_eq!(
+            seq.poll_next(t0 + Duration::from_millis(120)),
+            Some(FullscreenTarget::Secondary {
+                display_id: 100,
+                os_monitor_index: Some(1),
+            })
+        );
+        // While 100 is in flight, next target waits until entered or timeout.
+        assert_eq!(seq.poll_next(t0 + Duration::from_millis(300)), None);
+        seq.notify_entered_secondary(100, t0 + Duration::from_millis(300));
+        assert_eq!(seq.poll_next(t0 + Duration::from_millis(400)), None);
+        assert_eq!(
+            seq.poll_next(t0 + Duration::from_millis(420)),
+            Some(FullscreenTarget::Secondary {
+                display_id: 101,
+                os_monitor_index: Some(2),
+            })
+        );
+        // Simulate missed OS ack for 101 -> advances after FULLSCREEN_INFLIGHT_TIMEOUT (700 ms).
+        assert_eq!(seq.poll_next(t0 + Duration::from_millis(1119)), None);
+        assert_eq!(
+            seq.poll_next(t0 + Duration::from_millis(1120)),
+            Some(FullscreenTarget::Root {
+                os_monitor_index: Some(0),
+            })
+        );
+        seq.notify_entered_root(t0 + Duration::from_millis(1200));
+        assert_eq!(seq.poll_next(t0 + Duration::from_millis(2000)), None);
+        assert!(!seq.is_busy());
     }
 }

@@ -245,6 +245,51 @@ impl ManualPeer {
     }
 }
 
+/// 多屏远程投送时的窗口呈现方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ProjectionDisplayMode {
+    /// 每块物理屏独立进入原生全屏空间（对标微软 Windows App macOS 体验，支持手势切回桌面）。
+    #[default]
+    NativeFullscreenSpaces,
+    /// 无边框铺满各物理屏（零标题栏、零动画秒切，兼容关闭「显示器具有单独的空间」）。
+    BorderlessSpan,
+    /// 标准独立窗口（保留标题栏，按各物理屏工作区排布）。
+    WindowedMultiScreen,
+}
+
+impl ProjectionDisplayMode {
+    /// 返回全部可选投送模式，按推荐顺序排列。
+    pub const ALL: [Self; 3] = [
+        Self::NativeFullscreenSpaces,
+        Self::BorderlessSpan,
+        Self::WindowedMultiScreen,
+    ];
+
+    /// 返回适合下拉框展示的简洁中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NativeFullscreenSpaces => "原生多屏全屏空间（推荐）",
+            Self::BorderlessSpan => "无边框铺满各物理屏",
+            Self::WindowedMultiScreen => "标准独立窗口",
+        }
+    }
+
+    /// 返回悬停提示用的中文说明。
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::NativeFullscreenSpaces => {
+                "主窗口承接主屏、其余物理屏各开独立视口，错峰进入原生全屏空间（自动隐藏菜单栏与 Dock，支持手势切回桌面）。"
+            }
+            Self::BorderlessSpan => {
+                "零标题栏、无阴影、零动画瞬时铺满各物理屏逻辑边界；兼容在 macOS 关闭「显示器具有单独的空间」而不黑副屏。"
+            }
+            Self::WindowedMultiScreen => {
+                "保留系统标题栏，按各物理屏工作区自动排布，便于与本机应用并排使用。"
+            }
+        }
+    }
+}
+
 /// Desktop client configuration persisted to `client.json`.
 ///
 /// Missing JSON fields deserialize from [`AppConfig::default`] because of `#[serde(default)]`,
@@ -306,6 +351,8 @@ pub struct AppConfig {
     /// Automatically open per-monitor satellite windows when both local and remote sides have
     /// multiple displays.
     pub auto_open_multi_screen_windows: bool,
+    /// Preferred presentation mode when projecting remote displays onto local monitors.
+    pub projection_display_mode: ProjectionDisplayMode,
     /// Preferred encode quality mode: `444`, `lossless` or `adaptive`.
     ///
     /// Any other value falls back to 4:4:4 in [`Self::quality_mode`].
@@ -346,6 +393,7 @@ impl Default for AppConfig {
             match_client_resolution: false,
             multi_screen_all_at_once: true,
             auto_open_multi_screen_windows: true,
+            projection_display_mode: ProjectionDisplayMode::default(),
             quality: "444".into(),
             max_fps: 160,
             max_bitrate_kbps: 120_000,
@@ -1545,6 +1593,24 @@ mod tests {
                 "valid fresh config loads cleanly"
             );
             let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn projection_display_mode_defaults_for_legacy_json_and_roundtrips() {
+        let legacy: AppConfig = serde_json::from_str("{}").expect("legacy empty config");
+        assert_eq!(
+            legacy.projection_display_mode,
+            ProjectionDisplayMode::NativeFullscreenSpaces
+        );
+        for mode in ProjectionDisplayMode::ALL {
+            let mut cfg = AppConfig::default();
+            cfg.projection_display_mode = mode;
+            let json = serde_json::to_string(&cfg).expect("serialize config");
+            let parsed: AppConfig = serde_json::from_str(&json).expect("deserialize config");
+            assert_eq!(parsed.projection_display_mode, mode);
+            assert!(!mode.label().is_empty());
+            assert!(!mode.description().is_empty());
         }
     }
 }

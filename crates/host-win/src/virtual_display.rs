@@ -138,6 +138,181 @@ struct SavedPhysicalDisplayMode {
     /// Monitor device interface path and ContainerId verified at snapshot time. `None` only for
     /// dry-run fallback snapshots, which never reach `apply_devmode`.
     physical_identity: Option<crate::capture_dxgi_wgc::windows_dxgi::GdiPhysicalDisplayProof>,
+    /// Original relative Windows DPI step captured via `DISPLAYCONFIG_DEVICE_INFO_GET_DPI_SCALE`
+    /// (`-3`), restored after session teardown when the physical identity still matches.
+    original_dpi_rel: Option<i32>,
+}
+
+/// Supported Windows per-monitor UI scaling percentages in exact CCD step order.
+pub const WINDOWS_DPI_SCALE_TABLE: &[u16] =
+    &[100, 125, 150, 175, 200, 225, 250, 300, 350, 400, 450, 500];
+
+/// Target desktop position and DPI scale derived for one reconciled OS display output.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopPlacementPlan {
+    /// Host display identifier.
+    pub display_id: u32,
+    /// Win32 GDI source device name (e.g. `\\.\DISPLAY1`).
+    pub device_name: String,
+    /// Whether this output is an indirect virtual display (IDD).
+    pub is_virtual_idd: bool,
+    /// Target virtual-desktop X coordinate in pixels.
+    pub x: i32,
+    /// Target virtual-desktop Y coordinate in pixels.
+    pub y: i32,
+    /// Actual OS output width in pixels.
+    pub width: u32,
+    /// Actual OS output height in pixels.
+    pub height: u32,
+    /// Whether this output is the requested primary monitor.
+    pub is_primary: bool,
+    /// Quantized Windows DPI scaling percentage (member of [`WINDOWS_DPI_SCALE_TABLE`]).
+    pub target_dpi_percent: u16,
+}
+
+/// Snaps `requested` percent to the nearest legal Windows scaling tier.
+pub fn quantize_windows_dpi_percent(requested: u16) -> u16 {
+    WINDOWS_DPI_SCALE_TABLE
+        .iter()
+        .copied()
+        .min_by_key(|&tier| (i32::from(tier) - i32::from(requested)).abs())
+        .unwrap_or(100)
+}
+
+/// Computes the relative CCD DPI step (`SET_DPI_SCALE = -4`) needed to reach `target_percent`.
+///
+/// Windows `GET_DPI_SCALE (-3)` reports `min_rel <= 0 <= max_rel` where `-min_rel` is the index of
+/// the recommended scale in [`WINDOWS_DPI_SCALE_TABLE`] (index 0 is always 100%). Returns `None`
+/// when the monitor already runs at the clamped target step or when `min_rel > 0`.
+pub fn compute_dpi_relative_step(
+    min_rel: i32,
+    cur_rel: i32,
+    max_rel: i32,
+    target_percent: u16,
+) -> Option<i32> {
+    if min_rel > 0 || min_rel > max_rel {
+        return None;
+    }
+    let snapped = quantize_windows_dpi_percent(target_percent);
+    let target_idx = WINDOWS_DPI_SCALE_TABLE
+        .iter()
+        .position(|&p| p == snapped)?;
+    let rec_idx = (-min_rel) as i32;
+    let desired_rel = (target_idx as i32 - rec_idx).clamp(min_rel, max_rel);
+    (desired_rel != cur_rel).then_some(desired_rel)
+}
+
+/// Plans non-overlapping Win32 desktop positions (primary shifted to `(0, 0)`) and quantized DPI
+/// tiers from a pending [`DisplayMappingReport`] and observed OS [`DisplayTopology`].
+///
+/// Reuses [`VirtualDisplayController::assign_outputs_one_to_one`] so renumbered physical outputs
+/// whose device names still match are paired identically to report revalidation.
+pub fn plan_windows_desktop_layout(
+    report: &DisplayMappingReport,
+    actual: &DisplayTopology,
+) -> Vec<DesktopPlacementPlan> {
+    let candidates: Vec<&prismadesk_proto::DisplayMappingEntry> = report
+        .entries
+        .iter()
+        .filter(|entry| entry.status != DisplayMappingStatus::Failed && entry.applied.is_some())
+        .collect();
+    let provisionals: Vec<&DisplayDescriptor> = candidates
+        .iter()
+        .filter_map(|entry| entry.applied.as_ref())
+        .collect();
+    let actual_outputs: Vec<&DisplayDescriptor> = actual.displays.iter().collect();
+    let assignment =
+        VirtualDisplayController::assign_outputs_one_to_one(&provisionals, &actual_outputs, false);
+    let mut plans = Vec::new();
+    for (entry, matched_idx) in candidates.into_iter().zip(assignment) {
+        let Some(current) = matched_idx.and_then(|idx| actual.displays.get(idx)) else {
+            continue;
+        };
+        plans.push(DesktopPlacementPlan {
+            display_id: current.display_id,
+            device_name: current.name.clone(),
+            is_virtual_idd: current.is_virtual_idd,
+            x: entry.requested.desktop_x,
+            y: entry.requested.desktop_y,
+            width: current.width.max(1),
+            height: current.height.max(1),
+            is_primary: entry.requested.is_primary,
+            target_dpi_percent: quantize_windows_dpi_percent(entry.requested.dpi_scale_percent),
+        });
+    }
+    if plans.is_empty() {
+        return plans;
+    }
+    let anchor_idx = plans
+        .iter()
+        .position(|p| p.is_primary)
+        .or_else(|| {
+            actual
+                .displays
+                .iter()
+                .find(|d| d.is_primary)
+                .and_then(|prim| plans.iter().position(|p| p.display_id == prim.display_id))
+        })
+        .unwrap_or(0);
+    let shift_x = plans[anchor_idx].x;
+    let shift_y = plans[anchor_idx].y;
+    for plan in &mut plans {
+        plan.x = plan.x.saturating_sub(shift_x);
+        plan.y = plan.y.saturating_sub(shift_y);
+    }
+
+    // Push apart any rectangles that overlap after resolution degradation.
+    let n = plans.len();
+    let max_rounds = n.saturating_mul(4).max(1);
+    for _ in 0..max_rounds {
+        let mut moved = false;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let ax1 = i64::from(plans[i].x);
+                let ay1 = i64::from(plans[i].y);
+                let ax2 = ax1 + i64::from(plans[i].width);
+                let ay2 = ay1 + i64::from(plans[i].height);
+                let bx1 = i64::from(plans[j].x);
+                let by1 = i64::from(plans[j].y);
+                let bx2 = bx1 + i64::from(plans[j].width);
+                let by2 = by1 + i64::from(plans[j].height);
+                if !(ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2) {
+                    continue;
+                }
+                let (fixed, mover) = if j == anchor_idx { (j, i) } else { (i, j) };
+                let fx = plans[fixed].x;
+                let fy = plans[fixed].y;
+                let fw = plans[fixed].width as i32;
+                let fh = plans[fixed].height as i32;
+                let mw = plans[mover].width as i32;
+                let mh = plans[mover].height as i32;
+                let dx = (i64::from(plans[mover].x) * 2 + i64::from(mw))
+                    - (i64::from(fx) * 2 + i64::from(fw));
+                let dy = (i64::from(plans[mover].y) * 2 + i64::from(mh))
+                    - (i64::from(fy) * 2 + i64::from(fh));
+                let next = if dx.abs() >= dy.abs() {
+                    if dx < 0 {
+                        (fx.saturating_sub(mw), plans[mover].y)
+                    } else {
+                        (fx.saturating_add(fw), plans[mover].y)
+                    }
+                } else if dy < 0 {
+                    (plans[mover].x, fy.saturating_sub(mh))
+                } else {
+                    (plans[mover].x, fy.saturating_add(fh))
+                };
+                if (plans[mover].x, plans[mover].y) != next {
+                    plans[mover].x = next.0;
+                    plans[mover].y = next.1;
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    plans
 }
 
 /// RAII guard that snapshots each physical monitor's original `DEVMODEW` before any session mode
@@ -245,6 +420,7 @@ impl DisplayModeRestoreGuard {
                     SavedPhysicalDisplayMode {
                         devmode: dm,
                         physical_identity: None,
+                        original_dpi_rel: None,
                     },
                 );
             }
@@ -273,11 +449,14 @@ impl DisplayModeRestoreGuard {
                 return false;
             };
             if let Some(orig) = win32_modes::query_current_devmode(device_name) {
+                let original_dpi_rel =
+                    win32_modes::query_display_dpi_scale(device_name).map(|(_, cur, _)| cur);
                 self.saved_modes.insert(
                     device_name.to_string(),
                     SavedPhysicalDisplayMode {
                         devmode: orig,
                         physical_identity: Some(physical_identity),
+                        original_dpi_rel,
                     },
                 );
                 true
@@ -341,6 +520,21 @@ impl DisplayModeRestoreGuard {
                     device = %device_name,
                     "ChangeDisplaySettingsExW failed while restoring original physical display mode"
                 );
+            }
+            if let Some(orig_dpi_rel) = saved.original_dpi_rel {
+                if win32_modes::set_display_dpi_relative(&device_name, orig_dpi_rel) {
+                    info!(
+                        device = %device_name,
+                        scale_rel = orig_dpi_rel,
+                        "restored original physical display DPI scaling on session teardown"
+                    );
+                } else {
+                    warn!(
+                        device = %device_name,
+                        scale_rel = orig_dpi_rel,
+                        "DisplayConfigSetDeviceInfo failed while restoring original physical display DPI"
+                    );
+                }
             }
         }
     }
@@ -565,6 +759,91 @@ impl VirtualDisplayController {
     /// another ReconcileClientDisplays command produces a new report.
     pub fn take_display_mapping_report(&mut self) -> Option<DisplayMappingReport> {
         self.pending_display_mapping_report.take()
+    }
+
+    /// Applies relative Win32 desktop positions and per-monitor DPI scaling for the pending
+    /// `ReconcileClientDisplays` report on non-dry-run Windows hosts.
+    ///
+    /// Physical outputs are protected fail-closed by [`DisplayModeRestoreGuard`]: any physical
+    /// display whose identity proof cannot be captured is skipped instead of mutated. Returns
+    /// `true` when at least one OS position or DPI scale was changed.
+    pub fn apply_reconciled_os_layout_and_dpi(&mut self, actual: &DisplayTopology) -> bool {
+        if self.dry_run {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let Some(report) = self.pending_display_mapping_report.as_ref() else {
+                return false;
+            };
+            let plans = plan_windows_desktop_layout(report, actual);
+            if plans.is_empty() {
+                return false;
+            }
+            let mut safe_plans = Vec::with_capacity(plans.len());
+            for plan in plans {
+                if plan.is_virtual_idd {
+                    safe_plans.push(plan);
+                } else if self.mode_restore_guard.snapshot_original_if_needed(
+                    &plan.device_name,
+                    (plan.width, plan.height, 60),
+                ) {
+                    safe_plans.push(plan);
+                } else {
+                    warn!(
+                        device = %plan.device_name,
+                        "skipping OS position/DPI change for physical display without verified identity snapshot"
+                    );
+                }
+            }
+            if safe_plans.is_empty() {
+                return false;
+            }
+            let mut changed = false;
+            match win32_modes::apply_desktop_positions(&safe_plans) {
+                Ok(updated) if updated > 0 => {
+                    changed = true;
+                    info!(updated, "applied reconciled Win32 multi-monitor desktop positions");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    warn!("SetDisplayConfig failed to apply reconciled desktop positions: {err}");
+                }
+            }
+            for plan in &safe_plans {
+                let Some((min_rel, cur_rel, max_rel)) =
+                    win32_modes::query_display_dpi_scale(&plan.device_name)
+                else {
+                    continue;
+                };
+                if let Some(target_rel) =
+                    compute_dpi_relative_step(min_rel, cur_rel, max_rel, plan.target_dpi_percent)
+                {
+                    if win32_modes::set_display_dpi_relative(&plan.device_name, target_rel) {
+                        changed = true;
+                        info!(
+                            device = %plan.device_name,
+                            target_dpi_percent = plan.target_dpi_percent,
+                            scale_rel = target_rel,
+                            "applied per-monitor Windows DPI scaling"
+                        );
+                    } else {
+                        warn!(
+                            device = %plan.device_name,
+                            target_dpi_percent = plan.target_dpi_percent,
+                            scale_rel = target_rel,
+                            "DisplayConfigSetDeviceInfo failed to apply per-monitor DPI scaling"
+                        );
+                    }
+                }
+            }
+            changed
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = actual;
+            false
+        }
     }
 
     /// Returns whether the controller is in dry-run mode.
@@ -2840,6 +3119,267 @@ pub mod win32_modes {
 
         None
     }
+
+    #[repr(C)]
+    struct DisplayConfigSourceDpiScaleGet {
+        header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        min_scale_rel: i32,
+        cur_scale_rel: i32,
+        max_scale_rel: i32,
+    }
+
+    #[repr(C)]
+    struct DisplayConfigSourceDpiScaleSet {
+        header: windows::Win32::Devices::Display::DISPLAYCONFIG_DEVICE_INFO_HEADER,
+        scale_rel: i32,
+    }
+
+    /// Queries active CCD paths and mode info arrays using `QDC_ONLY_ACTIVE_PATHS`.
+    fn query_active_display_config() -> Result<
+        (
+            Vec<windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO>,
+            Vec<windows::Win32::Devices::Display::DISPLAYCONFIG_MODE_INFO>,
+        ),
+        String,
+    > {
+        use windows::Win32::Devices::Display::{
+            GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+        };
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+
+        let mut path_count = 0_u32;
+        let mut mode_count = 0_u32;
+        // SAFETY: `path_count` and `mode_count` are valid out pointers.
+        let size_err =
+            unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) };
+        if size_err != ERROR_SUCCESS {
+            return Err(format!("GetDisplayConfigBufferSizes failed: {}", size_err.0));
+        }
+        let mut paths = vec![Default::default(); path_count as usize];
+        let mut modes = vec![Default::default(); mode_count as usize];
+        // SAFETY: buffers match the queried capacities and remain live throughout the call.
+        let query_err = unsafe {
+            QueryDisplayConfig(
+                QDC_ONLY_ACTIVE_PATHS,
+                &mut path_count,
+                paths.as_mut_ptr(),
+                &mut mode_count,
+                modes.as_mut_ptr(),
+                None,
+            )
+        };
+        if query_err != ERROR_SUCCESS {
+            return Err(format!("QueryDisplayConfig failed: {}", query_err.0));
+        }
+        paths.truncate(path_count as usize);
+        modes.truncate(mode_count as usize);
+        Ok((paths, modes))
+    }
+
+    /// Resolves the Win32 GDI device name (`\\.\DISPLAYx`) for one CCD path source.
+    fn query_source_gdi_name(
+        path: &windows::Win32::Devices::Display::DISPLAYCONFIG_PATH_INFO,
+    ) -> Option<String> {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME, DisplayConfigGetDeviceInfo,
+        };
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        // SAFETY: header type and size match `DISPLAYCONFIG_SOURCE_DEVICE_NAME`.
+        let code = unsafe { DisplayConfigGetDeviceInfo(&mut source.header) };
+        if code != 0 {
+            return None;
+        }
+        let end = source
+            .viewGdiDeviceName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(source.viewGdiDeviceName.len());
+        Some(String::from_utf16_lossy(&source.viewGdiDeviceName[..end]))
+    }
+
+    /// Applies relative desktop coordinates in memory (deliberately omitting `SDC_SAVE_TO_DATABASE`
+    /// so abnormal termination never persists temporary remote layouts).
+    pub fn apply_desktop_positions(
+        plans: &[super::DesktopPlacementPlan],
+    ) -> Result<usize, String> {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, SDC_ALLOW_CHANGES, SDC_APPLY,
+            SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
+        };
+        use windows::Win32::Foundation::POINTL;
+
+        let (paths, mut modes) = query_active_display_config()?;
+        let mut updated = 0usize;
+        let mut planned_mode_indices = std::collections::BTreeSet::new();
+        let mut planned_right_edge = i64::MIN;
+        for path in &paths {
+            let Some(gdi_name) = query_source_gdi_name(path) else {
+                continue;
+            };
+            let Some(plan) = plans
+                .iter()
+                .find(|p| p.device_name.eq_ignore_ascii_case(&gdi_name))
+            else {
+                continue;
+            };
+            // SAFETY: `QueryDisplayConfig` populated `sourceInfo.Anonymous.modeInfoIdx` for
+            // active paths returned by `QDC_ONLY_ACTIVE_PATHS`.
+            let mode_idx = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
+            let Some(mode) = modes.get_mut(mode_idx) else {
+                continue;
+            };
+            if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                continue;
+            }
+            planned_mode_indices.insert(mode_idx);
+            // SAFETY: `infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE` identifies `sourceMode`.
+            let src = unsafe { &mut mode.Anonymous.sourceMode };
+            planned_right_edge = planned_right_edge
+                .max(i64::from(plan.x) + i64::from(src.width.max(plan.width).max(1)));
+            if src.position.x != plan.x || src.position.y != plan.y {
+                src.position = POINTL {
+                    x: plan.x,
+                    y: plan.y,
+                };
+                updated += 1;
+            }
+        }
+        // Shift any unscheduled active source (e.g. a leftover IDD monitor) out of the new
+        // bounding range so `SetDisplayConfig` does not reject the batch for overlapping rects.
+        if planned_right_edge != i64::MIN {
+            let planned_rects: Vec<(i64, i64, i64, i64)> = planned_mode_indices
+                .iter()
+                .filter_map(|&idx| {
+                    let mode = modes.get(idx)?;
+                    if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                        return None;
+                    }
+                    // SAFETY: checked `DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE`.
+                    let src = unsafe { &mode.Anonymous.sourceMode };
+                    let x1 = i64::from(src.position.x);
+                    let y1 = i64::from(src.position.y);
+                    Some((x1, y1, x1 + i64::from(src.width.max(1)), y1 + i64::from(src.height.max(1))))
+                })
+                .collect();
+            let mut next_extra_x = planned_right_edge;
+            for (idx, mode) in modes.iter_mut().enumerate() {
+                if planned_mode_indices.contains(&idx)
+                    || mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
+                {
+                    continue;
+                }
+                // SAFETY: checked `DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE`.
+                let src = unsafe { &mut mode.Anonymous.sourceMode };
+                let x1 = i64::from(src.position.x);
+                let y1 = i64::from(src.position.y);
+                let w = i64::from(src.width.max(1));
+                let h = i64::from(src.height.max(1));
+                let overlaps = planned_rects
+                    .iter()
+                    .any(|&(px1, py1, px2, py2)| x1 < px2 && px1 < x1 + w && y1 < py2 && py1 < y1 + h);
+                if overlaps {
+                    let target_x = next_extra_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                    src.position = POINTL { x: target_x, y: 0 };
+                    next_extra_x = next_extra_x.saturating_add(w);
+                    updated += 1;
+                }
+            }
+        }
+        if updated == 0 {
+            return Ok(0);
+        }
+        // Windows requires exactly one active source origin at `(0, 0)`.
+        let has_origin = modes.iter().any(|mode| {
+            if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                return false;
+            }
+            // SAFETY: checked `DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE`.
+            let pos = unsafe { mode.Anonymous.sourceMode.position };
+            pos.x == 0 && pos.y == 0
+        });
+        if !has_origin {
+            tracing::warn!(
+                "skipping SetDisplayConfig because no active display source is anchored at (0, 0)"
+            );
+            return Ok(0);
+        }
+        // SAFETY: `paths` and `modes` came directly from `QueryDisplayConfig` with only source
+        // positions modified; `SDC_SAVE_TO_DATABASE` is intentionally omitted.
+        let status = unsafe {
+            SetDisplayConfig(
+                Some(&paths),
+                Some(&modes),
+                SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES,
+            )
+        };
+        if status != 0 {
+            return Err(format!("SetDisplayConfig returned Win32 status {status}"));
+        }
+        Ok(updated)
+    }
+
+    /// Queries `(min_rel, cur_rel, max_rel)` DPI scaling steps for `device_name`.
+    pub fn query_display_dpi_scale(device_name: &str) -> Option<(i32, i32, i32)> {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE,
+            DisplayConfigGetDeviceInfo,
+        };
+        let (paths, _) = query_active_display_config().ok()?;
+        let path = paths
+            .iter()
+            .find(|p| query_source_gdi_name(p).is_some_and(|n| n.eq_ignore_ascii_case(device_name)))?;
+        let mut req = DisplayConfigSourceDpiScaleGet {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(-3),
+                size: std::mem::size_of::<DisplayConfigSourceDpiScaleGet>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            min_scale_rel: 0,
+            cur_scale_rel: 0,
+            max_scale_rel: 0,
+        };
+        // SAFETY: header type `-3` matches `DisplayConfigSourceDpiScaleGet` layout.
+        let code = unsafe { DisplayConfigGetDeviceInfo(&mut req.header) };
+        (code == 0).then_some((req.min_scale_rel, req.cur_scale_rel, req.max_scale_rel))
+    }
+
+    /// Applies relative DPI step `scale_rel` to `device_name` via `DisplayConfigSetDeviceInfo(-4)`.
+    pub fn set_display_dpi_relative(device_name: &str, scale_rel: i32) -> bool {
+        use windows::Win32::Devices::Display::{
+            DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_DEVICE_INFO_TYPE,
+            DisplayConfigSetDeviceInfo,
+        };
+        let Ok((paths, _)) = query_active_display_config() else {
+            return false;
+        };
+        let Some(path) = paths
+            .iter()
+            .find(|p| query_source_gdi_name(p).is_some_and(|n| n.eq_ignore_ascii_case(device_name)))
+        else {
+            return false;
+        };
+        let req = DisplayConfigSourceDpiScaleSet {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(-4),
+                size: std::mem::size_of::<DisplayConfigSourceDpiScaleSet>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            scale_rel,
+        };
+        // SAFETY: header type `-4` matches `DisplayConfigSourceDpiScaleSet` layout.
+        unsafe { DisplayConfigSetDeviceInfo(&req.header) == 0 }
+    }
 }
 
 #[cfg(test)]
@@ -5052,6 +5592,7 @@ mod tests {
                     SavedPhysicalDisplayMode {
                         devmode: windows::Win32::Graphics::Gdi::DEVMODEW::default(),
                         physical_identity,
+                        original_dpi_rel: None,
                     },
                 )]),
             };
@@ -5413,5 +5954,153 @@ mod tests {
             controller.idd_ownership.get(&100),
             Some(&IddOwnershipState::RemovalPending)
         );
+    }
+
+    #[test]
+    fn windows_dpi_quantize_and_relative_step_match_ccd_table() {
+        assert_eq!(quantize_windows_dpi_percent(100), 100);
+        assert_eq!(quantize_windows_dpi_percent(112), 100);
+        assert_eq!(quantize_windows_dpi_percent(113), 125);
+        assert_eq!(quantize_windows_dpi_percent(198), 200);
+        assert_eq!(quantize_windows_dpi_percent(212), 200);
+        assert_eq!(quantize_windows_dpi_percent(999), 500);
+
+        // Recommended = 100% (min_rel = 0), target 200% -> step +4.
+        assert_eq!(compute_dpi_relative_step(0, 0, 6, 200), Some(4));
+        assert_eq!(compute_dpi_relative_step(0, 4, 6, 200), None);
+        // Recommended = 150% (min_rel = -2), target 200% -> step +2; target 100% -> step -2.
+        assert_eq!(compute_dpi_relative_step(-2, 0, 4, 200), Some(2));
+        assert_eq!(compute_dpi_relative_step(-2, 0, 4, 100), Some(-2));
+        // Clamped to max_rel.
+        assert_eq!(compute_dpi_relative_step(-2, 0, 1, 300), Some(1));
+        assert_eq!(compute_dpi_relative_step(1, 0, 3, 200), None);
+    }
+
+    #[test]
+    fn plan_windows_desktop_layout_shifts_primary_to_origin_and_pushes_overlaps() {
+        let entry = |idx: u32,
+                     did: u32,
+                     req_x: i32,
+                     req_w: u32,
+                     req_h: u32,
+                     dpi: u16,
+                     is_primary: bool,
+                     status: DisplayMappingStatus| prismadesk_proto::DisplayMappingEntry {
+            display_index: idx,
+            requested: ClientMonitorSpec {
+                display_index: idx,
+                desktop_x: req_x,
+                desktop_y: 0,
+                width: req_w,
+                height: req_h,
+                refresh_hz: 60,
+                dpi_scale_percent: dpi,
+                is_primary,
+            },
+            applied: Some(DisplayDescriptor {
+                display_id: did,
+                name: format!("\\\\.\\DISPLAY{did}"),
+                gpu_adapter_name: "gpu".into(),
+                is_primary: false,
+                is_virtual_idd: did >= 100,
+                is_seamless_sandbox: false,
+                desktop_x: 0,
+                desktop_y: 0,
+                width: req_w,
+                height: req_h,
+                refresh_hz: 60,
+                dpi_scale_percent: 100,
+                hdr_enabled: false,
+            }),
+            status,
+            detail: String::new(),
+        };
+        let report = DisplayMappingReport {
+            request_id: 1,
+            entries: vec![
+                entry(0, 101, 500, 1920, 1080, 100, false, DisplayMappingStatus::Degraded),
+                entry(1, 1, 2420, 3024, 1964, 200, true, DisplayMappingStatus::Degraded),
+                entry(2, 102, 4000, 3840, 2160, 198, false, DisplayMappingStatus::Degraded),
+            ],
+        };
+        let actual = DisplayTopology {
+            displays: report
+                .entries
+                .iter()
+                .filter_map(|e| e.applied.clone())
+                .collect(),
+            privacy_blank_screen: false,
+        };
+        let plans = plan_windows_desktop_layout(&report, &actual);
+        assert_eq!(plans.len(), 3);
+        assert_eq!((plans[1].x, plans[1].y), (0, 0));
+        assert_eq!(plans[1].target_dpi_percent, 200);
+        assert_eq!(plans[0].x, -1920);
+        assert_eq!(plans[2].target_dpi_percent, 200);
+        // Verify zero overlap across all planned rectangles.
+        for i in 0..plans.len() {
+            for j in (i + 1)..plans.len() {
+                let ax2 = i64::from(plans[i].x) + i64::from(plans[i].width);
+                let ay2 = i64::from(plans[i].y) + i64::from(plans[i].height);
+                let bx2 = i64::from(plans[j].x) + i64::from(plans[j].width);
+                let by2 = i64::from(plans[j].y) + i64::from(plans[j].height);
+                let overlap = i64::from(plans[i].x) < bx2
+                    && i64::from(plans[j].x) < ax2
+                    && i64::from(plans[i].y) < by2
+                    && i64::from(plans[j].y) < ay2;
+                assert!(!overlap, "plan {i} overlaps plan {j}: {plans:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn plan_windows_desktop_layout_pairs_renumbered_physical_output_by_name() {
+        let provisional = DisplayDescriptor {
+            display_id: 7,
+            name: "\\\\.\\DISPLAY1".into(),
+            gpu_adapter_name: "gpu".into(),
+            is_primary: true,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 3024,
+            height: 1964,
+            refresh_hz: 60,
+            dpi_scale_percent: 200,
+            hdr_enabled: false,
+        };
+        let actual_renumbered = DisplayDescriptor {
+            display_id: 42,
+            ..provisional.clone()
+        };
+        let report = DisplayMappingReport {
+            request_id: 9,
+            entries: vec![prismadesk_proto::DisplayMappingEntry {
+                display_index: 0,
+                requested: ClientMonitorSpec {
+                    display_index: 0,
+                    desktop_x: 100,
+                    desktop_y: 50,
+                    width: 3024,
+                    height: 1964,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 200,
+                    is_primary: true,
+                },
+                applied: Some(provisional),
+                status: DisplayMappingStatus::Exact,
+                detail: String::new(),
+            }],
+        };
+        let actual = DisplayTopology {
+            displays: vec![actual_renumbered],
+            privacy_blank_screen: false,
+        };
+        let plans = plan_windows_desktop_layout(&report, &actual);
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].display_id, 42);
+        assert_eq!(plans[0].device_name, "\\\\.\\DISPLAY1");
+        assert_eq!((plans[0].x, plans[0].y), (0, 0));
     }
 }

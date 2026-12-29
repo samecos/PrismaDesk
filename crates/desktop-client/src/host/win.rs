@@ -1769,7 +1769,7 @@ impl HostBackend for WinBackend {
                     }
                 }
             }
-            let Some((actual, os_complete)) = refreshed else {
+            let Some((mut actual, mut os_complete)) = refreshed else {
                 let _ = virtual_display.take_display_mapping_report();
                 if !is_reconcile {
                     // No output can be considered present or capturable after total refresh failure.
@@ -1788,6 +1788,16 @@ impl HostBackend for WinBackend {
                     "OS display topology did not stabilize after IDD changes: {last_error}"
                 ));
             };
+            if is_reconcile && virtual_display.apply_reconciled_os_layout_and_dpi(&actual) {
+                #[cfg(not(test))]
+                std::thread::sleep(std::time::Duration::from_millis(80));
+                if let Ok(post_refresh) =
+                    dxgi.refresh_display_topology_with_idd_identities_complete(&identities)
+                {
+                    actual = post_refresh.topology;
+                    os_complete = post_refresh.complete;
+                }
+            }
             topo = bind_refreshed_dxgi_displays(
                 dxgi.as_mut(),
                 virtual_display,
