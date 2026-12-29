@@ -205,6 +205,12 @@ impl WinBackend {
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
+        if let Some(guidance) = rdp_session_entry_rejection(
+            &mode,
+            prismadesk_host::capture_dxgi_wgc::is_remote_desktop_session(),
+        ) {
+            return Err(guidance.to_string());
+        }
         let mut input = Win32InputInjector::new().with_dry_run(dry_run);
         let power = PowerManager::new(dry_run);
 
@@ -243,14 +249,6 @@ impl WinBackend {
                 _dry_run: dry_run,
                 ffmpeg,
             });
-        }
-
-        // An active RDP session has no capturable physical NVENC output; falling through to GDI
-        // plus a software H.264 encoder only fails later with indirect-display or oversize-mode
-        // errors that hide the real cause.
-        // SAFETY: `GetSystemMetrics` takes a plain index and returns 0 when unsupported.
-        if mode != "software" && unsafe { GetSystemMetrics(SM_REMOTESESSION) } != 0 {
-            return Err(RDP_SESSION_GUIDANCE.to_string());
         }
 
         // No NVENC: the system's own Media Foundation encoder first; external ffmpeg only when
@@ -427,7 +425,7 @@ fn try_nvenc_path() -> Option<(
     *mut c_void,
     DisplayTopology,
 )> {
-    let dxgi = match DxgiWgcCaptureBackend::new(0) {
+    let mut dxgi = match DxgiWgcCaptureBackend::new(0) {
         Ok(dxgi) => dxgi,
         Err(err) => {
             warn!("DXGI capture unavailable: {err}");
@@ -445,6 +443,19 @@ fn try_nvenc_path() -> Option<(
             return None;
         }
     };
+    let any_duplicable = topology.displays.iter().any(|display| {
+        dxgi.reconfigure_target(CaptureTarget::DesktopDisplay {
+            display_id: display.display_id,
+        })
+        .is_ok()
+    });
+    if !any_duplicable {
+        warn!(
+            displays = topology.displays.len(),
+            "DXGI enumerated displays, but none supports DuplicateOutput"
+        );
+        return None;
+    }
     let gpu_name = topology
         .displays
         .iter()
@@ -1915,7 +1926,13 @@ const GENERIC_ALL: u32 = 0x1000_0000;
 /// `GetSystemMetrics` index telling whether the session is a Remote Desktop session.
 const SM_REMOTESESSION: i32 = 0x1000;
 /// User-facing guidance when DXGI + NVENC is unavailable because the host runs inside RDP.
-const RDP_SESSION_GUIDANCE: &str = "当前处于 Windows 远程桌面 (RDP) 会话，RDP 间接显示驱动不支持 DXGI 桌面复制抓屏。请断开 Mac/其他电脑上的 Windows 远程桌面连接，在 Windows 物理控制台会话（直接连接显示器的桌面）中运行受控端；或安装 PrismaDesk 后台系统服务（--install-service）实现免 RDP 直连";
+use prismadesk_host::capture_dxgi_wgc::RDP_SESSION_GUIDANCE;
+
+/// Returns the startup rejection guidance when `WinBackend::new` is invoked inside an RDP
+/// session without an explicit `PRISMADESK_HOST_BACKEND=software` diagnostic override.
+fn rdp_session_entry_rejection(mode: &str, remote_session: bool) -> Option<&'static str> {
+    (mode != "software" && remote_session).then_some(RDP_SESSION_GUIDANCE)
+}
 /// `CreateDIBSection` compression value for uncompressed RGB data.
 const BI_RGB: u32 = 0;
 /// `CreateDIBSection` colour-use flag for direct RGB values.
@@ -6126,5 +6143,19 @@ mod tests {
             "a newly attached display must not preallocate a surface before configure_track"
         );
         assert_eq!(gdi.surfaces.len(), 1);
+    }
+
+    #[test]
+    fn rdp_entry_rejection_blocks_default_nvenc_and_mf_modes_before_probe() {
+        for mode in ["", "nvenc", "mf"] {
+            assert_eq!(
+                rdp_session_entry_rejection(mode, true),
+                Some(RDP_SESSION_GUIDANCE),
+                "mode '{mode}' must be rejected immediately in an RDP session"
+            );
+            assert_eq!(rdp_session_entry_rejection(mode, false), None);
+        }
+        assert_eq!(rdp_session_entry_rejection("software", true), None);
+        assert_eq!(rdp_session_entry_rejection("software", false), None);
     }
 }

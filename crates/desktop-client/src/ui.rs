@@ -1396,6 +1396,61 @@ enum WorkerEvent {
     },
 }
 
+/// Modal dialog warning the operator to disconnect Windows Remote Desktop (RDP) first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RdpBlockDialogKind {
+    /// This machine is inside an active Windows RDP session without `PrismaDeskService` running.
+    LocalHostInRdp,
+    /// The remote host rejected the connection at entry because it is inside a Windows RDP session.
+    RemoteHostInRdp {
+        target_label: String,
+        detail: String,
+    },
+}
+
+/// Returns whether a failure message indicates an RDP session capture block.
+fn is_rdp_session_error(detail: &str) -> bool {
+    detail.contains("远程桌面 (RDP)") || detail.contains("SM_REMOTESESSION")
+}
+
+/// Returns whether local in-process hosting must be blocked due to an active RDP session.
+fn should_block_local_rdp_hosting(
+    hosting_enabled: bool,
+    windows_service_running: bool,
+    local_rdp_active: bool,
+) -> bool {
+    hosting_enabled && !windows_service_running && local_rdp_active
+}
+
+/// Returns whether `route` points back to this machine itself (loopback IP or own `device_id`).
+fn route_targets_local_machine(route: &Route, local_device_id: &str) -> bool {
+    let own_id = local_device_id.trim();
+    match route {
+        Route::Lan {
+            addr,
+            host_device_id,
+            ..
+        } => addr.ip().is_loopback() || (!own_id.is_empty() && host_device_id.trim() == own_id),
+        Route::Cluster { device_id, .. } => !own_id.is_empty() && device_id.trim() == own_id,
+    }
+}
+
+/// Checks whether this process is running inside a Windows RDP session without software override.
+fn is_local_rdp_session_without_software_override() -> bool {
+    #[cfg(windows)]
+    {
+        let mode = std::env::var("PRISMADESK_HOST_BACKEND")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        mode != "software" && prismadesk_host::capture_dxgi_wgc::is_remote_desktop_session()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Adapts one connected viewer's live clipboard policy and underlying client session to the
 /// pure per-target clipboard dispatcher.
 struct SessionClipboardTarget<'a> {
@@ -1510,6 +1565,11 @@ pub struct DesktopApp {
     os_clipboard: prismadesk_host::clipboard_win::WinClipboardManager,
     /// True on Windows when `PrismaDeskService` (Session-0 unattended console host) is active.
     windows_service_running: bool,
+    /// Active centered modal dialog blocking RDP capture/connection attempts.
+    rdp_block_dialog: Option<RdpBlockDialogKind>,
+    /// Tracks whether the local RDP hosting warning dialog has already been raised for the current
+    /// RDP session so periodic polls do not reopen a dialog the operator dismissed.
+    local_rdp_session_warned: bool,
 }
 
 impl DesktopApp {
@@ -1633,6 +1693,8 @@ impl DesktopApp {
             #[cfg(windows)]
             os_clipboard: prismadesk_host::clipboard_win::WinClipboardManager::new(),
             windows_service_running: false,
+            rdp_block_dialog: None,
+            local_rdp_session_warned: false,
         };
         app.start_services();
         if let Some(target) = startup_target {
@@ -1723,6 +1785,47 @@ impl DesktopApp {
                         true,
                     );
                 }
+            }
+        }
+        self.sync_local_rdp_host_guard();
+    }
+
+    /// Exits fullscreen, releases input capture, and displays the centered RDP block dialog.
+    fn open_rdp_block_dialog(&mut self, kind: RdpBlockDialogKind) {
+        if self.fullscreen {
+            self.set_fullscreen(false);
+        }
+        self.release_captured_modifiers();
+        self.rdp_block_dialog = Some(kind);
+        self.ctx.request_repaint();
+    }
+
+    /// Synchronizes the local RDP hosting guard status and raises the warning dialog once per
+    /// active RDP session while in-process hosting is enabled without `PrismaDeskService`.
+    fn sync_local_rdp_host_guard(&mut self) {
+        let local_rdp_blocked = should_block_local_rdp_hosting(
+            self.cfg.is_hosting_enabled(),
+            self.windows_service_running,
+            is_local_rdp_session_without_software_override(),
+        );
+        if local_rdp_blocked {
+            {
+                let mut status = self.host_status.lock();
+                if status.last_error.is_none() {
+                    status.last_error = Some(
+                        "当前处于 Windows 远程桌面 (RDP) 会话，受控抓屏已拦截：请先断开 RDP 连接，或启用后台受控系统服务"
+                            .to_string(),
+                    );
+                }
+            }
+            if !self.local_rdp_session_warned {
+                self.local_rdp_session_warned = true;
+                self.open_rdp_block_dialog(RdpBlockDialogKind::LocalHostInRdp);
+            }
+        } else {
+            self.local_rdp_session_warned = false;
+            if self.rdp_block_dialog == Some(RdpBlockDialogKind::LocalHostInRdp) {
+                self.rdp_block_dialog = None;
             }
         }
     }
@@ -1979,6 +2082,20 @@ impl DesktopApp {
     /// token only when the target matches the exact route.
     fn queue_connect(&mut self, mut queued: QueuedConnect) -> bool {
         if self.connecting.is_some() {
+            return false;
+        }
+        if route_targets_local_machine(&queued.request.route, &self.cfg.device_id)
+            && should_block_local_rdp_hosting(
+                true,
+                self.windows_service_running,
+                is_local_rdp_session_without_software_override(),
+            )
+        {
+            self.open_rdp_block_dialog(RdpBlockDialogKind::LocalHostInRdp);
+            self.notify(
+                "已拦截：本机正处于 Windows 远程桌面 (RDP) 会话，请先断开 RDP 后再连接",
+                true,
+            );
             return false;
         }
         self.release_captured_modifiers();
@@ -2975,6 +3092,7 @@ impl DesktopApp {
                         &key,
                     );
                     let now = Instant::now();
+                    let target_label = request.label.clone();
                     let route = request.route.describe();
                     let mut recovery = self
                         .connection_recoveries
@@ -2997,7 +3115,14 @@ impl DesktopApp {
                     if self.sessions.is_empty() {
                         self.page = Page::Remote;
                     }
-                    self.notify(error, true);
+                    let is_rdp = is_rdp_session_error(&error);
+                    self.notify(error.clone(), true);
+                    if is_rdp {
+                        self.open_rdp_block_dialog(RdpBlockDialogKind::RemoteHostInRdp {
+                            target_label,
+                            detail: error,
+                        });
+                    }
                 }
             }
         }
@@ -3021,6 +3146,7 @@ impl DesktopApp {
                     self.start_services();
                 }
             }
+            self.sync_local_rdp_host_guard();
             self.peers = self
                 .discovery
                 .as_ref()
@@ -4076,6 +4202,20 @@ impl DesktopApp {
                 if let Some(error) = &status.last_error {
                     ui.colored_label(egui::Color32::from_rgb(255, 140, 140), error);
                 }
+                if should_block_local_rdp_hosting(
+                    self.cfg.is_hosting_enabled(),
+                    self.windows_service_running,
+                    is_local_rdp_session_without_software_override(),
+                ) && !status
+                    .last_error
+                    .as_deref()
+                    .is_some_and(is_rdp_session_error)
+                {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(245, 165, 80),
+                        "⚠ 当前处于 Windows 远程桌面 (RDP) 会话，受控抓屏已拦截：请先断开 RDP 连接，或启用后台受控系统服务",
+                    );
+                }
                 #[cfg(windows)]
                 if self.cfg.is_hosting_enabled() || self.windows_service_running {
                     ui.add_space(4.0);
@@ -4171,7 +4311,20 @@ impl DesktopApp {
                     .selectable_label(host_mode, "⇄ 受控主机模式（允许凭密码或无密码连接本机）")
                     .clicked()
                 {
-                    self.draft.enable_hosting();
+                    if should_block_local_rdp_hosting(
+                        true,
+                        self.windows_service_running,
+                        is_local_rdp_session_without_software_override(),
+                    ) {
+                        self.draft.enforce_controller_only();
+                        self.open_rdp_block_dialog(RdpBlockDialogKind::LocalHostInRdp);
+                        self.notify(
+                            "已拦截：当前处于 Windows 远程桌面 (RDP) 会话，请先断开 RDP 或启用后台受控系统服务",
+                            true,
+                        );
+                    } else {
+                        self.draft.enable_hosting();
+                    }
                 }
             });
             ui.horizontal(|ui| {
@@ -4346,13 +4499,28 @@ impl DesktopApp {
         ui.add_space(8.0);
         ui.horizontal(|ui| {
             if ui.button("保存并应用").clicked() {
-                self.cfg = self.draft.clone();
-                self.save_config();
-                self.start_services();
-                if self.cfg.is_hosting_enabled() && self.cfg.is_passwordless() {
-                    self.notify("设置已保存并生效：已开启无密码访问", false);
+                if self.draft.is_hosting_enabled()
+                    && should_block_local_rdp_hosting(
+                        true,
+                        self.windows_service_running,
+                        is_local_rdp_session_without_software_override(),
+                    )
+                {
+                    self.draft.enforce_controller_only();
+                    self.open_rdp_block_dialog(RdpBlockDialogKind::LocalHostInRdp);
+                    self.notify(
+                        "已拦截：当前处于 Windows 远程桌面 (RDP) 会话，请先断开 RDP 或启用后台受控系统服务",
+                        true,
+                    );
                 } else {
-                    self.notify("设置已保存并生效", false);
+                    self.cfg = self.draft.clone();
+                    self.save_config();
+                    self.start_services();
+                    if self.cfg.is_hosting_enabled() && self.cfg.is_passwordless() {
+                        self.notify("设置已保存并生效：已开启无密码访问", false);
+                    } else {
+                        self.notify("设置已保存并生效", false);
+                    }
                 }
             }
             if ui.button("放弃修改").clicked() {
@@ -4368,6 +4536,137 @@ impl DesktopApp {
             self.notify(format!("保存配置失败：{err}"), true);
         }
         self.draft = self.cfg.clone();
+    }
+
+    /// Draws the centered modal dialog instructing the operator to disconnect RDP first.
+    fn draw_rdp_block_dialog(&mut self, ctx: &egui::Context) {
+        let Some(kind) = self.rdp_block_dialog.clone() else {
+            return;
+        };
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.rdp_block_dialog = None;
+            return;
+        }
+        let screen_rect = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("rdp_block_backdrop"))
+            .order(egui::Order::Middle)
+            .fixed_pos(screen_rect.min)
+            .movable(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let (_id, rect) = ui.allocate_space(screen_rect.size());
+                let _ = ui.interact(
+                    rect,
+                    egui::Id::unique("rdp_block_backdrop_sense"),
+                    egui::Sense::click_and_drag(),
+                );
+                ui.painter().rect_filled(
+                    rect,
+                    0.0,
+                    egui::Color32::from_rgba_unmultiplied(0, 0, 0, 155),
+                );
+            });
+
+        let mut close_clicked = false;
+        let mut install_service_clicked = false;
+        let show_install_button = cfg!(windows)
+            && !self.windows_service_running
+            && matches!(kind, RdpBlockDialogKind::LocalHostInRdp);
+        egui::Area::new(egui::Id::unique("rdp_block_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .movable(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(20, 24, 33))
+                    .stroke(egui::Stroke::new(
+                        1.5,
+                        egui::Color32::from_rgb(245, 165, 80),
+                    ))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .inner_margin(egui::Margin::same(20))
+                    .show(ui, |ui| {
+                        ui.set_max_width(500.0);
+                        match &kind {
+                            RdpBlockDialogKind::LocalHostInRdp => {
+                                ui.heading(
+                                    egui::RichText::new(
+                                        "⚠ 已拦截：请先断开 Windows 远程桌面 (RDP)",
+                                    )
+                                    .color(egui::Color32::from_rgb(255, 195, 110)),
+                                );
+                                ui.add_space(10.0);
+                                ui.label(
+                                    "当前本机处于 Windows 远程桌面 (RDP) 会话，微软间接显示驱动不支持物理显卡 DXGI 桌面复制抓屏，已直接拦截以避免远端连接黑屏。",
+                                );
+                                ui.add_space(8.0);
+                                ui.label(
+                                    "处理方式：\n1. 请先断开当前 RDP 连接，在物理控制台桌面运行受控端（也可运行 scripts\\disconnect-rdp-to-console.bat 切回物理控制台）；\n2. 或点击下方按钮启用 PrismaDesk 后台受控系统服务，实现免 RDP 与锁屏/UAC 直连。",
+                                );
+                                ui.add_space(14.0);
+                                ui.horizontal(|ui| {
+                                    if show_install_button
+                                        && ui
+                                            .button("一键启用后台受控系统服务（免 RDP 直连）")
+                                            .clicked()
+                                    {
+                                        install_service_clicked = true;
+                                    }
+                                    if ui.button("我知道了（先断开 RDP）").clicked() {
+                                        close_clicked = true;
+                                    }
+                                });
+                            }
+                            RdpBlockDialogKind::RemoteHostInRdp {
+                                target_label,
+                                detail,
+                            } => {
+                                ui.heading(
+                                    egui::RichText::new("⚠ 无法连接：请先断开远端电脑的 RDP 连接")
+                                        .color(egui::Color32::from_rgb(255, 195, 110)),
+                                );
+                                ui.add_space(10.0);
+                                ui.label(format!(
+                                    "连接「{target_label}」已在入口直接拦截：远端受控电脑当前正处于 Windows 远程桌面 (RDP) 会话，无法启用物理显卡抓屏。",
+                                ));
+                                ui.add_space(8.0);
+                                ui.label(
+                                    "请先断开远端电脑上的 RDP 连接后再重新连接，或在远端电脑启用 PrismaDesk 后台受控系统服务（--install-service）。",
+                                );
+                                ui.add_space(8.0);
+                                ui.collapsing("查看拦截详情", |ui| {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(175, 185, 200),
+                                        detail,
+                                    );
+                                });
+                                ui.add_space(14.0);
+                                if ui.button("我知道了").clicked() {
+                                    close_clicked = true;
+                                }
+                            }
+                        }
+                    });
+            });
+
+        if install_service_clicked {
+            #[cfg(windows)]
+            {
+                self.cfg.enable_hosting();
+                self.save_config();
+                match crate::service_win::install_and_start(&self.cfg_path) {
+                    Ok(()) => {
+                        self.rdp_block_dialog = None;
+                        self.start_services();
+                        self.notify("后台系统服务已启用！开机锁屏与 UAC 界面均可直接连接", false);
+                    }
+                    Err(err) => self.notify(err, true),
+                }
+            }
+        } else if close_clicked {
+            self.rdp_block_dialog = None;
+        }
     }
 
     /// Advances the immersive pin-bar auto-hide gate from the latest raw pointer position.
@@ -5507,6 +5806,9 @@ impl eframe::App for DesktopApp {
                 }
             });
         }
+        if self.rdp_block_dialog.is_some() {
+            self.draw_rdp_block_dialog(ui.ctx());
+        }
         // Peers, status and stats change without input; keep the window ticking, and poll the
         // pin-bar hover/linger timers at ~60 Hz while they are pending.
         let repaint_after = if pin_bar_needs_tick || self.pin_bar.needs_fast_tick() {
@@ -5581,7 +5883,8 @@ impl eframe::App for DesktopApp {
             return;
         }
 
-        if self.page != Page::Remote || self.sessions.is_empty() {
+        if self.rdp_block_dialog.is_some() || self.page != Page::Remote || self.sessions.is_empty()
+        {
             return;
         }
         self.sync_active_session_idx();
@@ -14426,5 +14729,84 @@ mod tests {
         targets.on_satellite_focus(c, 20, false);
         targets.on_main_focus(true);
         assert_eq!(resolve(&targets, false, false), vec![1]);
+    }
+
+    #[test]
+    fn rdp_error_detection_matches_host_rejection_and_never_auto_retries() {
+        #[cfg(not(windows))]
+        let raw = "当前处于 Windows 远程桌面 (RDP) 会话，已直接拦截抓屏连接：RDP 间接显示驱动不支持物理显卡 DXGI 桌面复制";
+        #[cfg(windows)]
+        let raw = prismadesk_host::capture_dxgi_wgc::RDP_SESSION_GUIDANCE;
+        let host_reason = format!("host capture/encode failed: {raw}");
+        let ui_error = format!("连接失败：宿主采集或编码失败（{host_reason}）");
+        assert!(is_rdp_session_error(raw));
+        assert!(is_rdp_session_error(&host_reason));
+        assert!(is_rdp_session_error(&ui_error));
+        assert!(!is_rdp_session_error("连接失败：对方拒绝了访问密码"));
+
+        let class = classify_failure(&ui_error);
+        assert_eq!(class, FailureClass::HostFailure);
+        let now = Instant::now();
+        let mut recovery = RecoveryState::new("lan".into(), now);
+        recovery.fail(class, ui_error, now);
+        assert_eq!(
+            recovery.retry_at(),
+            None,
+            "RDP entry rejection must never trigger automatic retries"
+        );
+    }
+
+    #[test]
+    fn rdp_local_hosting_guard_respects_role_and_windows_service() {
+        assert!(should_block_local_rdp_hosting(true, false, true));
+        assert!(!should_block_local_rdp_hosting(false, false, true));
+        assert!(!should_block_local_rdp_hosting(true, true, true));
+        assert!(!should_block_local_rdp_hosting(true, false, false));
+    }
+
+    #[test]
+    fn rdp_loopback_precheck_distinguishes_self_from_remote_peers() {
+        let loopback_v4 = Route::Lan {
+            addr: "127.0.0.1:21121".parse().unwrap(),
+            host_device_id: "other-id".into(),
+            host_pubkey_x25519: None,
+        };
+        let loopback_v6 = Route::Lan {
+            addr: "[::1]:21121".parse().unwrap(),
+            host_device_id: "other-id".into(),
+            host_pubkey_x25519: None,
+        };
+        let same_lan_id = Route::Lan {
+            addr: "192.168.1.20:21121".parse().unwrap(),
+            host_device_id: "SELF-123".into(),
+            host_pubkey_x25519: None,
+        };
+        let remote_lan = Route::Lan {
+            addr: "192.168.1.20:21121".parse().unwrap(),
+            host_device_id: "PEER-456".into(),
+            host_pubkey_x25519: None,
+        };
+        let cluster = ServerClusterConfig {
+            signaling_endpoint: "127.0.0.1:21116".into(),
+            stun_primary: "127.0.0.1:21117".into(),
+            stun_secondary: "127.0.0.1:21118".into(),
+            relay_nodes: Vec::new(),
+            cluster_access_key: None,
+        };
+        let same_cluster_id = Route::Cluster {
+            cluster: cluster.clone(),
+            device_id: "SELF-123".into(),
+        };
+        let remote_cluster = Route::Cluster {
+            cluster,
+            device_id: "PEER-456".into(),
+        };
+        assert!(route_targets_local_machine(&loopback_v4, "SELF-123"));
+        assert!(route_targets_local_machine(&loopback_v6, "SELF-123"));
+        assert!(route_targets_local_machine(&same_lan_id, "SELF-123"));
+        assert!(route_targets_local_machine(&same_cluster_id, "SELF-123"));
+        assert!(!route_targets_local_machine(&remote_lan, "SELF-123"));
+        assert!(!route_targets_local_machine(&remote_cluster, "SELF-123"));
+        assert!(!route_targets_local_machine(&remote_cluster, "   "));
     }
 }

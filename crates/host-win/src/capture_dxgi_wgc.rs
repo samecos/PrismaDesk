@@ -22,6 +22,21 @@ use prismadesk_proto::{
 };
 use thiserror::Error;
 
+/// User-facing guidance returned when physical DXGI capture is blocked by an active RDP session.
+pub const RDP_SESSION_GUIDANCE: &str = "当前处于 Windows 远程桌面 (RDP) 会话，已直接拦截抓屏连接：RDP 间接显示驱动不支持物理显卡 DXGI 桌面复制。请先断开 Windows 远程桌面 (RDP) 连接并在物理控制台桌面运行受控端，或启用 PrismaDesk 后台系统服务（--install-service）实现免 RDP 直连";
+
+/// Returns whether the current process runs inside a Windows Remote Desktop Services (RDP) session.
+pub fn is_remote_desktop_session() -> bool {
+    #[cfg(windows)]
+    {
+        windows_dxgi::is_remote_desktop_session()
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Errors returned by a capture backend or by display identity parsing.
 #[derive(Debug, Error)]
 pub enum CaptureError {
@@ -1741,7 +1756,7 @@ pub mod windows_dxgi {
     }
 
     /// Returns whether the current process runs inside a Remote Desktop Services session.
-    fn is_remote_desktop_session() -> bool {
+    pub(super) fn is_remote_desktop_session() -> bool {
         // SAFETY: `GetSystemMetrics` takes a plain index and returns 0 when unsupported.
         unsafe { GetSystemMetrics(SM_REMOTESESSION) != 0 }
     }

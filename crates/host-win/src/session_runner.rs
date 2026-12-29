@@ -3907,6 +3907,14 @@ impl HostSessionEngine {
             use crate::capture_dxgi_wgc::windows_dxgi::DxgiWgcCaptureBackend;
             use windows::core::Interface;
 
+            if let Some(guidance) =
+                rdp_platform_best_rejection(crate::capture_dxgi_wgc::is_remote_desktop_session())
+            {
+                return Err(HostError::Capture(CaptureError::InitFailed(
+                    guidance.to_string(),
+                )));
+            }
+
             let dxgi = DxgiWgcCaptureBackend::new(0)?;
             let topo = dxgi.enumerate_displays()?;
             if topo.displays.is_empty() {
@@ -7678,6 +7686,12 @@ async fn run_peer_session(
 
 #[cfg(test)]
 mod f06_tests;
+
+/// Returns the entry rejection guidance when `new_platform_best` runs inside an RDP session.
+#[cfg(any(windows, test))]
+fn rdp_platform_best_rejection(remote_session: bool) -> Option<&'static str> {
+    remote_session.then_some(crate::capture_dxgi_wgc::RDP_SESSION_GUIDANCE)
+}
 
 #[cfg(test)]
 mod tests {
@@ -23989,5 +24003,13 @@ mod tests {
             assert!(guard.deferred_control.is_empty());
         }
         lifecycle.abort();
+    }
+
+    #[test]
+    fn rdp_platform_best_rejection_blocks_remote_desktop_entry() {
+        let guidance = rdp_platform_best_rejection(true)
+            .expect("RDP session must be rejected at platform host entry");
+        assert!(guidance.contains("远程桌面 (RDP)"));
+        assert_eq!(rdp_platform_best_rejection(false), None);
     }
 }
