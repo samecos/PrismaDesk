@@ -492,8 +492,12 @@ impl InFlightBlock {
             for d_idx in 0..self.data_shards {
                 if let Some((_, d_bytes)) = self.received.get(&d_idx) {
                     let coeff = cauchy_coeff(p_idx, d_idx, self.data_shards);
+                    if coeff == 0 {
+                        continue;
+                    }
+                    let mul_row = &GF256_MUL.0[coeff as usize];
                     for (dst_b, &src_b) in syndrome.iter_mut().zip(d_bytes.iter()) {
-                        *dst_b ^= GF256.mul(coeff, src_b);
+                        *dst_b ^= mul_row[src_b as usize];
                     }
                 }
             }
@@ -513,10 +517,12 @@ impl InFlightBlock {
             let mut rec = vec![0u8; shard_size];
             for c in 0..m {
                 let coeff = inv[r][c];
-                if coeff != 0 {
-                    for (dst_b, &src_b) in rec.iter_mut().zip(rhs[c].iter()) {
-                        *dst_b ^= GF256.mul(coeff, src_b);
-                    }
+                if coeff == 0 {
+                    continue;
+                }
+                let mul_row = &GF256_MUL.0[coeff as usize];
+                for (dst_b, &src_b) in rec.iter_mut().zip(rhs[c].iter()) {
+                    *dst_b ^= mul_row[src_b as usize];
                 }
             }
             recovered_map.insert(missing_d_idx, rec);

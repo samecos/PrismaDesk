@@ -38,7 +38,6 @@ use std::sync::atomic::AtomicBool;
 #[cfg(test)]
 
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::Receiver;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -66,8 +65,8 @@ use windows::core::{GUID, IUnknown, Interface};
 
 use super::d3d11_csc::D3d11ColorConverter;
 use super::{
-    DecodeGate, DecodeSupport, Decoder420Probe, DualPairCache, FrameSlot, KeyframeCallback,
-    RecvOutcome, recv_allowed,
+    ChunkReceiver, DecodeGate, DecodeSupport, Decoder420Probe, DualPairCache, FrameSlot,
+    KeyframeCallback, RecvOutcome, recv_allowed,
 };
 use crate::av1;
 use crate::mf::{self, ComGuard, DeviceManager};
@@ -360,7 +359,7 @@ pub fn probe_420_decoders() -> Option<Decoder420Probe> {
 /// What the Media Foundation decoder hands back when it cannot continue.
 pub struct Handback {
     /// The channel, still open, for the next decoder.
-    pub rx: Receiver<EncodedChunk>,
+    pub rx: ChunkReceiver,
     /// The newest keyframe of the stream that was being decoded, so the next decoder can start
     /// at once instead of waiting for the host's next keyframe.
     pub primed: Option<EncodedChunk>,
@@ -386,7 +385,7 @@ pub(crate) enum SessionOutcome {
 /// [`run_with_recovery`] without a keyframe recovery callback.
 #[allow(dead_code)]
 pub fn run(
-    rx: Receiver<EncodedChunk>,
+    rx: impl Into<ChunkReceiver>,
     slot: Arc<FrameSlot>,
     stop: Arc<AtomicBool>,
 ) -> Result<(), Handback> {
@@ -406,12 +405,13 @@ pub fn run(
 /// `DUAL_RECOVERY_AFTER` unpaired cycles, and return `Err(Handback)` once
 /// `MAX_DUAL_REBUILDS` rebuilds make no progress.
 pub fn run_with_recovery(
-    rx: Receiver<EncodedChunk>,
+    rx: impl Into<ChunkReceiver>,
     slot: Arc<FrameSlot>,
     stop: Arc<AtomicBool>,
     on_need_keyframe: Option<KeyframeCallback>,
     declared: Option<prismadesk_client_core::ClientCodecCapabilitiesSpec>,
 ) -> Result<(), Handback> {
+    let rx = rx.into();
     let mut session: Option<Session> = None;
     let mut primed: Option<EncodedChunk> = None;
     let mut last_kf_req: Option<Instant> = None;

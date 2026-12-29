@@ -226,6 +226,7 @@ pub fn connect(
             tracks: Arc::clone(&tracks),
             events,
             cursor: Some(Arc::clone(&cursor_slot)),
+            audio_sink: None,
         },
     ))?;
     let session = Arc::clone(&viewer_sess.session);

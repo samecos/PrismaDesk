@@ -784,8 +784,10 @@ pub struct HostSessionEngine {
     audio_scope: AudioCaptureScope,
     /// Scope change and its generation deferred so WASAPI COM calls never run under the engine lock.
     pending_audio_scope: Option<(u64, AudioCaptureScope)>,
-    /// Remote input injector.
-    input: Win32InputInjector,
+    /// Remote input injector shared with the lock-free control-loop input fast path.
+    input: Arc<Mutex<Win32InputInjector>>,
+    /// Last display surface reported as owning the visible desktop cursor.
+    last_visible_cursor_surface: Option<u64>,
     /// Host power command handler.
     power: PowerManager,
     /// Win32 clipboard manager (or isolated dry-run memory).
@@ -2594,6 +2596,7 @@ impl HostSessionEngine {
             input = input.with_dry_run(true);
         }
         input.mapper_mut().update_from_topology(&initial_topology);
+        let input = Arc::new(Mutex::new(input));
 
         let initial_display_ids = initial_topology
             .displays
@@ -2652,6 +2655,7 @@ impl HostSessionEngine {
             audio_scope,
             pending_audio_scope: None,
             input,
+            last_visible_cursor_surface: None,
             power,
             clipboard,
             last_clipboard: None,
@@ -2981,7 +2985,7 @@ impl HostSessionEngine {
     /// Keeps seamless input coordinate mapping aligned when a sandbox display exists.
     fn update_seamless_input_mapper(&mut self, updated: &DisplayTopology) {
         if self.seamless.sandbox_display_id().is_some() {
-            self.input.mapper_mut().update_from_topology(updated);
+            self.input.lock().mapper_mut().update_from_topology(updated);
         }
     }
 
@@ -3049,7 +3053,7 @@ impl HostSessionEngine {
                 if let Some(mapped) = &mut self.mapped_display_ids {
                     mapped.retain(|display_id| !self.excluded_display_ids.contains(display_id));
                 }
-                self.input.mapper_mut().update_from_topology(&updated);
+                self.input.lock().mapper_mut().update_from_topology(&updated);
                 actions.push(SessionOutboundAction::Control(
                     ControlMessage::DisplayTopologyChanged(updated),
                 ));
@@ -3328,10 +3332,10 @@ impl HostSessionEngine {
                 }
             }
             if let SeamlessWindowEvent::WindowCreated { meta } = &ev {
-                self.input.mapper_mut().register_seamless_window(meta);
+                self.input.lock().mapper_mut().register_seamless_window(meta);
             }
             if let SeamlessWindowEvent::WindowClosed { window_id } = &ev {
-                self.input.mapper_mut().remove_surface(*window_id);
+                self.input.lock().mapper_mut().remove_surface(*window_id);
             }
             actions.push(SessionOutboundAction::Control(
                 ControlMessage::SeamlessEvent(ev),
@@ -4291,7 +4295,7 @@ impl HostSessionEngine {
             self.pending_physical_topology = None;
             if !self.suspended_physical_displays.is_empty() {
                 self.suspended_physical_displays.clear();
-                self.input.mapper_mut().update_from_topology(&previous);
+                self.input.lock().mapper_mut().update_from_topology(&previous);
             }
             return Vec::new();
         }
@@ -4337,7 +4341,7 @@ impl HostSessionEngine {
                         .suspended_physical_displays
                         .contains(&display.display_id)
                 });
-                self.input.mapper_mut().update_from_topology(&paused);
+                self.input.lock().mapper_mut().update_from_topology(&paused);
             }
             self.pending_physical_topology = Some(observation);
             debug!(
@@ -4390,7 +4394,7 @@ impl HostSessionEngine {
         );
         self.virtual_display
             .commit_physical_display_topology(merged.clone());
-        self.input.mapper_mut().update_from_topology(&merged);
+        self.input.lock().mapper_mut().update_from_topology(&merged);
         actions.push(SessionOutboundAction::Control(
             ControlMessage::DisplayTopologyChanged(merged),
         ));
@@ -4409,8 +4413,14 @@ impl HostSessionEngine {
     }
 
     /// Returns the input injector for inspection or tests.
-    pub fn input_injector(&self) -> &Win32InputInjector {
-        &self.input
+    pub fn input_injector(&self) -> parking_lot::MutexGuard<'_, Win32InputInjector> {
+        self.input.lock()
+    }
+
+    /// Returns a cloneable handle to the input injector so authenticated input batches can be
+    /// injected without blocking on the engine lock held by capture and encoding.
+    pub fn input_handle(&self) -> Arc<Mutex<Win32InputInjector>> {
+        Arc::clone(&self.input)
     }
 
     /// Returns the power manager.
@@ -5081,7 +5091,7 @@ impl HostSessionEngine {
                 }
             }
             ControlMessage::InputBatch(events) => {
-                self.input.inject_batch(&events)?;
+                self.input.lock().inject_batch(&events)?;
             }
             ControlMessage::Clipboard(payload) => {
                 debug!("received remote clipboard synchronization payload");
@@ -5528,15 +5538,19 @@ impl HostSessionEngine {
         for ev in &diffs {
             match ev {
                 SeamlessWindowEvent::WindowCreated { meta } => {
-                    self.input.mapper_mut().register_seamless_window(meta);
+                    self.input.lock().mapper_mut().register_seamless_window(meta);
                 }
                 SeamlessWindowEvent::WindowClosed { window_id } => {
-                    self.input.mapper_mut().remove_surface(*window_id);
+                    self.input.lock().mapper_mut().remove_surface(*window_id);
                 }
                 _ => {}
             }
         }
         out.seamless_events = diffs;
+        out.cursors = crate::capture_dxgi_wgc::select_authoritative_cursor_updates(
+            out.cursors,
+            &mut self.last_visible_cursor_surface,
+        );
 
         Ok(out)
     }
@@ -6732,6 +6746,84 @@ async fn admit_track_configuration(
     Err(last_error.unwrap_or_else(|| "reliable track configuration admission failed".into()))
 }
 
+fn video_burst_pace(total_shards: usize) -> Option<Duration> {
+    if total_shards <= 16 {
+        return None;
+    }
+    let bursts = total_shards.div_ceil(8).max(1) as u32;
+    Some(
+        (Duration::from_millis(4) / bursts)
+            .clamp(Duration::from_micros(100), Duration::from_micros(500)),
+    )
+}
+
+fn coalesce_host_input_events(
+    events: &[prismadesk_proto::InputEvent],
+) -> Vec<prismadesk_proto::InputEvent> {
+    use prismadesk_proto::InputEvent;
+    if events.len() <= 1 {
+        return events.to_vec();
+    }
+    let mut out = Vec::with_capacity(events.len());
+    let mut pending_abs: Option<(u64, f32, f32)> = None;
+    let mut pending_rel: Option<(i32, i32)> = None;
+    for ev in events {
+        match *ev {
+            InputEvent::MouseMoveAbsolute {
+                surface_id,
+                norm_x,
+                norm_y,
+            } => {
+                if let Some((dx, dy)) = pending_rel.take()
+                    && (dx != 0 || dy != 0)
+                {
+                    out.push(InputEvent::MouseMoveRelative { dx, dy });
+                }
+                pending_abs = Some((surface_id, norm_x, norm_y));
+            }
+            InputEvent::MouseMoveRelative { dx, dy } => {
+                if let Some((surface_id, norm_x, norm_y)) = pending_abs.take() {
+                    out.push(InputEvent::MouseMoveAbsolute {
+                        surface_id,
+                        norm_x,
+                        norm_y,
+                    });
+                }
+                let (px, py) = pending_rel.unwrap_or((0, 0));
+                pending_rel = Some((px.saturating_add(dx), py.saturating_add(dy)));
+            }
+            _ => {
+                if let Some((surface_id, norm_x, norm_y)) = pending_abs.take() {
+                    out.push(InputEvent::MouseMoveAbsolute {
+                        surface_id,
+                        norm_x,
+                        norm_y,
+                    });
+                }
+                if let Some((dx, dy)) = pending_rel.take()
+                    && (dx != 0 || dy != 0)
+                {
+                    out.push(InputEvent::MouseMoveRelative { dx, dy });
+                }
+                out.push(ev.clone());
+            }
+        }
+    }
+    if let Some((surface_id, norm_x, norm_y)) = pending_abs.take() {
+        out.push(InputEvent::MouseMoveAbsolute {
+            surface_id,
+            norm_x,
+            norm_y,
+        });
+    }
+    if let Some((dx, dy)) = pending_rel.take()
+        && (dx != 0 || dy != 0)
+    {
+        out.push(InputEvent::MouseMoveRelative { dx, dy });
+    }
+    out
+}
+
 fn spawn_egress_task(
     transport: Arc<HybridSessionTransport>,
     media: Arc<MediaGate>,
@@ -6743,6 +6835,7 @@ fn spawn_egress_task(
         let mut pending = PendingEgressFrames::new(Arc::clone(&media_queue));
         let mut next_track_id = 0_u16;
         let mut last_send_error: Option<String> = None;
+        let mut next_video_burst_at: Option<Instant> = None;
         // A track becomes eligible only after its actual configuration entered reliable transport.
         let mut ready_tracks = BTreeSet::new();
         loop {
@@ -6756,7 +6849,13 @@ fn spawn_egress_task(
                 }
                 Some(item) = retransmit_rx.recv() => (Some(item), false),
                 item = media_queue.pop() => (Some(item), true),
-                _ = tokio::task::yield_now(), if !pending.is_empty() => (None, false),
+                _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                    next_video_burst_at.unwrap_or_else(Instant::now),
+                )), if !pending.is_empty() && next_video_burst_at.is_some() => {
+                    next_video_burst_at = None;
+                    (None, false)
+                }
+                _ = tokio::task::yield_now(), if !pending.is_empty() && next_video_burst_at.is_none() => (None, false),
             };
             let mut control_handled = false;
             match item {
@@ -6925,7 +7024,8 @@ fn spawn_egress_task(
                 None => {}
             }
             let mut recovery_track = None;
-            if !control_handled {
+            if !control_handled && next_video_burst_at.is_none_or(|at| Instant::now() >= at) {
+                next_video_burst_at = None;
                 if let Some(track_id) = pending.next_track(next_track_id) {
                     next_track_id = track_id.saturating_add(1);
                     let done;
@@ -6969,9 +7069,17 @@ fn spawn_egress_task(
                         }
                         frame.offset = end;
                         done = !valid || frame.offset >= frame.batch.len();
+                        if !done
+                            && let Some(gap) = video_burst_pace(frame.batch.len())
+                        {
+                            next_video_burst_at = Some(Instant::now() + gap);
+                        }
                     }
                     if done {
                         let _ = pending.remove(track_id);
+                        if pending.is_empty() {
+                            next_video_burst_at = None;
+                        }
                     }
                 }
             }
@@ -7178,6 +7286,8 @@ async fn run_peer_session(
     let media = Arc::clone(&initial_engine.media);
     let capture_handle = initial_engine.capture_handle();
     let audio_handle = initial_engine.audio_handle();
+    let input_handle = initial_engine.input_handle();
+    let authenticated_flag = Arc::new(AtomicBool::new(initial_engine.is_authenticated()));
     let audio_lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
     initial_engine.set_audio_lifecycle(audio_lifecycle.clone());
     let engine = Arc::new(Mutex::new(initial_engine));
@@ -7418,6 +7528,9 @@ async fn run_peer_session(
         let mut next_privacy_poll = Instant::now();
         let mut next_physical_topology_poll = Instant::now() + PHYSICAL_TOPOLOGY_POLL_INTERVAL;
         let physical_topology_poll_in_flight = Arc::new(AtomicBool::new(false));
+        let (physical_poll_tx, mut physical_poll_rx) =
+            tokio::sync::mpsc::unbounded_channel::<Result<PhysicalTopologyObservation, CaptureError>>();
+        let mut physical_poll_queued = false;
         loop {
             if preempted.load(std::sync::atomic::Ordering::Acquire) {
                 info!(
@@ -7469,18 +7582,45 @@ async fn run_peer_session(
                 }
             }
             if now >= next_physical_topology_poll {
-                // Unauthenticated sessions never read the OS topology. The OS enumeration runs
-                // on the blocking pool with only the capture lock, never the engine lock. A
-                // stalled or failed read is reported as a failed observation so the engine
-                // keeps the previous topology; the in-flight guard prevents timed-out tasks
-                // from piling up until the blocking call returns.
-                if engine.lock().is_authenticated() {
-                    let observation = refresh_physical_topology_off_lock(
-                        Arc::clone(&capture_handle),
-                        Arc::clone(&physical_topology_poll_in_flight),
-                        PHYSICAL_TOPOLOGY_POLL_TIMEOUT,
-                    )
-                    .await;
+                if !physical_poll_queued && authenticated_flag.load(Ordering::Acquire) {
+                    physical_poll_queued = true;
+                    let capture = Arc::clone(&capture_handle);
+                    let in_flight = Arc::clone(&physical_topology_poll_in_flight);
+                    let poll_tx = physical_poll_tx.clone();
+                    tokio::spawn(async move {
+                        let observation = refresh_physical_topology_off_lock(
+                            capture,
+                            in_flight,
+                            PHYSICAL_TOPOLOGY_POLL_TIMEOUT,
+                        )
+                        .await;
+                        let _ = poll_tx.send(observation);
+                    });
+                }
+                next_physical_topology_poll = Instant::now() + PHYSICAL_TOPOLOGY_POLL_INTERVAL;
+            }
+            // Bound privacy, physical hotplug and preemption latency on a quiet control channel.
+            let wait_now = Instant::now();
+            let wait = liveness
+                .silence_remaining(wait_now)
+                .min(next_privacy_poll.saturating_duration_since(wait_now))
+                .min(next_physical_topology_poll.saturating_duration_since(wait_now));
+            enum ControlStep {
+                Inbound(Result<InboundMediaEvent, prismadesk_net::NetError>),
+                Topology(Option<Result<PhysicalTopologyObservation, CaptureError>>),
+                Timeout,
+            }
+            let step = tokio::select! {
+                biased;
+                obs = physical_poll_rx.recv(), if physical_poll_queued => ControlStep::Topology(obs),
+                res = tokio::time::timeout(wait, transport.recv_event()) => match res {
+                    Ok(ev) => ControlStep::Inbound(ev),
+                    Err(_) => ControlStep::Timeout,
+                },
+            };
+            match step {
+                ControlStep::Topology(Some(observation)) => {
+                    physical_poll_queued = false;
                     let epoch = media.current();
                     let close_session = {
                         let mut guard = engine.lock();
@@ -7509,25 +7649,31 @@ async fn run_peer_session(
                         );
                         break;
                     }
+                    continue;
                 }
-                next_physical_topology_poll = Instant::now() + PHYSICAL_TOPOLOGY_POLL_INTERVAL;
-            }
-            // Bound privacy, physical hotplug and preemption latency on a quiet control channel.
-            let wait_now = Instant::now();
-            let wait = liveness
-                .silence_remaining(wait_now)
-                .min(next_privacy_poll.saturating_duration_since(wait_now))
-                .min(next_physical_topology_poll.saturating_duration_since(wait_now));
-            match tokio::time::timeout(wait, transport.recv_event()).await {
-                Ok(Ok(InboundMediaEvent::Control(ctrl_msg))) => {
+                ControlStep::Topology(None) => {
+                    physical_poll_queued = false;
+                    continue;
+                }
+                ControlStep::Inbound(Ok(InboundMediaEvent::Control(ctrl_msg))) => {
                     liveness.on_inbound(Instant::now());
                     if let ControlMessage::Ping { client_send_us } = &ctrl_msg {
-                        // Same-machine measurement: how long the ping waited before the host
-                        // control loop picked it up (socket queue + engine lock).
                         debug!(
                             queue_delay_us = now_us().saturating_sub(*client_send_us),
                             "control ping reached the host"
                         );
+                    }
+                    // Off-lock input fast path: never stall mouse/keyboard behind capture/encode.
+                    if let ControlMessage::InputBatch(events) = &ctrl_msg
+                        && authenticated_flag.load(Ordering::Acquire)
+                    {
+                        let merged = coalesce_host_input_events(events);
+                        if !merged.is_empty()
+                            && let Err(err) = input_handle.lock().inject_batch(&merged)
+                        {
+                            warn!("off-lock input injection failed: {err}");
+                        }
+                        continue;
                     }
                     // Resolve the observed peer source before taking the engine lock. Relay paths
                     // report the shared relay address, so they are bucketed globally only.
@@ -7544,6 +7690,9 @@ async fn run_peer_session(
                     let (retransmit, close_session, authenticated_now) = {
                         let guard = engine.lock();
                         let mut authenticated_now = false;
+                        if guard.is_authenticated() {
+                            authenticated_flag.store(true, Ordering::Release);
+                        }
                         if !ownership_claimed && guard.is_authenticated() {
                             ownership_claimed = true;
                             claim_host_display_ownership(&host_device_id, session_id);
@@ -7598,17 +7747,17 @@ async fn run_peer_session(
                         break;
                     }
                 }
-                Ok(Ok(InboundMediaEvent::PathPromoted(new_path))) => {
+                ControlStep::Inbound(Ok(InboundMediaEvent::PathPromoted(new_path))) => {
                     liveness.on_inbound(Instant::now());
                     info!(
                         ?new_path,
                         "hot-promoted session transport from Relay to Direct P2P"
                     );
                 }
-                Ok(Ok(_)) => {
+                ControlStep::Inbound(Ok(_)) => {
                     liveness.on_inbound(Instant::now());
                 }
-                Ok(Err(err)) => {
+                ControlStep::Inbound(Err(err)) => {
                     if liveness.on_recv_error(Instant::now()) {
                         info!(session_id, "peer socket is gone ({err}); ending session");
                         break;
@@ -7618,7 +7767,7 @@ async fn run_peer_session(
                     // pause between attempts so a dead peer cannot spin a core while we wait it out.
                     tokio::time::sleep(RECV_ERROR_BACKOFF).await;
                 }
-                Err(_elapsed) => {
+                ControlStep::Timeout => {
                     if preempted.load(std::sync::atomic::Ordering::Acquire) {
                         info!(
                             session_id,

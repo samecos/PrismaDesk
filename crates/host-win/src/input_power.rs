@@ -141,16 +141,36 @@ impl SurfaceCoordinateMapper {
     /// Converts normalized `[0.0, 1.0]` coordinates on `surface_id` into Win32 virtual-desktop
     /// normalized `[0, 65535]` coordinates for `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`.
     ///
-    /// Coordinates are clamped to `[0.0, 1.0]`, mapped across the surface's `0..=width-1` and
-    /// `0..=height-1` pixel extents, then scaled against the virtual desktop box and rounded.
-    /// Seamless window surfaces take precedence over display surfaces with the same id. Returns
-    /// `None` when `surface_id` is neither a registered seamless window nor a current display, so
-    /// input for a removed surface is never redirected to the whole desktop.
+    /// Uses [`Self::virtual_desktop`] as the bounding box; live Windows injection passes the
+    /// real OS `SM_*VIRTUALSCREEN` rectangle through
+    /// [`Self::map_to_win32_virtual_desktop_with_bounds`].
     pub fn map_to_win32_virtual_desktop(
         &self,
         surface_id: u64,
         norm_x: f32,
         norm_y: f32,
+    ) -> Option<(i32, i32)> {
+        self.map_to_win32_virtual_desktop_with_bounds(
+            surface_id,
+            norm_x,
+            norm_y,
+            self.virtual_desktop,
+        )
+    }
+
+    /// Converts normalized `[0.0, 1.0]` coordinates on `surface_id` into Win32 virtual-desktop
+    /// `[0, 65535]` coordinates against an explicit virtual-desktop bounding box `vd`.
+    ///
+    /// Uses pixel-center `floor((offset + 0.5) * 65536 / len)` mapping so Win32's kernel inverse
+    /// `floor(abs * len / 65536)` lands on the exact target pixel without systematic rounding bias,
+    /// while pinning exact boundary pixels to `0` and `65535`. Seamless window surfaces take
+    /// precedence over display surfaces with the same id; unknown surfaces return `None`.
+    pub fn map_to_win32_virtual_desktop_with_bounds(
+        &self,
+        surface_id: u64,
+        norm_x: f32,
+        norm_y: f32,
+        vd: VirtualDesktopBounds,
     ) -> Option<(i32, i32)> {
         let nx = norm_x.clamp(0.0, 1.0) as f64;
         let ny = norm_y.clamp(0.0, 1.0) as f64;
@@ -165,16 +185,22 @@ impl SurfaceCoordinateMapper {
         let px = target.x as f64 + nx * target.width.saturating_sub(1) as f64;
         let py = target.y as f64 + ny * target.height.saturating_sub(1) as f64;
 
-        let vd_w = self.virtual_desktop.width.saturating_sub(1).max(1) as f64;
-        let vd_h = self.virtual_desktop.height.saturating_sub(1).max(1) as f64;
+        let map_axis = |p: f64, vd_min: i32, vd_len: u32| -> i32 {
+            if vd_len <= 1 || p <= vd_min as f64 {
+                return 0;
+            }
+            if p >= vd_min as f64 + (vd_len - 1) as f64 {
+                return 65535;
+            }
+            (((p - vd_min as f64) + 0.5) * 65536.0 / vd_len as f64)
+                .floor()
+                .clamp(0.0, 65535.0) as i32
+        };
 
-        let abs_x = (((px - self.virtual_desktop.left as f64) * 65535.0) / vd_w)
-            .clamp(0.0, 65535.0)
-            .round() as i32;
-        let abs_y = (((py - self.virtual_desktop.top as f64) * 65535.0) / vd_h)
-            .clamp(0.0, 65535.0)
-            .round() as i32;
-        Some((abs_x, abs_y))
+        Some((
+            map_axis(px, vd.left, vd.width),
+            map_axis(py, vd.top, vd.height),
+        ))
     }
 }
 
@@ -250,6 +276,49 @@ mod surface_coordinate_tests {
             mapper.map_to_win32_virtual_desktop(0, 1.0, 1.0),
             Some((65535, 65535))
         );
+    }
+
+    #[test]
+    fn explicit_os_virtual_desktop_bounds_prevent_excluded_monitor_shift() {
+        // Session topology only exposes display 1 (1920x1080 at x=0), while the real OS virtual
+        // desktop also includes an excluded monitor to its left (-1920..0).
+        let mut mapper = SurfaceCoordinateMapper::default();
+        mapper.update_from_topology(&topology(vec![display(1, 0, 0, 1920, 1080)]));
+        let os_vd = VirtualDesktopBounds {
+            left: -1920,
+            top: 0,
+            width: 3840,
+            height: 1080,
+        };
+        let (abs_x, abs_y) = mapper
+            .map_to_win32_virtual_desktop_with_bounds(1, 0.0, 0.0, os_vd)
+            .expect("mapped against live OS bounds");
+        let reconstructed_x = -1920 + ((abs_x as i64 * 3840) / 65536) as i32;
+        let reconstructed_y = ((abs_y as i64 * 1080) / 65536) as i32;
+        assert_eq!((reconstructed_x, reconstructed_y), (0, 0));
+    }
+
+    #[test]
+    fn pixel_center_mapping_is_exact_bijection_across_1920x1080() {
+        let mut mapper = SurfaceCoordinateMapper::default();
+        mapper.update_from_topology(&topology(vec![display(0, 0, 0, 1920, 1080)]));
+        let vd = mapper.virtual_desktop;
+        for px in 0..1920u32 {
+            let nx = px as f32 / 1919.0;
+            let (abs_x, _) = mapper
+                .map_to_win32_virtual_desktop_with_bounds(0, nx, 0.0, vd)
+                .unwrap();
+            let got_px = (abs_x as i64 * 1920) / 65536;
+            assert_eq!(got_px, px as i64, "x mismatch at px={px} abs_x={abs_x}");
+        }
+        for py in 0..1080u32 {
+            let ny = py as f32 / 1079.0;
+            let (_, abs_y) = mapper
+                .map_to_win32_virtual_desktop_with_bounds(0, 0.0, ny, vd)
+                .unwrap();
+            let got_py = (abs_y as i64 * 1080) / 65536;
+            assert_eq!(got_py, py as i64, "y mismatch at py={py} abs_y={abs_y}");
+        }
     }
 }
 
@@ -556,13 +625,20 @@ impl Win32InputInjector {
         #[cfg(windows)]
         {
             windows_input::sync_thread_to_input_desktop();
+            let vd = windows_input::live_win32_virtual_desktop_bounds()
+                .unwrap_or(self.mapper.virtual_desktop);
             let mut all_inputs = Vec::with_capacity(events.len() * 2);
             for ev in events {
                 self.injected_count += 1;
                 if let Some((keys, buttons)) = self.update_held_tracker(ev) {
                     windows_input::append_release_inputs(&keys, &buttons, &mut all_inputs);
                 } else {
-                    windows_input::append_event_inputs(&self.mapper, ev, &mut all_inputs);
+                    windows_input::append_event_inputs_with_bounds(
+                        &self.mapper,
+                        vd,
+                        ev,
+                        &mut all_inputs,
+                    );
                 }
             }
             if !all_inputs.is_empty() {
@@ -709,7 +785,7 @@ pub mod windows_input {
     };
 
     use super::{
-        InputPowerError, PRISMA_INJECTED_MAGIC, SurfaceCoordinateMapper,
+        InputPowerError, PRISMA_INJECTED_MAGIC, SurfaceCoordinateMapper, VirtualDesktopBounds,
         mouse_button_to_win32_flags, touch_phase_mouse_transition, wheel_delta_to_win32,
     };
 
@@ -723,6 +799,36 @@ pub mod windows_input {
         fn SetThreadDesktop(desktop: *mut c_void) -> i32;
         /// Closes a desktop handle opened by `OpenInputDesktop`; returns non-zero on success.
         fn CloseDesktop(desktop: *mut c_void) -> i32;
+        /// Reads Win32 system metrics (used for live `SM_*VIRTUALSCREEN` bounds).
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+
+    /// Reads the live Win32 virtual desktop bounds (`SM_*VIRTUALSCREEN`).
+    ///
+    /// Using the live OS bounds guarantees `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`
+    /// stays accurate even when a session excludes or temporarily suspends one or more monitors.
+    pub fn live_win32_virtual_desktop_bounds() -> Option<VirtualDesktopBounds> {
+        const SM_XVIRTUALSCREEN: i32 = 76;
+        const SM_YVIRTUALSCREEN: i32 = 77;
+        const SM_CXVIRTUALSCREEN: i32 = 78;
+        const SM_CYVIRTUALSCREEN: i32 = 79;
+        // SAFETY: `GetSystemMetrics` takes integer metric IDs and no pointers.
+        unsafe {
+            let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if width > 0 && height > 0 {
+                Some(VirtualDesktopBounds {
+                    left,
+                    top,
+                    width: width as u32,
+                    height: height as u32,
+                })
+            } else {
+                None
+            }
+        }
     }
 
     /// Switches the calling thread to the currently active input desktop (`WinSta0\Default` or
@@ -823,6 +929,17 @@ pub mod windows_input {
         event: &InputEvent,
         inputs: &mut Vec<INPUT>,
     ) {
+        append_event_inputs_with_bounds(mapper, mapper.virtual_desktop, event, inputs);
+    }
+
+    /// Translates one `InputEvent` into Win32 `INPUT` structs against explicit virtual-desktop
+    /// bounds `vd`.
+    pub fn append_event_inputs_with_bounds(
+        mapper: &SurfaceCoordinateMapper,
+        vd: VirtualDesktopBounds,
+        event: &InputEvent,
+        inputs: &mut Vec<INPUT>,
+    ) {
         match event {
             InputEvent::MouseMoveAbsolute {
                 surface_id,
@@ -830,7 +947,7 @@ pub mod windows_input {
                 norm_y,
             } => {
                 let Some((abs_x, abs_y)) =
-                    mapper.map_to_win32_virtual_desktop(*surface_id, *norm_x, *norm_y)
+                    mapper.map_to_win32_virtual_desktop_with_bounds(*surface_id, *norm_x, *norm_y, vd)
                 else {
                     return;
                 };
@@ -913,7 +1030,7 @@ pub mod windows_input {
                 ..
             } => {
                 let Some((abs_x, abs_y)) =
-                    mapper.map_to_win32_virtual_desktop(*surface_id, *norm_x, *norm_y)
+                    mapper.map_to_win32_virtual_desktop_with_bounds(*surface_id, *norm_x, *norm_y, vd)
                 else {
                     return;
                 };

@@ -25,18 +25,20 @@ use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::ptr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
+use parking_lot::Mutex;
 use prismadesk_host::NvEncTuningInfo;
 use prismadesk_host::audio_wasapi::{
     AudioCaptureBackend, AudioCaptureConfig, create_best_audio_capturer,
 };
 use prismadesk_host::capture_dxgi_wgc::{
     CaptureError as DxgiCaptureError, CaptureTarget, CursorShapeCache, FrameCaptureBackend,
-    IddOsIdentity, windows_dxgi::DxgiWgcCaptureBackend,
+    IddOsIdentity, select_authoritative_cursor_updates, windows_dxgi::DxgiWgcCaptureBackend,
 };
 use prismadesk_host::clipboard_win::WinClipboardManager;
 use prismadesk_host::encode_nvenc::{
@@ -146,6 +148,8 @@ pub struct WinBackend {
     tracks: BTreeMap<u32, Track>,
     /// Newest cursor update per `display_id` received alongside a captured frame.
     latest_cursor: BTreeMap<u32, CursorFastUpdate>,
+    /// Last display surface reported as owning the visible desktop cursor.
+    last_visible_cursor_surface: Option<u64>,
     /// Per-display keyframe recovery state. A request stays pending until an encoded output
     /// confirms a keyframe, and fallback requests after failed invalidation are rate-limited.
     keyframe_recovery: KeyframeRecovery,
@@ -156,8 +160,8 @@ pub struct WinBackend {
     /// Last frame id emitted by each GDI software track. `MfEncoder` does not expose its
     /// private counter, so the backend tracks emitted ids to keep replacements continuous.
     gdi_last_frame_ids: BTreeMap<u32, u32>,
-    /// Local mouse / keyboard injector, or a recorder when dry-run input is enabled.
-    input: Win32InputInjector,
+    /// Local mouse / keyboard injector shared with the dedicated low-latency input thread.
+    input: Arc<Mutex<Win32InputInjector>>,
     /// Local power / SAS command executor, in dry-run mode as set by `PowerManager::new`.
     power: PowerManager,
     /// Local host clipboard bridge.
@@ -236,11 +240,12 @@ impl WinBackend {
                 software: SoftwareEncoder::Mf,
                 tracks: BTreeMap::new(),
                 latest_cursor: BTreeMap::new(),
+                last_visible_cursor_surface: None,
                 keyframe_recovery: KeyframeRecovery::new(),
                 quality_reports: BTreeMap::new(),
                 profiles: BTreeMap::new(),
                 gdi_last_frame_ids: BTreeMap::new(),
-                input,
+                input: Arc::new(parking_lot::Mutex::new(input)),
                 power,
                 clipboard: WinClipboardManager::new().with_dry_run(dry_run),
                 audio: (!dry_run)
@@ -290,11 +295,12 @@ impl WinBackend {
             software,
             tracks: BTreeMap::new(),
             latest_cursor: BTreeMap::new(),
+            last_visible_cursor_surface: None,
             keyframe_recovery: KeyframeRecovery::new(),
             quality_reports: BTreeMap::new(),
             profiles: BTreeMap::new(),
             gdi_last_frame_ids: BTreeMap::new(),
-            input,
+            input: Arc::new(parking_lot::Mutex::new(input)),
             power,
             clipboard: WinClipboardManager::new().with_dry_run(dry_run),
             audio: (!dry_run).then(|| create_best_audio_capturer(AudioCaptureConfig::default())),
@@ -1204,7 +1210,7 @@ impl HostBackend for WinBackend {
             Capture::Gdi(gdi) => gdi.apply_physical_topology(&topology),
         }
         self.topology = topology;
-        self.input.mapper_mut().update_from_topology(&self.topology);
+        self.input.lock().mapper_mut().update_from_topology(&self.topology);
     }
 
     /// Creates or reconfigures the encoder for `display_id`.
@@ -1555,7 +1561,7 @@ impl HostBackend for WinBackend {
     /// rotation delay for non-anchor tracks. The GDI path still reads the live Win32 cursor at
     /// most once per tick regardless of how many displays are active.
     fn take_cursor_updates(&mut self, active_displays: &[u32]) -> Vec<CursorFastUpdate> {
-        match self.capture {
+        let raw = match self.capture {
             Capture::Gdi(ref mut gdi) => {
                 let Some(&anchor_display) = active_displays.first() else {
                     return Vec::new();
@@ -1577,7 +1583,8 @@ impl HostBackend for WinBackend {
                 }
                 updates
             }
-        }
+        };
+        select_authoritative_cursor_updates(raw, &mut self.last_visible_cursor_surface)
     }
 
     /// Schedules the next encoded frame of `display_id` to be a keyframe.
@@ -1649,14 +1656,28 @@ impl HostBackend for WinBackend {
     /// Returns the injector error as a string (in dry-run mode the events are only recorded).
     fn inject_input(&mut self, events: &[InputEvent]) -> Result<(), String> {
         self.input
+            .lock()
             .inject_batch(events)
             .map(|_| ())
             .map_err(|e| e.to_string())
     }
 
+    fn input_fast_path(
+        &self,
+    ) -> Option<Arc<dyn Fn(&[InputEvent]) -> Result<(), String> + Send + Sync>> {
+        let input = Arc::clone(&self.input);
+        Some(Arc::new(move |events: &[InputEvent]| {
+            input
+                .lock()
+                .inject_batch(events)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }))
+    }
+
     /// Returns how many input events have been injected (or recorded in dry-run mode).
     fn injected_input_count(&self) -> u64 {
-        self.input.injected_count()
+        self.input.lock().injected_count()
     }
 
     /// Executes a host power / SAS command against the local Windows session.
@@ -1865,7 +1886,7 @@ impl HostBackend for WinBackend {
             topo = overlay_latest_physical_displays(&self.topology, topo);
         }
         self.topology = topo.clone();
-        self.input.mapper_mut().update_from_topology(&self.topology);
+        self.input.lock().mapper_mut().update_from_topology(&self.topology);
         Ok(topo)
     }
 
@@ -3503,11 +3524,12 @@ mod tests {
             software: SoftwareEncoder::Mf,
             tracks: BTreeMap::new(),
             latest_cursor: BTreeMap::new(),
+            last_visible_cursor_surface: None,
             keyframe_recovery: KeyframeRecovery::new(),
             quality_reports: BTreeMap::new(),
             profiles: BTreeMap::new(),
             gdi_last_frame_ids: BTreeMap::new(),
-            input,
+            input: Arc::new(parking_lot::Mutex::new(input)),
             power: PowerManager::new(true),
             clipboard: WinClipboardManager::new().with_dry_run(true),
             audio: None,
@@ -4962,11 +4984,12 @@ mod tests {
             software: SoftwareEncoder::Mf,
             tracks,
             latest_cursor: BTreeMap::new(),
+            last_visible_cursor_surface: None,
             keyframe_recovery: KeyframeRecovery::new(),
             quality_reports: BTreeMap::new(),
             profiles: BTreeMap::new(),
             gdi_last_frame_ids: BTreeMap::new(),
-            input,
+            input: Arc::new(parking_lot::Mutex::new(input)),
             power: PowerManager::new(true),
             clipboard: WinClipboardManager::new().with_dry_run(true),
             audio: None,
@@ -5682,11 +5705,12 @@ mod tests {
             software: SoftwareEncoder::Mf,
             tracks: BTreeMap::new(),
             latest_cursor: BTreeMap::new(),
+            last_visible_cursor_surface: None,
             keyframe_recovery: KeyframeRecovery::new(),
             quality_reports: BTreeMap::new(),
             profiles: BTreeMap::new(),
             gdi_last_frame_ids: BTreeMap::new(),
-            input,
+            input: Arc::new(parking_lot::Mutex::new(input)),
             power: PowerManager::new(true),
             clipboard: WinClipboardManager::new().with_dry_run(true),
             audio: None,
@@ -6167,6 +6191,7 @@ mod tests {
         backend.topology = controller_topology.clone();
         backend
             .input
+            .lock()
             .mapper_mut()
             .update_from_topology(&backend.topology);
         let controller_before = backend.virtual_display.borrow().topology().clone();

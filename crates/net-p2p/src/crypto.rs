@@ -134,18 +134,27 @@ pub fn to_socket_target(socket_is_v6: bool, target: SocketAddr) -> Option<Socket
 ///
 /// Returns [`NetError::Protocol`] if `socket` is IPv4-only and `target` is a native IPv6 address,
 /// and I/O errors from reading the local address or sending the datagram.
-pub async fn send_udp_dual_stack(
+pub async fn send_udp_dual_stack_with_family(
     socket: &UdpSocket,
+    is_v6: bool,
     payload: &[u8],
     target: SocketAddr,
 ) -> Result<usize, NetError> {
-    let is_v6 = socket.local_addr()?.is_ipv6();
     let Some(dest) = to_socket_target(is_v6, target) else {
         return Err(NetError::Protocol(format!(
             "cannot reach IPv6 destination {target} from IPv4-only socket"
         )));
     };
     Ok(socket.send_to(payload, dest).await?)
+}
+
+pub async fn send_udp_dual_stack(
+    socket: &UdpSocket,
+    payload: &[u8],
+    target: SocketAddr,
+) -> Result<usize, NetError> {
+    let is_v6 = socket.local_addr()?.is_ipv6();
+    send_udp_dual_stack_with_family(socket, is_v6, payload, target).await
 }
 
 /// Persistent or ephemeral X25519 device identity for end-to-end encrypted P2P & Relayed sessions.
@@ -486,8 +495,19 @@ impl SessionCipher {
     /// Returns [`NetError::Crypto`] if AEAD sealing fails.
     pub fn seal_datagram(
         &self,
-        mut header: WireHeader,
+        header: WireHeader,
         plaintext: &[u8],
+    ) -> Result<Bytes, NetError> {
+        self.seal_datagram_parts(header, plaintext, &[])
+    }
+
+    /// Encrypts two contiguous plaintext slices (`part1` followed by `part2`) into a single
+    /// `[WireHeader | Ciphertext | Tag]` allocation with `WireHeader` authenticated as AAD.
+    pub fn seal_datagram_parts(
+        &self,
+        mut header: WireHeader,
+        part1: &[u8],
+        part2: &[u8],
     ) -> Result<Bytes, NetError> {
         // Bind the session and encrypted-flag bits into the authenticated header before AAD
         // hashing.
@@ -496,10 +516,12 @@ impl SessionCipher {
         let aad = header.to_bytes();
         let nonce = Self::make_nonce(header.session_id, header.packet_seq);
 
-        let mut out = BytesMut::with_capacity(WireHeader::LEN + plaintext.len() + Self::TAG_LEN);
+        let mut out =
+            BytesMut::with_capacity(WireHeader::LEN + part1.len() + part2.len() + Self::TAG_LEN);
         out.extend_from_slice(&aad);
         let body_offset = out.len();
-        out.extend_from_slice(plaintext);
+        out.extend_from_slice(part1);
+        out.extend_from_slice(part2);
 
         let tag = self
             .tx_aead

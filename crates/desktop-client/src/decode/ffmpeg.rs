@@ -1098,13 +1098,14 @@ impl Drop for Session {
 /// the client did not declare decodable are dropped before reaching the process. The loop polls
 /// the receiver with super::RECV_POLL so the stop flag is observed within that interval.
 pub fn run(
-    rx: Receiver<EncodedChunk>,
+    rx: impl Into<super::ChunkReceiver>,
     slot: Arc<FrameSlot>,
     stop: Arc<AtomicBool>,
     ffmpeg: Option<PathBuf>,
     primed: Option<EncodedChunk>,
     declared: Option<prismadesk_client_core::ClientCodecCapabilitiesSpec>,
 ) {
+    let rx = rx.into();
     let Some(ffmpeg) = ffmpeg else {
         slot.set_error("未找到 ffmpeg：请安装后加入 PATH，或在设置里填写路径");
         return;

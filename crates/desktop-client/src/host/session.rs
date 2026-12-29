@@ -108,6 +108,7 @@ const HOST_VIDEO_QUEUE_LIMITS: media_flow::QueueLimits = media_flow::HOST_VIDEO_
 /// Audio is loss-tolerant; reliable control remains on its own unbounded FIFO.
 const AUDIO_QUEUE_CAPACITY: usize = 32;
 /// Holds a full multi-display cursor drain from one media tick without dropping a display.
+#[cfg(test)]
 const CURSOR_QUEUE_CAPACITY: usize = 16;
 const RETRANSMIT_QUEUE_CAPACITY: usize = 64;
 
@@ -457,6 +458,120 @@ pub struct SessionParams {
 }
 
 /// Backend identity and topology captured once at media-thread startup.
+type InputFastPath = Arc<dyn Fn(&[InputEvent]) -> Result<(), String> + Send + Sync>;
+
+/// Coalescing latest-state-wins slot for fast-path cursor updates so congestion never drops the
+/// newest cursor position or loses a bitmap matching the same `(epoch, shape_hash)`.
+#[derive(Clone, Default)]
+struct LatestCursorSlot {
+    inner: Arc<LatestCursorInner>,
+}
+
+#[derive(Default)]
+struct LatestCursorInner {
+    item: parking_lot::Mutex<Option<(u64, prismadesk_proto::CursorFastUpdate)>>,
+    closed: AtomicBool,
+    notify: tokio::sync::Notify,
+}
+
+impl LatestCursorSlot {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn push(&self, epoch: u64, mut update: prismadesk_proto::CursorFastUpdate) {
+        {
+            let mut slot = self.inner.item.lock();
+            if let Some((prev_epoch, prev)) = slot.take()
+                && update.shape.is_none()
+                && prev_epoch == epoch
+                && prev.surface_id == update.surface_id
+                && prev.shape_hash == update.shape_hash
+            {
+                update.shape = prev.shape;
+            }
+            *slot = Some((epoch, update));
+        }
+        self.inner.notify.notify_one();
+    }
+
+    fn close(&self) {
+        self.inner.closed.store(true, Ordering::Release);
+        self.inner.notify.notify_one();
+        self.inner.notify.notify_waiters();
+    }
+
+    async fn recv(&self) -> Option<(u64, prismadesk_proto::CursorFastUpdate)> {
+        loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if let Some(item) = self.inner.item.lock().take() {
+                return Some(item);
+            }
+            if self.inner.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            notified.await;
+        }
+    }
+}
+
+enum CursorSink {
+    #[cfg(test)]
+    Channel(mpsc::Sender<(u64, prismadesk_proto::CursorFastUpdate)>),
+    Latest(LatestCursorSlot),
+}
+
+impl CursorSink {
+    fn send(&self, epoch: u64, cursor: prismadesk_proto::CursorFastUpdate) {
+        match self {
+            #[cfg(test)]
+            CursorSink::Channel(tx) => {
+                let _ = tx.try_send((epoch, cursor));
+            }
+            CursorSink::Latest(slot) => slot.push(epoch, cursor),
+        }
+    }
+}
+
+impl Drop for CursorSink {
+    fn drop(&mut self) {
+        match self {
+            CursorSink::Latest(slot) => slot.close(),
+            #[cfg(test)]
+            CursorSink::Channel(_) => {}
+        }
+    }
+}
+
+enum CursorSource {
+    #[cfg(test)]
+    Channel(mpsc::Receiver<(u64, prismadesk_proto::CursorFastUpdate)>),
+    Latest(LatestCursorSlot),
+}
+
+impl CursorSource {
+    async fn recv(&mut self) -> Option<(u64, prismadesk_proto::CursorFastUpdate)> {
+        match self {
+            #[cfg(test)]
+            CursorSource::Channel(rx) => rx.recv().await,
+            CursorSource::Latest(slot) => slot.recv().await,
+        }
+    }
+}
+
+fn video_burst_pace(total_shards: usize) -> Option<Duration> {
+    if total_shards <= 16 {
+        return None;
+    }
+    let bursts = total_shards.div_ceil(8).max(1) as u32;
+    Some(
+        (Duration::from_millis(4) / bursts)
+            .clamp(Duration::from_micros(100), Duration::from_micros(500)),
+    )
+}
+
 struct BackendInfo {
     /// Value of `HostBackend::name`; forwarded as `AuthResult.host_gpu_name`.
     name: String,
@@ -464,6 +579,8 @@ struct BackendInfo {
     topology: DisplayTopology,
     /// Whether the backend advertises `ReconcileClientDisplays` support.
     supports_display_reconciliation: bool,
+    /// Optional lock-independent input injector used by the dedicated input thread.
+    input_fast_path: Option<InputFastPath>,
 }
 
 /// Advertises V2 decoder feedback first while preserving the legacy reconciliation suffix at the
@@ -1845,8 +1962,7 @@ async fn run_inner(
         mpsc::channel::<(u64, u16, u64, EncodedVideoShard)>(RETRANSMIT_QUEUE_CAPACITY);
     let (shard_tx, shard_rx) = media_flow::async_video_queue(HOST_VIDEO_QUEUE_LIMITS);
     let video_queue_invalidator = shard_tx.invalidator();
-    let (cursor_tx, cursor_rx) =
-        mpsc::channel::<(u64, prismadesk_proto::CursorFastUpdate)>(CURSOR_QUEUE_CAPACITY);
+    let cursor_slot = LatestCursorSlot::new();
     let (audio_tx, audio_rx) = mpsc::channel::<(u64, AudioPacket)>(AUDIO_QUEUE_CAPACITY);
     let (init_tx, init_rx) = oneshot::channel::<Result<BackendInfo, String>>();
     let (physical_poll_tx, mut physical_poll_rx) =
@@ -1860,12 +1976,21 @@ async fn run_inner(
         let media = Arc::clone(&media);
         let ctl_tx = ctl_tx.clone();
         let session_id = params.session_id;
+        let cursor_sink = CursorSink::Latest(cursor_slot.clone());
         match std::thread::Builder::new()
             .name(format!("prisma-media-{session_id}"))
             .spawn(move || {
-                media_loop(
-                    session_id, factory, settings, media_rx, shard_tx, cursor_tx, audio_tx, ctl_tx,
-                    media, init_tx,
+                media_loop_with_cursor_sink(
+                    session_id,
+                    factory,
+                    settings,
+                    media_rx,
+                    shard_tx,
+                    cursor_sink,
+                    audio_tx,
+                    ctl_tx,
+                    media,
+                    init_tx,
                 )
             }) {
             Ok(thread) => thread,
@@ -1909,14 +2034,44 @@ async fn run_inner(
     // Single sender: control, flush barriers, 0ms cursor fast-path, audio, and retransmits take
     // priority over bulk video shards. The stop watch mirrors the join result so any control-plane
     // wait for a media reply can abandon that wait as soon as egress ends.
+    // Dedicated OS input thread when the backend supports off-lock injection so pointer/keyboard
+    // events never stall behind screen capture, encoding, FEC, clipboard PNG, or IDD waits.
+    let (fast_input_tx, fast_input_thread) = if let Some(inject_fn) = info.input_fast_path.clone() {
+        let (tx, rx) = std_mpsc::channel::<Vec<InputEvent>>();
+        let session_id = params.session_id;
+        match std::thread::Builder::new()
+            .name(format!("prisma-input-{session_id}"))
+            .spawn(move || {
+                while let Ok(mut batch) = rx.recv() {
+                    while let Ok(more) = rx.try_recv() {
+                        batch.extend(more);
+                    }
+                    let merged = crate::input::coalesce_input_events(&batch);
+                    if !merged.is_empty()
+                        && let Err(err) = inject_fn(&merged)
+                    {
+                        warn!("fast-path input injection failed: {err}");
+                    }
+                }
+            }) {
+            Ok(thread) => (Some(tx), Some(thread)),
+            Err(error) => {
+                warn!("failed to spawn dedicated input thread: {error}");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
     let (egress_stopped_tx, egress_stopped_rx) = watch::channel::<Option<String>>(None);
     let egress_transport = Arc::clone(transport);
     let egress_media = Arc::clone(&media);
     let mut egress = tokio::spawn(async move {
-        let result = run_egress_task(
+        let result = run_egress_task_with_cursor_source(
             egress_transport,
             ctl_rx,
-            cursor_rx,
+            CursorSource::Latest(cursor_slot),
             audio_rx,
             retx_rx,
             shard_rx,
@@ -2094,7 +2249,7 @@ async fn run_inner(
                         // report the shared relay address and therefore fall back to the
                         // global auth budget only.
                         state.auth_peer = auth_peer_source_from_path(transport.active_path());
-                        match handle_event(params, &settings, &info, &mut state, ev, &media_tx, &ctl_tx, &retx_tx, now).await {
+                        match handle_event_with_fast_input(params, &settings, &info, &mut state, ev, &media_tx, fast_input_tx.as_ref(), &ctl_tx, &retx_tx, now).await {
                             Ok(()) => {
                                 // Show the banner only after authentication was accepted; rejected
                                 // or unauthenticated connections never reach this state.
@@ -2196,6 +2351,13 @@ async fn run_inner(
         .await;
         log_flush_outcome(&outcome, "session teardown flush");
     }
+    drop(fast_input_tx);
+    if let Some(input_thread) = fast_input_thread {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = input_thread.join();
+        })
+        .await;
+    }
     drop(ctl_tx);
     let mut egress_failure_reason = None;
     if egress_completed {
@@ -2224,11 +2386,34 @@ async fn run_inner(
 
 /// Serializes every outbound datagram onto the session transport. Control and flush barriers
 /// share one FIFO; cursor, audio, retransmits and bounded video bursts remain lower priority.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_egress_task(
     transport: Arc<HybridSessionTransport>,
+    ctl_rx: mpsc::UnboundedReceiver<EgressControlItem>,
+    cursor_rx: mpsc::Receiver<(u64, prismadesk_proto::CursorFastUpdate)>,
+    audio_rx: mpsc::Receiver<(u64, AudioPacket)>,
+    retx_rx: mpsc::Receiver<(u64, u16, u64, EncodedVideoShard)>,
+    shard_rx: media_flow::AsyncVideoReceiver<QueuedVideoBatch>,
+    media: Arc<MediaGate>,
+) -> Result<(), String> {
+    run_egress_task_with_cursor_source(
+        transport,
+        ctl_rx,
+        CursorSource::Channel(cursor_rx),
+        audio_rx,
+        retx_rx,
+        shard_rx,
+        media,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_egress_task_with_cursor_source(
+    transport: Arc<HybridSessionTransport>,
     mut ctl_rx: mpsc::UnboundedReceiver<EgressControlItem>,
-    mut cursor_rx: mpsc::Receiver<(u64, prismadesk_proto::CursorFastUpdate)>,
+    mut cursor_rx: CursorSource,
     mut audio_rx: mpsc::Receiver<(u64, AudioPacket)>,
     mut retx_rx: mpsc::Receiver<(u64, u16, u64, EncodedVideoShard)>,
     shard_rx: media_flow::AsyncVideoReceiver<QueuedVideoBatch>,
@@ -2237,6 +2422,7 @@ async fn run_egress_task(
     let (mut ctl_open, mut cur_open, mut aud_open, mut retx_open, mut shard_open) =
         (true, true, true, true, true);
     let mut pending_shards: Option<(QueuedVideoBatch, usize)> = None;
+    let mut next_video_burst_at: Option<Instant> = None;
     // Flush surfaces only failures to admit a reliable control message (or a reliable track
     // configuration) into the reliable queue. A message the queue accepted whose initial send
     // failed is retransmission's responsibility and is logged at debug level only. Unreliable
@@ -2372,14 +2558,22 @@ async fn run_egress_task(
                 Some(batch) => pending_shards = Some((batch, 0)),
                 None => shard_open = false,
             },
-            // Recheck reliable control and other priority queues after every small video burst.
-            _ = tokio::task::yield_now(), if pending_shards.is_some() => {},
+            // Recheck reliable control and other priority queues after every small video burst,
+            // pacing large frames across ~4 ms so sudden I-frame bursts do not overflow routers.
+            _ = tokio::time::sleep_until(tokio::time::Instant::from_std(
+                next_video_burst_at.unwrap_or_else(Instant::now),
+            )), if pending_shards.is_some() && next_video_burst_at.is_some() => {
+                next_video_burst_at = None;
+            },
+            _ = tokio::task::yield_now(), if pending_shards.is_some() && next_video_burst_at.is_none() => {},
         }
-        if !priority_handled {
-            let finished = if let Some((batch, offset)) = pending_shards.as_mut() {
+        if !priority_handled && next_video_burst_at.is_none_or(|at| Instant::now() >= at) {
+            next_video_burst_at = None;
+            let (finished, next_pace) = if let Some((batch, offset)) = pending_shards.as_mut() {
                 let Some((start, end)) = media_flow::video_burst_range(*offset, batch.shards.len())
                 else {
                     pending_shards = None;
+                    next_video_burst_at = None;
                     continue;
                 };
                 let mut valid = true;
@@ -2405,12 +2599,20 @@ async fn run_egress_task(
                     }
                 }
                 *offset = end;
-                !valid || *offset >= batch.shards.len()
+                let done = !valid || *offset >= batch.shards.len();
+                let pace = (!done)
+                    .then(|| video_burst_pace(batch.shards.len()))
+                    .flatten()
+                    .map(|gap| Instant::now() + gap);
+                (done, pace)
             } else {
-                false
+                (false, None)
             };
             if finished {
                 pending_shards = None;
+                next_video_burst_at = None;
+            } else if next_pace.is_some() {
+                next_video_burst_at = next_pace;
             }
         }
         if !ctl_open && !cur_open && !aud_open && !retx_open && !shard_open {
@@ -2612,6 +2814,7 @@ fn reject_with_reason<S: ControlSend>(ctl_tx: &S, reason: String) -> SessionFail
 /// Returns a [`SessionFailure`] when authentication is rejected or when syncing tracks fails
 /// (the media thread is gone, or a track configuration command returns an error); a rejected
 /// `AuthResult` carrying the concrete reason is queued before returning.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_event<S: ControlSend + Sync>(
     params: &SessionParams,
@@ -2620,6 +2823,25 @@ async fn handle_event<S: ControlSend + Sync>(
     state: &mut CtlState,
     event: InboundMediaEvent,
     media_tx: &std_mpsc::Sender<MediaCmd>,
+    ctl_tx: &S,
+    retx_tx: &mpsc::Sender<(u64, u16, u64, EncodedVideoShard)>,
+    now: Instant,
+) -> Result<(), SessionFailure> {
+    handle_event_with_fast_input(
+        params, settings, info, state, event, media_tx, None, ctl_tx, retx_tx, now,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_event_with_fast_input<S: ControlSend + Sync>(
+    params: &SessionParams,
+    settings: &HostSettings,
+    info: &BackendInfo,
+    state: &mut CtlState,
+    event: InboundMediaEvent,
+    media_tx: &std_mpsc::Sender<MediaCmd>,
+    fast_input_tx: Option<&std_mpsc::Sender<Vec<InputEvent>>>,
     ctl_tx: &S,
     retx_tx: &mpsc::Sender<(u64, u16, u64, EncodedVideoShard)>,
     now: Instant,
@@ -2915,7 +3137,13 @@ async fn handle_event<S: ControlSend + Sync>(
         },
         ControlMessage::InputBatch(events) => {
             if !events.is_empty() {
-                let _ = media_tx.send(MediaCmd::Input(events));
+                if let Some(tx) = fast_input_tx {
+                    if tx.send(events).is_err() {
+                        debug!("fast-path input channel closed");
+                    }
+                } else {
+                    let _ = media_tx.send(MediaCmd::Input(events));
+                }
             }
         }
         ControlMessage::SwitchViewMode(mode) => {
@@ -4469,6 +4697,7 @@ fn finish_control_isolation(
 /// an all-tracks-failed summary is recorded for the control layer, which validates it against the
 /// current selection and configuration before deciding to reject the session.
 /// The loop exits on `Shutdown` or when the command channel disconnects.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn media_loop<S: ControlSend + Send + 'static>(
     session_id: u64,
@@ -4477,6 +4706,33 @@ fn media_loop<S: ControlSend + Send + 'static>(
     rx: std_mpsc::Receiver<MediaCmd>,
     shard_tx: media_flow::AsyncVideoSender<QueuedVideoBatch>,
     cursor_tx: mpsc::Sender<(u64, prismadesk_proto::CursorFastUpdate)>,
+    audio_tx: mpsc::Sender<(u64, AudioPacket)>,
+    ctl_tx: S,
+    media: Arc<MediaGate>,
+    init_tx: oneshot::Sender<Result<BackendInfo, String>>,
+) {
+    media_loop_with_cursor_sink(
+        session_id,
+        factory,
+        settings,
+        rx,
+        shard_tx,
+        CursorSink::Channel(cursor_tx),
+        audio_tx,
+        ctl_tx,
+        media,
+        init_tx,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
+    session_id: u64,
+    factory: BackendFactory,
+    settings: Arc<HostSettings>,
+    rx: std_mpsc::Receiver<MediaCmd>,
+    shard_tx: media_flow::AsyncVideoSender<QueuedVideoBatch>,
+    cursor_tx: CursorSink,
     audio_tx: mpsc::Sender<(u64, AudioPacket)>,
     ctl_tx: S,
     media: Arc<MediaGate>,
@@ -4493,6 +4749,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
         name: backend.name(),
         topology: backend.topology(),
         supports_display_reconciliation: backend.supports_display_reconciliation(),
+        input_fast_path: backend.input_fast_path(),
     };
     if init_tx.send(Ok(info)).is_err() {
         return;
@@ -4516,14 +4773,20 @@ fn media_loop<S: ControlSend + Send + 'static>(
     let mut failed_tracks: BTreeMap<u16, TrackFailure> = BTreeMap::new();
     let mut privacy_watch = None;
     let mut next_privacy_poll = Instant::now();
+    let mut deferred_cmds: std::collections::VecDeque<MediaCmd> = std::collections::VecDeque::new();
 
     loop {
-        let wait = if streaming {
-            next_tick.saturating_duration_since(Instant::now())
+        let next_cmd = if let Some(cmd) = deferred_cmds.pop_front() {
+            Ok(cmd)
         } else {
-            Duration::from_millis(200)
+            let wait = if streaming {
+                next_tick.saturating_duration_since(Instant::now())
+            } else {
+                Duration::from_millis(200)
+            };
+            rx.recv_timeout(wait)
         };
-        match rx.recv_timeout(wait) {
+        match next_cmd {
             Ok(MediaCmd::Configure {
                 track_id,
                 display_id,
@@ -4723,8 +4986,22 @@ fn media_loop<S: ControlSend + Send + 'static>(
                 damaged_frame_id,
                 last_good_frame_id,
             }) => backend.invalidate_reference(display_id, damaged_frame_id, last_good_frame_id),
-            Ok(MediaCmd::Input(events)) => {
-                if let Err(err) = backend.inject_input(&events) {
+            Ok(MediaCmd::Input(mut events)) => {
+                // Drain and coalesce all immediately queued fallback input batches so software or
+                // macOS backends never fall behind at 1 event per video frame.
+                while let Ok(extra) = rx.try_recv() {
+                    match extra {
+                        MediaCmd::Input(more) => events.extend(more),
+                        other => {
+                            deferred_cmds.push_back(other);
+                            break;
+                        }
+                    }
+                }
+                let merged = crate::input::coalesce_input_events(&events);
+                if !merged.is_empty()
+                    && let Err(err) = backend.inject_input(&merged)
+                {
                     warn!("input injection failed: {err}");
                 }
             }
@@ -4827,7 +5104,12 @@ fn media_loop<S: ControlSend + Send + 'static>(
         if streaming && Instant::now() >= next_tick {
             #[cfg(test)]
             let tick_planned_at = next_tick;
-            next_tick = Instant::now() + period;
+            let tick_now = Instant::now();
+            next_tick = if tick_now.saturating_duration_since(next_tick) >= period {
+                tick_now + period
+            } else {
+                next_tick + period
+            };
             let capture_pts_us = session_epoch.elapsed().as_micros() as u64;
 
             let tick_epoch = epoch;
@@ -5327,7 +5609,7 @@ fn media_loop<S: ControlSend + Send + 'static>(
                 let active_displays: Vec<u32> =
                     tracks.iter().map(|track| track.display_id).collect();
                 for cursor in backend.take_cursor_updates(&active_displays) {
-                    let _ = cursor_tx.try_send((epoch, cursor));
+                    cursor_tx.send(epoch, cursor);
                 }
             }
 
@@ -5706,6 +5988,7 @@ mod tests {
                 privacy_blank_screen: false,
             },
             supports_display_reconciliation: false,
+            input_fast_path: None,
         };
         (params, info)
     }
@@ -6153,6 +6436,7 @@ mod tests {
                 privacy_blank_screen: false,
             },
             supports_display_reconciliation: false,
+            input_fast_path: None,
         }
     }
 
@@ -13817,6 +14101,7 @@ mod tests {
                 privacy_blank_screen: true,
             },
             supports_display_reconciliation: false,
+            input_fast_path: None,
         };
         let (params, _) = test_params(0xE060_0014, "Secret99");
         let (media_tx, media_log, thread) = spawn_fake_media_thread();
@@ -14198,6 +14483,7 @@ mod tests {
                 privacy_blank_screen: false,
             },
             supports_display_reconciliation: false,
+            input_fast_path: None,
         }
     }
 
@@ -14897,6 +15183,7 @@ mod tests {
                 privacy_blank_screen: false,
             },
             supports_display_reconciliation: false,
+            input_fast_path: None,
         };
         let (params, _) = test_params(0xE060_001B, "Secret99");
         let (media_tx, _media_rx) = std_mpsc::channel::<MediaCmd>();
@@ -14988,6 +15275,7 @@ mod tests {
                 privacy_blank_screen: false,
             },
             supports_display_reconciliation: false,
+            input_fast_path: None,
         }
     }
 

@@ -1017,13 +1017,14 @@ fn fourcc_label(code: u32) -> String {
 /// created. Blocks the calling decoder thread; receives with [`super::RECV_POLL`] timeouts so
 /// `stop` is honoured.
 pub fn run(
-    rx: Receiver<EncodedChunk>,
+    rx: impl Into<super::ChunkReceiver>,
     slot: Arc<FrameSlot>,
     stop: Arc<AtomicBool>,
     ffmpeg_path: Option<PathBuf>,
     on_need_keyframe: Option<KeyframeCallback>,
     declared: Option<prismadesk_client_core::ClientCodecCapabilitiesSpec>,
 ) {
+    let rx = rx.into();
     let mut metal = match MetalConverter::new() {
         Ok(converter) => Some(converter),
         Err(err) => {

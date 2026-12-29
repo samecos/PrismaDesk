@@ -123,6 +123,53 @@ struct CliArgs {
     require_hardware_encoder: Option<bool>,
 }
 
+#[cfg(windows)]
+fn enable_per_monitor_v2_dpi() {
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+    };
+    // SAFETY: Standard process-wide DPI awareness API with no pointers. Failure (such as
+    // `ERROR_ACCESS_DENIED` when already configured by the OS loader) is logged and ignored.
+    if let Err(err) =
+        unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) }
+    {
+        tracing::debug!("SetProcessDpiAwarenessContext(PMV2) skipped: {err}");
+    }
+}
+
+#[cfg(windows)]
+struct HighResTimerGuard(bool);
+
+#[cfg(windows)]
+impl HighResTimerGuard {
+    fn new() -> Self {
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn timeBeginPeriod(u_period: u32) -> u32;
+        }
+        // SAFETY: Requests 1 ms timer resolution for the lifetime of this process; paired with
+        // `timeEndPeriod(1)` in `Drop` when `TIMERR_NOERROR` (0) is returned.
+        let active = unsafe { timeBeginPeriod(1) } == 0;
+        Self(active)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for HighResTimerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            #[link(name = "winmm")]
+            unsafe extern "system" {
+                fn timeEndPeriod(u_period: u32) -> u32;
+            }
+            // SAFETY: Paired strictly with a successful `timeBeginPeriod(1)` call above.
+            unsafe {
+                let _ = timeEndPeriod(1);
+            }
+        }
+    }
+}
+
 /// Initializes logging, merges CLI arguments into the host configuration, and runs the host until
 /// exit.
 ///
@@ -132,6 +179,11 @@ struct CliArgs {
 /// [`HostRuntime::run`] exits with an error.
 #[tokio::main]
 async fn main() -> Result<()> {
+    #[cfg(windows)]
+    enable_per_monitor_v2_dpi();
+    #[cfg(windows)]
+    let _timer_guard = HighResTimerGuard::new();
+
     // Honour RUST_LOG when set; otherwise default to the info level.
     tracing_subscriber::fmt()
         .with_env_filter(

@@ -438,6 +438,106 @@ impl CursorShapeCache {
     }
 }
 
+/// Filters multi-monitor cursor updates down to the single authoritative desktop cursor owner.
+///
+/// When multiple DXGI outputs report cursor metadata in the same tick, inactive outputs commonly
+/// emit `visible: false`. Forwarding those alongside (or after) the active display's visible cursor
+/// would overwrite the controller's single cursor slot and make the remote pointer vanish or
+/// flicker. Rules:
+/// - If any update in `updates` is visible, emit only the latest visible update (preserving an
+///   earlier bitmap of the same `surface_id` and `shape_hash` if the later update omitted it) and
+///   record its `surface_id` as `last_visible_surface`.
+/// - If all updates are hidden, emit at most one hidden update only when it originates from the
+///   tracked `last_visible_surface` (or when no visible owner is known yet), clearing the owner.
+pub fn select_authoritative_cursor_updates(
+    updates: Vec<CursorFastUpdate>,
+    last_visible_surface: &mut Option<u64>,
+) -> Vec<CursorFastUpdate> {
+    if updates.is_empty() {
+        return Vec::new();
+    }
+    let mut chosen_visible: Option<CursorFastUpdate> = None;
+    let mut chosen_hidden: Option<CursorFastUpdate> = None;
+    for update in updates {
+        if update.visible {
+            if let Some(prev) = chosen_visible.take() {
+                let mut next = update;
+                if next.shape.is_none()
+                    && prev.surface_id == next.surface_id
+                    && prev.shape_hash == next.shape_hash
+                {
+                    next.shape = prev.shape;
+                }
+                chosen_visible = Some(next);
+            } else {
+                chosen_visible = Some(update);
+            }
+        } else if last_visible_surface.is_none() || *last_visible_surface == Some(update.surface_id)
+        {
+            chosen_hidden = Some(update);
+        }
+    }
+    if let Some(visible) = chosen_visible {
+        *last_visible_surface = Some(visible.surface_id);
+        vec![visible]
+    } else if let Some(hidden) = chosen_hidden {
+        *last_visible_surface = None;
+        vec![hidden]
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+mod authoritative_cursor_tests {
+    use super::*;
+    use prismadesk_proto::CursorPixelFormat;
+
+    fn cur(surface_id: u64, x: i32, visible: bool, hash: u64, with_shape: bool) -> CursorFastUpdate {
+        CursorFastUpdate {
+            surface_id,
+            x,
+            y: 0,
+            visible,
+            shape_hash: hash,
+            shape: with_shape.then(|| CursorShapePayload {
+                format: CursorPixelFormat::Rgba8,
+                width: 1,
+                height: 1,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                pixels: vec![255, 255, 255, 255],
+            }),
+        }
+    }
+
+    #[test]
+    fn select_authoritative_cursor_ignores_inactive_monitor_hide() {
+        let mut owner = None;
+        let out = select_authoritative_cursor_updates(
+            vec![cur(0, 120, true, 7, true), cur(1, 0, false, 7, false)],
+            &mut owner,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].surface_id, 0);
+        assert!(out[0].visible);
+        assert!(out[0].shape.is_some());
+        assert_eq!(owner, Some(0));
+
+        // Inactive monitor sending hidden alone must not clear active monitor 0's cursor.
+        let out = select_authoritative_cursor_updates(vec![cur(1, 0, false, 7, false)], &mut owner);
+        assert!(out.is_empty());
+        assert_eq!(owner, Some(0));
+
+        // Active monitor 0 hiding its cursor clears ownership and emits the hide.
+        let out = select_authoritative_cursor_updates(vec![cur(0, 120, false, 7, false)], &mut owner);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].surface_id, 0);
+        assert!(!out[0].visible);
+        assert_eq!(owner, None);
+    }
+}
+
 /// Result of one physical display-topology refresh performed during an active session.
 ///
 /// `complete` is false when at least one enumerated output could not be resolved to a stable
@@ -1061,8 +1161,8 @@ pub mod windows_dxgi {
     use windows::Win32::Graphics::Gdi::{
         BITMAP, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, DEVMODEW, DIB_RGB_COLORS,
         DeleteDC, DeleteObject, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS,
-        EnumDisplaySettingsExW, GetDIBits, GetObjectW, HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST,
-        MonitorFromRect,
+        EnumDisplayMonitors, EnumDisplaySettingsExW, GetDIBits, GetMonitorInfoW, GetObjectW, HDC,
+        HGDIOBJ, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromRect,
     };
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
@@ -2687,6 +2787,11 @@ pub mod windows_dxgi {
         pending_physical_observation: Option<(u64, DisplayTopologySnapshot)>,
         /// Last visible partial-snapshot warning, rate limited to one per five seconds.
         last_physical_degradation_warning: Option<std::time::Instant>,
+        /// Cached lightweight monitor signature and timestamp so steady-state 500 ms polls avoid
+        /// invoking `CreateDXGIFactory1` / `QueryDisplayConfig` / `SetupDiGetClassDevsW`.
+        last_lightweight_sig: Option<(u64, std::time::Instant)>,
+        /// Last complete topology snapshot matching `last_lightweight_sig`.
+        last_observed_snapshot: Option<(DisplayTopology, BTreeMap<u32, PhysicalOutputIdentity>)>,
     }
 
     // SAFETY: D3D11 device & immediate context access is serialized via `&mut self` on the capture thread.
@@ -2799,6 +2904,8 @@ pub mod windows_dxgi {
                 next_physical_observation_id: 0,
                 pending_physical_observation: None,
                 last_physical_degradation_warning: None,
+                last_lightweight_sig: None,
+                last_observed_snapshot: None,
             };
 
             if let Err(err) = backend.bind_dxgi_output(initial_display_id) {
@@ -3366,6 +3473,105 @@ pub mod windows_dxgi {
             snapshot.topology
         }
 
+        /// Computes a fast FNV-1a signature over active monitors via `EnumDisplayMonitors`,
+        /// `GetMonitorInfoW`, and `EnumDisplaySettingsExW` without touching DXGI/QDC/SetupAPI.
+        fn query_lightweight_monitor_signature() -> Option<u64> {
+            use windows::Win32::Foundation::{LPARAM, RECT};
+            use windows::core::BOOL;
+
+            struct HashState {
+                hash: u64,
+                count: usize,
+            }
+            impl HashState {
+                fn mix(&mut self, bytes: &[u8]) {
+                    for &b in bytes {
+                        self.hash ^= u64::from(b);
+                        self.hash = self.hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    }
+                }
+            }
+            unsafe extern "system" fn proc_mon(
+                hmon: HMONITOR,
+                _hdc: HDC,
+                _rect: *mut RECT,
+                lparam: LPARAM,
+            ) -> BOOL {
+                // SAFETY: `lparam` points to the stack-local `HashState` alive during enumeration.
+                let state = unsafe { &mut *(lparam.0 as *mut HashState) };
+                let mut info = MONITORINFOEXW {
+                    monitorInfo: MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFOEXW>() as u32,
+                        ..Default::default()
+                    },
+                    szDevice: [0u16; 32],
+                };
+                // SAFETY: `info.monitorInfo.cbSize` is initialized to the full struct size.
+                if !unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo) }.as_bool() {
+                    return BOOL::from(true);
+                }
+                state.count += 1;
+                let dev_len = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                for &u in &info.szDevice[..dev_len] {
+                    state.mix(&u.to_le_bytes());
+                }
+                let r = info.monitorInfo.rcMonitor;
+                state.mix(&r.left.to_le_bytes());
+                state.mix(&r.top.to_le_bytes());
+                state.mix(&r.right.to_le_bytes());
+                state.mix(&r.bottom.to_le_bytes());
+                state.mix(&info.monitorInfo.dwFlags.to_le_bytes());
+                let mut dm = DEVMODEW {
+                    dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                    ..Default::default()
+                };
+                // SAFETY: `info.szDevice` is NUL-terminated and `dm.dmSize` is initialized.
+                if unsafe {
+                    EnumDisplaySettingsExW(
+                        PCWSTR(info.szDevice.as_ptr()),
+                        ENUM_CURRENT_SETTINGS,
+                        &mut dm,
+                        ENUM_DISPLAY_SETTINGS_FLAGS(0),
+                    )
+                }
+                .as_bool()
+                {
+                    state.mix(&dm.dmPelsWidth.to_le_bytes());
+                    state.mix(&dm.dmPelsHeight.to_le_bytes());
+                    state.mix(&dm.dmDisplayFrequency.to_le_bytes());
+                    // SAFETY: union field `dmDisplayOrientation` is plain POD data.
+                    let orient = unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
+                    state.mix(&orient.to_le_bytes());
+                }
+                BOOL::from(true)
+            }
+
+            let mut state = HashState {
+                hash: 0xcbf2_9ce4_8422_2325,
+                count: 0,
+            };
+            // SAFETY: Synchronous callback over stack-local `state`.
+            let ok = unsafe {
+                EnumDisplayMonitors(
+                    None,
+                    None,
+                    Some(proc_mon),
+                    LPARAM(&mut state as *mut HashState as isize),
+                )
+            }
+            .as_bool();
+            if ok && state.count > 0 {
+                state.mix(&(state.count as u64).to_le_bytes());
+                Some(state.hash)
+            } else {
+                None
+            }
+        }
+
         /// Emits a visible but rate-limited diagnostic for repeated incomplete observations.
         fn note_partial_physical_observation(&mut self) {
             let now = std::time::Instant::now();
@@ -3385,10 +3591,34 @@ pub mod windows_dxgi {
         pub fn observe_physical_display_topology(
             &mut self,
         ) -> Result<PhysicalTopologyObservation, CaptureError> {
+            const FULL_REFRESH_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(10);
+            if let (Some((cached_sig, cached_at)), Some((cached_topo, cached_ids))) = (
+                self.last_lightweight_sig,
+                self.last_observed_snapshot.as_ref(),
+            )
+                && self.pending_physical_observation.is_some()
+                && cached_at.elapsed() < FULL_REFRESH_MAX_AGE
+                && Self::query_lightweight_monitor_signature() == Some(cached_sig)
+            {
+                self.next_physical_observation_id =
+                    self.next_physical_observation_id.wrapping_add(1);
+                if let Some((candidate, _)) = self.pending_physical_observation.as_mut() {
+                    *candidate = self.next_physical_observation_id;
+                }
+                return Ok(PhysicalTopologyObservation {
+                    topology: cached_topo.clone(),
+                    complete: true,
+                    observation_id: self.next_physical_observation_id,
+                    identities: cached_ids.clone(),
+                    changed_display_ids: BTreeSet::new(),
+                });
+            }
+
+            let sig_before = Self::query_lightweight_monitor_signature();
             let snapshot = self.collect_display_topology_snapshot()?;
             self.next_physical_observation_id = self.next_physical_observation_id.wrapping_add(1);
             let observation_id = self.next_physical_observation_id;
-            let identities = snapshot
+            let identities: BTreeMap<u32, PhysicalOutputIdentity> = snapshot
                 .identities
                 .iter()
                 .map(|(display_id, identity)| {
@@ -3405,7 +3635,7 @@ pub mod windows_dxgi {
                 })
                 .collect();
             let committed = self.display_identities.borrow();
-            let changed_display_ids = committed
+            let changed_display_ids: BTreeSet<u32> = committed
                 .iter()
                 .filter(|(display_id, old)| snapshot.identities.get(*display_id) != Some(*old))
                 .map(|(display_id, _)| *display_id)
@@ -3414,8 +3644,19 @@ pub mod windows_dxgi {
             let complete = snapshot.complete;
             let topology = snapshot.topology.clone();
             if complete {
+                if let Some(sig) = sig_before
+                    && changed_display_ids.is_empty()
+                {
+                    self.last_lightweight_sig = Some((sig, std::time::Instant::now()));
+                    self.last_observed_snapshot = Some((topology.clone(), identities.clone()));
+                } else {
+                    self.last_lightweight_sig = None;
+                    self.last_observed_snapshot = None;
+                }
                 self.pending_physical_observation = Some((observation_id, snapshot));
             } else {
+                self.last_lightweight_sig = None;
+                self.last_observed_snapshot = None;
                 self.pending_physical_observation = None;
                 self.note_partial_physical_observation();
             }
@@ -3477,6 +3718,8 @@ pub mod windows_dxgi {
                 &mut self.pending_cursors,
                 &snapshot.identities,
             );
+            self.last_lightweight_sig = None;
+            self.last_observed_snapshot = None;
             let topology = self.install_display_topology_snapshot(snapshot);
             Ok(PhysicalTopologyRefresh { topology, complete })
         }
@@ -3505,6 +3748,8 @@ pub mod windows_dxgi {
                 &mut self.pending_cursors,
                 &snapshot.identities,
             );
+            self.last_lightweight_sig = None;
+            self.last_observed_snapshot = None;
             let topology = self.install_display_topology_snapshot(snapshot);
             Ok(PhysicalTopologyRefresh {
                 topology,
@@ -3532,6 +3777,8 @@ pub mod windows_dxgi {
         ) -> Result<PhysicalTopologyRefresh, CaptureError> {
             self.idd_os_identities = identities.to_vec();
             self.bind_failures.clear();
+            self.last_lightweight_sig = None;
+            self.last_observed_snapshot = None;
             self.refresh_display_topology_complete()
         }
 

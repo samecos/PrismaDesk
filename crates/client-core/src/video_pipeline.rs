@@ -268,6 +268,9 @@ struct TrackPipelineState {
     highest_seen_frame_id: Option<u32>,
     /// Highest delivered frame id, reported as `last_good_frame_id` in RFI feedback.
     last_good_frame_id: u32,
+    /// Dedup marker for the last completely-unreceived frame gap RFI emitted, preventing storms
+    /// while subsequent frames keep arriving before the host recovers.
+    last_gap_rfi_damaged_frame_id: Option<u32>,
     /// Whether `last_good_frame_id` is meaningful (set after the first delivered frame).
     has_good_frame: bool,
     /// Actual format and dimensions of the most recently delivered preconfigured frame.
@@ -285,6 +288,7 @@ impl TrackPipelineState {
             dual_pending: BTreeMap::new(),
             highest_seen_frame_id: None,
             last_good_frame_id: 0,
+            last_gap_rfi_damaged_frame_id: None,
             has_good_frame: false,
             delivered_format: None,
         }
@@ -573,7 +577,10 @@ impl MultiTrackVideoDemuxer {
                     let has_primary_inflight = track
                         .in_flight
                         .contains_key(&(0, suspected_damaged));
-                    if !has_primary_inflight {
+                    if !has_primary_inflight
+                        && track.last_gap_rfi_damaged_frame_id != Some(suspected_damaged)
+                    {
+                        track.last_gap_rfi_damaged_frame_id = Some(suspected_damaged);
                         out.feedback.push(VideoFeedback::InvalidateReferenceFrame {
                             track_id: track.track_id,
                             damaged_frame_id: suspected_damaged,
@@ -834,6 +841,12 @@ impl MultiTrackVideoDemuxer {
                 if !track.has_good_frame || frame.frame_id >= track.last_good_frame_id {
                     track.last_good_frame_id = frame.frame_id;
                     track.has_good_frame = true;
+                    if track
+                        .last_gap_rfi_damaged_frame_id
+                        .is_some_and(|damaged| frame.frame_id >= damaged)
+                    {
+                        track.last_gap_rfi_damaged_frame_id = None;
+                    }
                 }
                 // Prune older tracking entries for this track
                 let keep_after = frame.frame_id.saturating_sub(16);
@@ -1210,5 +1223,44 @@ mod tests {
         assert!(demuxer.active_track_ids().contains(&9));
         assert!(demuxer.track_config(9).is_none());
         assert!(!demuxer.tombstoned_tracks.contains(&9));
+    }
+
+    #[test]
+    fn completely_missing_frame_gap_emits_rfi_only_once() {
+        let mut demuxer = MultiTrackVideoDemuxer::new();
+        let packetizer = FecVideoPacketizer::new(0);
+        demuxer.configure_track(native_config(1));
+        assert_eq!(push_frame(&mut demuxer, &packetizer, 1, 10, &[0x11; 64]).len(), 1);
+
+        let mut gap_rfis = 0usize;
+        for fid in [13u32, 14, 15, 16] {
+            let shards = packetizer
+                .packetize_frame(
+                    1,
+                    0,
+                    fid,
+                    false,
+                    false,
+                    500,
+                    encode_format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444Native),
+                    &[0x22; 64],
+                )
+                .unwrap();
+            let out = demuxer
+                .push_shard(1000, 1500, shards[0].header, shards[0].payload.clone())
+                .unwrap();
+            for fb in out.feedback {
+                if matches!(
+                    fb,
+                    VideoFeedback::InvalidateReferenceFrame {
+                        damaged_frame_id: 11,
+                        ..
+                    }
+                ) {
+                    gap_rfis += 1;
+                }
+            }
+        }
+        assert_eq!(gap_rfis, 1, "missing frame 11 must not spam duplicate RFIs");
     }
 }

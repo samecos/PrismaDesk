@@ -583,6 +583,15 @@ pub trait HostBackend: Send {
     /// Returns a backend-specific error message when the platform cannot post an event batch.
     fn inject_input(&mut self, events: &[InputEvent]) -> Result<(), String>;
 
+    /// Optional lock-independent input injector handle so a dedicated OS input thread can deliver
+    /// mouse and keyboard events without waiting behind screen capture, encoding, or display
+    /// reconfiguration on the media thread.
+    fn input_fast_path(
+        &self,
+    ) -> Option<std::sync::Arc<dyn Fn(&[InputEvent]) -> Result<(), String> + Send + Sync>> {
+        None
+    }
+
     /// Returns how many input events have been injected so far (diagnostics).
     ///
     /// The default implementation returns `0` for backends that do not count events.

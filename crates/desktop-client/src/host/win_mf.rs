@@ -66,12 +66,18 @@ fn starts_with_start_code(bytes: &[u8]) -> bool {
 enum Input {
     /// Input is copied into a Media Foundation memory buffer.
     Cpu,
-    /// Input is uploaded to a fresh D3D11 NV12 texture created on `device` with `context`.
+    /// Input is uploaded into a small ring of reusable D3D11 NV12 textures created on `device`
+    /// with `context`, avoiding per-frame `CreateTexture2D` allocation while keeping recent
+    /// in-flight surfaces untouched.
     Gpu {
         /// D3D11 device that creates the NV12 input textures.
         device: ID3D11Device,
         /// Immediate context used to upload each frame.
         context: ID3D11DeviceContext,
+        /// Ring buffer of reusable NV12 textures sized to `(width, height)`.
+        textures: Vec<ID3D11Texture2D>,
+        /// Next ring slot to populate.
+        next_slot: usize,
     },
 }
 
@@ -394,7 +400,12 @@ impl MfEncoder {
                 // SAFETY: the device is a live D3D11 device owned by `manager`;
                 // `GetImmediateContext` returns a valid context or an error.
                 let context = unsafe { device.GetImmediateContext() }.map_err(fail("获取 D3D11 上下文"))?;
-                Input::Gpu { device, context }
+                Input::Gpu {
+                    device,
+                    context,
+                    textures: Vec::with_capacity(4),
+                    next_slot: 0,
+                }
             }
             None => Input::Cpu,
         };
@@ -533,7 +544,7 @@ impl MfEncoder {
         // the copy, and the input sample keeps its buffer alive while submitted.
         unsafe {
             let sample = MFCreateSample().map_err(fail("创建输入样本"))?;
-            match &self.input {
+            match &mut self.input {
                 Input::Cpu => {
                     let buffer = MFCreateMemoryBuffer(len as u32).map_err(fail("创建输入缓冲"))?;
                     let mut data = ptr::null_mut();
@@ -547,29 +558,42 @@ impl MfEncoder {
                         .map_err(fail("设置输入长度"))?;
                     sample.AddBuffer(&buffer).map_err(fail("绑定输入缓冲"))?;
                 }
-                Input::Gpu { device, context } => {
-                    // A fresh NV12 texture per frame: the encoder may still be reading an earlier
-                    // one, so the surface must not be overwritten while it is in flight.
-                    let desc = D3D11_TEXTURE2D_DESC {
-                        Width: self.width,
-                        Height: self.height,
-                        MipLevels: 1,
-                        ArraySize: 1,
-                        Format: DXGI_FORMAT_NV12,
-                        SampleDesc: DXGI_SAMPLE_DESC {
-                            Count: 1,
-                            Quality: 0,
-                        },
-                        Usage: D3D11_USAGE_DEFAULT,
-                        BindFlags: self.bind_flags,
-                        CPUAccessFlags: 0,
-                        MiscFlags: 0,
+                Input::Gpu {
+                    device,
+                    context,
+                    textures,
+                    next_slot,
+                } => {
+                    const NV12_TEXTURE_RING: usize = 4;
+                    let texture = if textures.len() < NV12_TEXTURE_RING {
+                        let desc = D3D11_TEXTURE2D_DESC {
+                            Width: self.width,
+                            Height: self.height,
+                            MipLevels: 1,
+                            ArraySize: 1,
+                            Format: DXGI_FORMAT_NV12,
+                            SampleDesc: DXGI_SAMPLE_DESC {
+                                Count: 1,
+                                Quality: 0,
+                            },
+                            Usage: D3D11_USAGE_DEFAULT,
+                            BindFlags: self.bind_flags,
+                            CPUAccessFlags: 0,
+                            MiscFlags: 0,
+                        };
+                        let mut texture: Option<ID3D11Texture2D> = None;
+                        device
+                            .CreateTexture2D(&desc, None, Some(&mut texture))
+                            .map_err(fail("创建 NV12 纹理"))?;
+                        let texture = texture.ok_or_else(|| "创建 NV12 纹理失败".to_string())?;
+                        textures.push(texture.clone());
+                        *next_slot = (*next_slot + 1) % NV12_TEXTURE_RING;
+                        texture
+                    } else {
+                        let slot = *next_slot % textures.len();
+                        *next_slot = (*next_slot + 1) % textures.len();
+                        textures[slot].clone()
                     };
-                    let mut texture: Option<ID3D11Texture2D> = None;
-                    device
-                        .CreateTexture2D(&desc, None, Some(&mut texture))
-                        .map_err(fail("创建 NV12 纹理"))?;
-                    let texture = texture.ok_or_else(|| "创建 NV12 纹理失败".to_string())?;
                     // NV12 is two planes back to back: width bytes per luma row, then the
                     // interleaved chroma plane.
                     context.UpdateSubresource(

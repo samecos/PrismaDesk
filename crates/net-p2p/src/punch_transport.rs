@@ -75,13 +75,14 @@ use tokio::task::JoinHandle;
 use prismadesk_proto::{
     AudioPacket, ChannelKind, ControlAckPacket, ControlMessage, CursorFastUpdate,
     EndpointCandidate, InputEvent, NatType, ProtoError, RelayAllocation, RelayControlPacket,
-    ReliableControlHeader, StunProbeMessage, TransportTier, VideoShardHeader, WireHeader,
-    decode_audio_packet, decode_bincode, encode_audio_packet, encode_bincode,
+    ReliableControlHeader, StunProbeMessage, TransportTier, VideoFeedback, VideoShardHeader,
+    WireHeader, decode_audio_packet, decode_bincode, encode_audio_packet, encode_bincode,
 };
 
 use crate::{
     EncodedVideoShard, NetError, SessionCipher, decode_stun_datagram, encode_stun_datagram,
-    expand_hole_punch_targets, normalize_socket_addr, send_udp_dual_stack, to_socket_target,
+    expand_hole_punch_targets, normalize_socket_addr, send_udp_dual_stack_with_family,
+    to_socket_target,
 };
 
 /// Snapshot of the transport path currently used for outbound datagrams.
@@ -290,6 +291,8 @@ struct RxReliableState {
 pub struct HybridSessionTransport {
     /// Shared bound UDP socket; all UDP sends and receives go through it.
     socket: Arc<UdpSocket>,
+    /// Cached address family of `socket` so hot-path sends avoid per-packet `getsockname`.
+    socket_is_v6: bool,
     /// Session identifier placed in every `WireHeader` and bound into cipher and punch MACs.
     session_id: u64,
     /// Local device id string sent in `BindSession` and bound into punch MACs.
@@ -354,6 +357,17 @@ pub struct HybridSessionTransport {
     /// path update) so its absolute maintenance deadline is recomputed without waiting for the
     /// next datagram.
     maintenance_notify: Notify,
+    /// Reusable 64 KiB UDP receive buffer shared by `recv_event` calls to avoid per-packet
+    /// allocation and zeroing.
+    rx_buf: tokio::sync::Mutex<Vec<u8>>,
+    /// Number of consecutive fast-path non-blocking datagrams processed before yielding to the
+    /// maintenance/TCP select path.
+    rx_fast_streak: AtomicU32,
+    /// Highest `WireHeader::packet_seq` accepted for cursor updates (prevents out-of-order
+    /// position rollback while still passing bitmap-carrying shape packets).
+    rx_latest_cursor_seq: AtomicU64,
+    /// Highest `WireHeader::packet_seq` accepted for unreliable pure `MouseMoveAbsolute` batches.
+    rx_latest_pointer_move_seq: AtomicU64,
 }
 
 /// Aborts the TCP relay reader/writer tasks so they do not outlive the transport.
@@ -473,8 +487,13 @@ impl HybridSessionTransport {
         punch_token: u64,
     ) -> Self {
         let now = Instant::now();
+        let socket_is_v6 = socket
+            .local_addr()
+            .map(|addr| addr.is_ipv6())
+            .unwrap_or(false);
         Self {
             socket,
+            socket_is_v6,
             session_id,
             local_device_id: local_device_id.into(),
             cipher,
@@ -500,6 +519,10 @@ impl HybridSessionTransport {
             rx_reliable: Mutex::new(RxReliableState::default()),
             ready_events: Mutex::new(VecDeque::new()),
             maintenance_notify: Notify::new(),
+            rx_buf: tokio::sync::Mutex::new(vec![0u8; 65_536]),
+            rx_fast_streak: AtomicU32::new(0),
+            rx_latest_cursor_seq: AtomicU64::new(0),
+            rx_latest_pointer_move_seq: AtomicU64::new(0),
         }
     }
 
@@ -747,10 +770,10 @@ impl HybridSessionTransport {
         Ok(raw.freeze())
     }
 
-    /// Sends one raw datagram to `target`, mapping the address for dual-stack sockets through
-    /// [`send_udp_dual_stack`].
+    /// Sends one raw datagram to `target`, mapping the address for dual-stack sockets using the
+    /// cached socket address family.
     async fn send_udp_to(&self, payload: &[u8], target: SocketAddr) -> Result<(), NetError> {
-        send_udp_dual_stack(&self.socket, payload, target).await?;
+        send_udp_dual_stack_with_family(&self.socket, self.socket_is_v6, payload, target).await?;
         Ok(())
     }
 
@@ -1232,18 +1255,7 @@ impl HybridSessionTransport {
         Ok(self.active_path())
     }
 
-    /// Seals `plaintext` on `channel` with `FLAG_URGENT` when `urgent` is set and sends it over
-    /// the active path.
-    async fn send_encrypted_channel(
-        &self,
-        channel: ChannelKind,
-        urgent: bool,
-        plaintext: &[u8],
-    ) -> Result<(), NetError> {
-        let flags = if urgent { WireHeader::FLAG_URGENT } else { 0 };
-        self.send_encrypted_datagram(channel, flags, plaintext)
-            .await
-    }
+    /// Retransmits due reliable control messages until they are acknowledged.
 
     /// Seals `plaintext` into an encrypted datagram and sends it over the active path.
     ///
@@ -1356,6 +1368,45 @@ impl HybridSessionTransport {
         )
     }
 
+    /// Returns `true` for time-sensitive shard-level NACK feedback (`SelectiveNack` /
+    /// `SelectiveNackSubstream`). These expire within tens of milliseconds and must never block
+    /// the ordered reliable control stream during packet loss.
+    fn is_unreliable_video_nack(msg: &ControlMessage) -> bool {
+        matches!(
+            msg,
+            ControlMessage::VideoFeedback(
+                VideoFeedback::SelectiveNack { .. } | VideoFeedback::SelectiveNackSubstream { .. }
+            )
+        )
+    }
+
+    /// Returns `true` when `msg` is a non-empty `InputBatch` consisting solely of
+    /// `MouseMoveAbsolute` events (safe to drop out-of-order older packets).
+    fn is_pure_abs_pointer_move(msg: &ControlMessage) -> bool {
+        matches!(
+            msg,
+            ControlMessage::InputBatch(events)
+                if !events.is_empty()
+                    && events
+                        .iter()
+                        .all(|event| matches!(event, InputEvent::MouseMoveAbsolute { .. }))
+        )
+    }
+
+    /// Updates `slot` monotonically if `seq > prev`, returning `true` when `seq` is newer.
+    fn accept_newer_seq(slot: &AtomicU64, seq: u64) -> bool {
+        let mut prev = slot.load(Ordering::Relaxed);
+        loop {
+            if seq <= prev {
+                return false;
+            }
+            match slot.compare_exchange_weak(prev, seq, Ordering::Relaxed, Ordering::Relaxed) {
+                Ok(_) => return true,
+                Err(actual) => prev = actual,
+            }
+        }
+    }
+
     /// Sends a control message with ordered, reliable, retransmitted delivery, except for
     /// liveness messages and pure pointer-move batches which use the unreliable path.
     ///
@@ -1405,7 +1456,10 @@ impl HybridSessionTransport {
         &self,
         msg: &ControlMessage,
     ) -> Result<ControlAdmission, NetError> {
-        if Self::is_pure_pointer_move(msg) || Self::is_unreliable_liveness(msg) {
+        if Self::is_pure_pointer_move(msg)
+            || Self::is_unreliable_liveness(msg)
+            || Self::is_unreliable_video_nack(msg)
+        {
             return Err(NetError::Protocol(
                 "recovery admission requires a reliable control message".into(),
             ));
@@ -1417,7 +1471,10 @@ impl HybridSessionTransport {
         &self,
         msg: &ControlMessage,
     ) -> Result<ControlAdmission, NetError> {
-        if Self::is_pure_pointer_move(msg) || Self::is_unreliable_liveness(msg) {
+        if Self::is_pure_pointer_move(msg)
+            || Self::is_unreliable_liveness(msg)
+            || Self::is_unreliable_video_nack(msg)
+        {
             let body = encode_bincode(msg)?;
             let first_send_result = self
                 .send_fragmentable(ChannelKind::Control, true, &body)
@@ -1630,11 +1687,26 @@ impl HybridSessionTransport {
     ///
     /// Propagates sealing and send errors from the active path.
     pub async fn send_video_shard(&self, shard: &EncodedVideoShard) -> Result<(), NetError> {
-        let mut buf = BytesMut::with_capacity(VideoShardHeader::LEN + shard.payload.len());
-        shard.header.encode(&mut buf);
-        buf.extend_from_slice(&shard.payload);
-        self.send_encrypted_channel(ChannelKind::VideoShard, false, &buf)
-            .await
+        let path = self
+            .active_path()
+            .ok_or_else(|| NetError::NoActiveTransportPath)?;
+        let seq = self.tx_seq.fetch_add(1, Ordering::Relaxed);
+        let mut flags = WireHeader::FLAG_ENCRYPTED;
+        if path.is_relayed {
+            flags |= WireHeader::FLAG_RELAYED;
+        }
+        let wire = WireHeader::new(
+            ChannelKind::VideoShard,
+            flags,
+            self.session_id,
+            seq,
+            Self::now_us() as u32,
+        );
+        let hdr_buf = shard.header.encode_to_array();
+        let datagram = self
+            .cipher
+            .seal_datagram_parts(wire, &hdr_buf, &shard.payload)?;
+        self.send_over_path(path, datagram).await
     }
 
     /// Retransmits due reliable control messages until they are acknowledged.
@@ -1927,10 +1999,36 @@ impl HybridSessionTransport {
     /// Propagates socket I/O errors from `recv_from`, datagram decode, decryption or replay
     /// errors from [`Self::handle_raw_datagram`], and maintenance errors.
     pub async fn recv_event(&self) -> Result<InboundMediaEvent, NetError> {
-        let mut buf = vec![0u8; 65_536];
+        const FAST_RECV_BUDGET: u32 = 32;
+        let mut buf = self.rx_buf.lock().await;
         loop {
             if let Some(queued) = self.take_ready_event() {
                 return Ok(queued);
+            }
+
+            // Fast non-blocking UDP drain path: avoids locking 6 maintenance mutexes and
+            // registering/canceling a Tokio timer on every single video shard when idle of
+            // reliable retransmits and TCP relay traffic.
+            if self.rx_fast_streak.load(Ordering::Relaxed) < FAST_RECV_BUDGET
+                && !self.has_pending_reliable.load(Ordering::Relaxed)
+                && self.tcp_tx.read().is_none()
+            {
+                match self.socket.try_recv_from(&mut buf) {
+                    Ok((n, raw_src)) => {
+                        self.rx_fast_streak.fetch_add(1, Ordering::Relaxed);
+                        let src = normalize_socket_addr(raw_src);
+                        if let Some(ev) = self.handle_raw_datagram(&buf[..n], src).await? {
+                            return Ok(ev);
+                        }
+                        continue;
+                    }
+                    Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        self.rx_fast_streak.store(0, Ordering::Relaxed);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            } else {
+                self.rx_fast_streak.store(0, Ordering::Relaxed);
             }
 
             let now = Instant::now();
@@ -2258,6 +2356,14 @@ impl HybridSessionTransport {
                         }
 
                         let msg: ControlMessage = decode_bincode(&body)?;
+                        if Self::is_pure_abs_pointer_move(&msg)
+                            && !Self::accept_newer_seq(
+                                &self.rx_latest_pointer_move_seq,
+                                hdr.packet_seq,
+                            )
+                        {
+                            return Ok(None);
+                        }
                         Ok(Some(InboundMediaEvent::Control(msg)))
                     }
                     ChannelKind::VideoShard => {
@@ -2291,6 +2397,11 @@ impl HybridSessionTransport {
                             plain
                         };
                         let cursor: CursorFastUpdate = decode_bincode(&body)?;
+                        if !Self::accept_newer_seq(&self.rx_latest_cursor_seq, hdr.packet_seq)
+                            && cursor.shape.is_none()
+                        {
+                            return Ok(None);
+                        }
                         Ok(Some(InboundMediaEvent::Cursor(cursor)))
                     }
                     _ => Ok(None),
@@ -2601,6 +2712,7 @@ impl HybridSessionTransport {
 pub fn uses_unreliable_control_path(msg: &ControlMessage) -> bool {
     HybridSessionTransport::is_pure_pointer_move(msg)
         || HybridSessionTransport::is_unreliable_liveness(msg)
+        || HybridSessionTransport::is_unreliable_video_nack(msg)
 }
 
 #[cfg(test)]
@@ -3220,5 +3332,206 @@ mod tests {
         let ack_raw = relay_rx.try_recv().expect("retransmission ACK frame");
         let ack_hdr = WireHeader::decode(&ack_raw).unwrap();
         assert_ne!(ack_hdr.flags & WireHeader::FLAG_CONTROL_ACK, 0);
+    }
+
+    #[tokio::test]
+    async fn selective_nack_bypasses_reliable_queue_while_keyframe_and_rfi_stay_reliable() {
+        let session_id = 0x5151_6262;
+        let shared = [0x33u8; 32];
+        let c_cipher = Arc::new(SessionCipher::from_shared_secret(&shared, session_id, true).unwrap());
+        let h_cipher =
+            Arc::new(SessionCipher::from_shared_secret(&shared, session_id, false).unwrap());
+        let client_sock = Arc::new(HybridSessionTransport::bind_dual_stack_any().unwrap());
+        let host_sock = Arc::new(HybridSessionTransport::bind_dual_stack_any().unwrap());
+        let host_addr: SocketAddr =
+            SocketAddr::from(([127, 0, 0, 1], host_sock.local_addr().unwrap().port()));
+        let client = HybridSessionTransport::new(client_sock, session_id, "client", c_cipher, 7);
+        let host = HybridSessionTransport::new(host_sock, session_id, "host", h_cipher, 7);
+        client.set_direct_peer(host_addr, TransportTier::LanDirect);
+
+        let nack = ControlMessage::VideoFeedback(VideoFeedback::SelectiveNack {
+            track_id: 1,
+            frame_id: 12,
+            missing_shards: vec![2, 5],
+        });
+        let nack_sub = ControlMessage::VideoFeedback(VideoFeedback::SelectiveNackSubstream {
+            track_id: 1,
+            substream_id: 1,
+            frame_id: 12,
+            missing_shards: vec![0],
+        });
+        assert!(uses_unreliable_control_path(&nack));
+        assert!(uses_unreliable_control_path(&nack_sub));
+        client.send_control(&nack).await.unwrap();
+        client.send_control(&nack_sub).await.unwrap();
+        assert_eq!(client.pending_reliable_control_count(), 0);
+        assert!(client.admit_control_for_recovery(&nack).await.is_err());
+
+        for expected_id in [12u32, 12u32] {
+            match tokio::time::timeout(Duration::from_secs(1), host.recv_event())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                InboundMediaEvent::Control(ControlMessage::VideoFeedback(
+                    VideoFeedback::SelectiveNack { frame_id, .. }
+                    | VideoFeedback::SelectiveNackSubstream { frame_id, .. },
+                )) => assert_eq!(frame_id, expected_id),
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+
+        let rfi = ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+            track_id: 1,
+            damaged_frame_id: 12,
+            last_good_frame_id: 11,
+        });
+        let keyframe = ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 1 });
+        assert!(!uses_unreliable_control_path(&rfi));
+        assert!(!uses_unreliable_control_path(&keyframe));
+        client.send_control(&rfi).await.unwrap();
+        client.send_control(&keyframe).await.unwrap();
+        assert_eq!(client.pending_reliable_control_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn out_of_order_abs_move_and_shapeless_cursor_are_dropped_without_affecting_shape_or_rel() {
+        let session_id = 0x7777_8888;
+        let shared = [0x44u8; 32];
+        let c_cipher = Arc::new(SessionCipher::from_shared_secret(&shared, session_id, true).unwrap());
+        let h_cipher =
+            Arc::new(SessionCipher::from_shared_secret(&shared, session_id, false).unwrap());
+        let host_sock = Arc::new(HybridSessionTransport::bind_dual_stack_any().unwrap());
+        let peer_addr: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let host = HybridSessionTransport::new(host_sock, session_id, "host", h_cipher, 1);
+
+        let seal = |channel, seq: u64, msg: &Bytes| {
+            let hdr = WireHeader::new(
+                channel,
+                WireHeader::FLAG_ENCRYPTED | WireHeader::FLAG_URGENT,
+                session_id,
+                seq,
+                0,
+            );
+            c_cipher.seal_datagram(hdr, msg).unwrap()
+        };
+
+        // Newer abs move (seq 10) then older abs move (seq 8) -> only seq 10 passes.
+        let newer_abs = encode_bincode(&ControlMessage::InputBatch(vec![
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 1,
+                norm_x: 0.8,
+                norm_y: 0.8,
+            },
+        ]))
+        .unwrap();
+        let older_abs = encode_bincode(&ControlMessage::InputBatch(vec![
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 1,
+                norm_x: 0.2,
+                norm_y: 0.2,
+            },
+        ]))
+        .unwrap();
+        let rel_move = encode_bincode(&ControlMessage::InputBatch(vec![
+            InputEvent::MouseMoveRelative { dx: 5, dy: -3 },
+        ]))
+        .unwrap();
+        assert!(
+            host.handle_raw_datagram(&seal(ChannelKind::Control, 10, &newer_abs), peer_addr)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            host.handle_raw_datagram(&seal(ChannelKind::Control, 8, &older_abs), peer_addr)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            host.handle_raw_datagram(&seal(ChannelKind::Control, 9, &rel_move), peer_addr)
+                .await
+                .unwrap()
+                .is_some(),
+            "relative mouse deltas must never be dropped when out of order"
+        );
+
+        // Newer cursor (seq 20) then older shapeless cursor (seq 18 dropped) then older shape
+        // cursor (seq 19 kept for shape caching).
+        let newer_cur = encode_bincode(&CursorFastUpdate {
+            surface_id: 1,
+            x: 200,
+            y: 200,
+            visible: true,
+            shape_hash: 1,
+            shape: None,
+        })
+        .unwrap();
+        let older_cur = encode_bincode(&CursorFastUpdate {
+            surface_id: 1,
+            x: 100,
+            y: 100,
+            visible: true,
+            shape_hash: 1,
+            shape: None,
+        })
+        .unwrap();
+        let older_shape_cur = encode_bincode(&CursorFastUpdate {
+            surface_id: 1,
+            x: 120,
+            y: 120,
+            visible: true,
+            shape_hash: 2,
+            shape: Some(prismadesk_proto::CursorShapePayload {
+                format: prismadesk_proto::CursorPixelFormat::Rgba8,
+                width: 1,
+                height: 1,
+                hotspot_x: 0,
+                hotspot_y: 0,
+                pixels: vec![255, 255, 255, 255],
+            }),
+        })
+        .unwrap();
+        assert!(
+            host.handle_raw_datagram(&seal(ChannelKind::CursorFastPath, 20, &newer_cur), peer_addr)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            host.handle_raw_datagram(&seal(ChannelKind::CursorFastPath, 18, &older_cur), peer_addr)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            host.handle_raw_datagram(
+                &seal(ChannelKind::CursorFastPath, 19, &older_shape_cur),
+                peer_addr,
+            )
+            .await
+            .unwrap()
+            .is_some(),
+            "older cursor packets carrying shape bitmaps must pass through"
+        );
+    }
+
+    #[test]
+    fn seal_datagram_parts_matches_seal_datagram_exactly() {
+        let shared = [0x99u8; 32];
+        let c1 = SessionCipher::from_shared_secret(&shared, 42, true).unwrap();
+        let c2 = SessionCipher::from_shared_secret(&shared, 42, true).unwrap();
+        let opener = SessionCipher::from_shared_secret(&shared, 42, false).unwrap();
+        let hdr = WireHeader::new(ChannelKind::VideoShard, 0, 42, 7, 1234);
+        let p1 = b"header-part-";
+        let p2 = b"payload-part-0123456789";
+        let mut combined = Vec::from(&p1[..]);
+        combined.extend_from_slice(p2);
+        let b1 = c1.seal_datagram(hdr, &combined).unwrap();
+        let b2 = c2.seal_datagram_parts(hdr, p1, p2).unwrap();
+        assert_eq!(b1, b2);
+        let (_, plain) = opener.open_datagram(&b2).unwrap();
+        assert_eq!(&plain[..], &combined[..]);
     }
 }

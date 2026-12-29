@@ -713,10 +713,137 @@ pub fn translate(
     out
 }
 
+/// Coalesces consecutive pointer-move events while preserving discrete event ordering.
+///
+/// Consecutive `MouseMoveAbsolute` events collapse to the latest position, and consecutive
+/// `MouseMoveRelative` events accumulate via saturating addition (omitted when the sum is `(0, 0)`).
+/// Every discrete event (buttons, wheels, keys, IME, touch, stylus, `ReleaseAllKeys`) flushes any
+/// pending move before it so click coordinates and key ordering stay exact.
+pub fn coalesce_input_events(events: &[InputEvent]) -> Vec<InputEvent> {
+    if events.len() <= 1 {
+        return events.to_vec();
+    }
+    let mut out = Vec::with_capacity(events.len());
+    let mut pending_abs: Option<(u64, f32, f32)> = None;
+    let mut pending_rel: Option<(i32, i32)> = None;
+
+    let flush_abs = |out: &mut Vec<InputEvent>, slot: &mut Option<(u64, f32, f32)>| {
+        if let Some((surface_id, norm_x, norm_y)) = slot.take() {
+            out.push(InputEvent::MouseMoveAbsolute {
+                surface_id,
+                norm_x,
+                norm_y,
+            });
+        }
+    };
+    let flush_rel = |out: &mut Vec<InputEvent>, slot: &mut Option<(i32, i32)>| {
+        if let Some((dx, dy)) = slot.take()
+            && (dx != 0 || dy != 0)
+        {
+            out.push(InputEvent::MouseMoveRelative { dx, dy });
+        }
+    };
+
+    for event in events {
+        match *event {
+            InputEvent::MouseMoveAbsolute {
+                surface_id,
+                norm_x,
+                norm_y,
+            } => {
+                flush_rel(&mut out, &mut pending_rel);
+                pending_abs = Some((surface_id, norm_x, norm_y));
+            }
+            InputEvent::MouseMoveRelative { dx, dy } => {
+                flush_abs(&mut out, &mut pending_abs);
+                let (px, py) = pending_rel.unwrap_or((0, 0));
+                pending_rel = Some((px.saturating_add(dx), py.saturating_add(dy)));
+            }
+            _ => {
+                flush_abs(&mut out, &mut pending_abs);
+                flush_rel(&mut out, &mut pending_rel);
+                out.push(event.clone());
+            }
+        }
+    }
+    flush_abs(&mut out, &mut pending_abs);
+    flush_rel(&mut out, &mut pending_rel);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use egui::{Modifiers, Vec2};
+
+    #[test]
+    fn coalesce_input_events_collapses_moves_and_preserves_discrete_order() {
+        let events = vec![
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 0,
+                norm_x: 0.1,
+                norm_y: 0.1,
+            },
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 0,
+                norm_x: 0.2,
+                norm_y: 0.3,
+            },
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 1,
+                norm_x: 0.4,
+                norm_y: 0.5,
+            },
+            InputEvent::MouseButton {
+                surface_id: 1,
+                button: MouseButton::Left,
+                pressed: true,
+            },
+            InputEvent::MouseMoveRelative { dx: 3, dy: -2 },
+            InputEvent::MouseMoveRelative { dx: 7, dy: 5 },
+            InputEvent::MouseMoveRelative { dx: -10, dy: -3 },
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 1,
+                norm_x: 0.6,
+                norm_y: 0.7,
+            },
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 1,
+                norm_x: 0.9,
+                norm_y: 0.8,
+            },
+        ];
+        let coalesced = coalesce_input_events(&events);
+        assert_eq!(
+            coalesced,
+            vec![
+                InputEvent::MouseMoveAbsolute {
+                    surface_id: 1,
+                    norm_x: 0.4,
+                    norm_y: 0.5,
+                },
+                InputEvent::MouseButton {
+                    surface_id: 1,
+                    button: MouseButton::Left,
+                    pressed: true,
+                },
+                InputEvent::MouseMoveAbsolute {
+                    surface_id: 1,
+                    norm_x: 0.9,
+                    norm_y: 0.8,
+                },
+            ]
+        );
+
+        let rel_only = vec![
+            InputEvent::MouseMoveRelative { dx: 5, dy: -1 },
+            InputEvent::MouseMoveRelative { dx: -2, dy: 4 },
+        ];
+        assert_eq!(
+            coalesce_input_events(&rel_only),
+            vec![InputEvent::MouseMoveRelative { dx: 3, dy: 3 }]
+        );
+    }
 
     fn key_event(key: Key, physical: Option<Key>, pressed: bool) -> Event {
         Event::Key {

@@ -918,24 +918,18 @@ impl MacBackend {
     }
 
     /// Maps normalized coordinates (`0.0..=1.0`) on the display identified by `surface_id` to a
-    /// global point using the display's bounds. Falls back to the main display, then the first
-    /// display, and returns `CGPoint::ZERO` when no displays exist.
-    fn point_for(&self, surface_id: u64, norm_x: f32, norm_y: f32) -> CGPoint {
-        let display = self
-            .displays
-            .iter()
-            .find(|d| d.id as u64 == surface_id)
-            .or_else(|| self.displays.iter().find(|d| d.id == CGMainDisplayID()))
-            .or_else(|| self.displays.first());
-        let Some(display) = display else {
-            return CGPoint::ZERO;
-        };
+    /// global point within that display's bounds (`[origin, origin + size - 1]`). Returns `None`
+    /// when `surface_id` does not match any known display so input is never redirected elsewhere.
+    fn point_for(&self, surface_id: u64, norm_x: f32, norm_y: f32) -> Option<CGPoint> {
+        let display = self.displays.iter().find(|d| d.id as u64 == surface_id)?;
         let nx = f64::from(norm_x.clamp(0.0, 1.0));
         let ny = f64::from(norm_y.clamp(0.0, 1.0));
-        CGPoint::new(
-            display.bounds.origin.x + nx * display.bounds.size.width,
-            display.bounds.origin.y + ny * display.bounds.size.height,
-        )
+        let span_x = (display.bounds.size.width - 1.0).max(0.0);
+        let span_y = (display.bounds.size.height - 1.0).max(0.0);
+        Some(CGPoint::new(
+            display.bounds.origin.x + nx * span_x,
+            display.bounds.origin.y + ny * span_y,
+        ))
     }
 
     /// Chooses the macOS mouse-move event type for the current button state: `LeftMouseDragged`,
@@ -1380,7 +1374,10 @@ impl HostBackend for MacBackend {
                     norm_x,
                     norm_y,
                 } => {
-                    self.last_point = self.point_for(*surface_id, *norm_x, *norm_y);
+                    let Some(pt) = self.point_for(*surface_id, *norm_x, *norm_y) else {
+                        continue;
+                    };
+                    self.last_point = pt;
                     self.post_mouse(self.drag_or_move_event(), self.drag_or_move_button());
                 }
                 InputEvent::MouseMoveRelative { dx, dy } => {

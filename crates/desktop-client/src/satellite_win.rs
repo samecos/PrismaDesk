@@ -204,6 +204,11 @@ impl<T: OwnedCursorHandle> SatelliteCursorState<T> {
         self.current
     }
 
+    /// Returns the stock default arrow cursor handle (used in letterbox margins).
+    fn default_arrow(&self) -> T::Raw {
+        self.default_arrow
+    }
+
     /// Drops every cached shape handle and restores the default arrow.
     fn clear(&mut self) {
         self.cache.clear();
@@ -459,9 +464,11 @@ pub fn compute_aspect_viewport(
 /// Maps client-area pixel `(px, py)` against an aspect-preserved viewport `(vx, vy, vw, vh)` into
 /// normalized `[0.0, 1.0]` coordinates (`None` when outside letterbox/pillarbox video bounds).
 ///
-/// Returns `None` for a degenerate viewport, and also for points outside the viewport unless
-/// `clamp_outside` is `true`, in which case out-of-bounds points are clamped to the nearest edge
-/// (used while a mouse button is held so drags keep reporting inside the remote screen).
+/// Returns `None` for a degenerate viewport, and also for points outside the `[vx, vx + vw) x
+/// [vy, vy + vh)` pixel grid unless `clamp_outside` is `true`, in which case out-of-bounds points
+/// are clamped to the nearest edge (used while a mouse button is held so drags keep reporting
+/// inside the remote screen). Uses `(vw - 1)` / `(vh - 1)` so the rightmost/bottommost video pixel
+/// reaches exact `1.0` matching the host's `target.width - 1` coordinate span.
 pub fn normalize_viewport_point(
     px: i32,
     py: i32,
@@ -474,11 +481,19 @@ pub fn normalize_viewport_point(
     }
     let fx = px as f32;
     let fy = py as f32;
-    if !clamp_outside && (fx < vx || fx > vx + vw || fy < vy || fy > vy + vh) {
+    if !clamp_outside && (fx < vx || fx >= vx + vw || fy < vy || fy >= vy + vh) {
         return None;
     }
-    let nx = ((fx - vx) / vw).clamp(0.0, 1.0);
-    let ny = ((fy - vy) / vh).clamp(0.0, 1.0);
+    let nx = if vw > 1.0 {
+        ((fx - vx) / (vw - 1.0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let ny = if vh > 1.0 {
+        ((fy - vy) / (vh - 1.0)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     Some((nx, ny))
 }
 
@@ -553,7 +568,7 @@ mod imp {
     use windows::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, ClientToScreen, CreateBitmap, CreateDIBSection,
         DIB_RGB_COLORS, DeleteObject, EnumDisplayMonitors, GetMonitorInfoW, HDC, HGDIOBJ, HMONITOR,
-        MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
+        MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow, ScreenToClient,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::HiDpi::{
@@ -571,8 +586,9 @@ mod imp {
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateIconIndirect,
         CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GWL_STYLE,
-        GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, HCURSOR, HICON,
-        HTCLIENT, ICONINFO, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+        GWLP_USERDATA, GetClientRect, GetCursorPos, GetWindowLongPtrW, GetWindowPlacement, HCURSOR,
+        HICON, HTCLIENT, ICONINFO, IDC_ARROW, LoadCursorW, MSG, MWMO_INPUTAVAILABLE,
+        MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT,
         RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetWindowLongPtrW, SetWindowPlacement,
         SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOWPLACEMENT, WM_APP,
@@ -779,6 +795,15 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         /// Takes only the pending rebind generation, leaving other commands queued.
         fn take_rebind(&mut self) -> Option<u64> {
             self.rebind.take()
+        }
+
+        /// Returns `true` when no coalesced command is pending.
+        fn is_empty(&self) -> bool {
+            self.spec.is_none()
+                && self.cursor.is_none()
+                && self.rebind.is_none()
+                && self.visible.is_none()
+                && !self.toggle_fullscreen
         }
     }
 
@@ -2445,10 +2470,22 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     }
                 }
             } else {
-                // Sleep briefly until woken by `PostMessageW(WM_SAT_WAKE)` or OS input message.
-                // The short sleep bounds wake-up latency when a message is not dispatched
-                // promptly (for example while the desktop is busy).
-                std::thread::sleep(Duration::from_millis(1));
+                // Double-check mailbox state before waiting so a concurrent PostMessageW(WM_SAT_WAKE)
+                // or queued command/frame cannot be missed. `MsgWaitForMultipleObjectsEx` wakes
+                // immediately on any Win32 message (including WM_SAT_WAKE and mouse/keyboard input)
+                // instead of sleeping for a full Windows timer tick.
+                if !stop.load(Ordering::Relaxed)
+                    && !wnd_state.mailbox.telem.closed.load(Ordering::Relaxed)
+                    && mailbox.latest_frame.lock().is_none()
+                    && mailbox.cmds.lock().is_empty()
+                {
+                    // SAFETY: No wait handles passed; waits up to 16 ms for any queued window/input
+                    // message on this thread.
+                    unsafe {
+                        let _ =
+                            MsgWaitForMultipleObjectsEx(None, 16, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                    }
+                }
             }
         }
 
@@ -2738,10 +2775,34 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 }
                 LRESULT(0)
             }
+            // `WM_DPICHANGED` (0x02E0): apply the OS-suggested physical window rect when dragged
+            // across monitors with different DPI scaling so `WM_SIZE` updates viewport & SwapChain.
+            0x02E0 => {
+                let suggested = lparam.0 as *const RECT;
+                if !suggested.is_null() {
+                    let r = *suggested;
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        r.left,
+                        r.top,
+                        (r.right - r.left).max(1),
+                        (r.bottom - r.top).max(1),
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                }
+                LRESULT(0)
+            }
             WM_SETCURSOR => {
                 let hit_test = (lparam.0 & 0xFFFF) as u32;
                 if hit_test == HTCLIENT {
-                    if st.cursor_state.visible() {
+                    let mut pt = POINT::default();
+                    let in_video = GetCursorPos(&mut pt).is_ok()
+                        && ScreenToClient(hwnd, &mut pt).as_bool()
+                        && normalize_viewport_point(pt.x, pt.y, st.viewport, false).is_some();
+                    if !in_video {
+                        SetCursor(Some(st.cursor_state.default_arrow()));
+                    } else if st.cursor_state.visible() {
                         SetCursor(Some(st.cursor_state.current()));
                     } else {
                         SetCursor(None);
@@ -6696,11 +6757,19 @@ mod tests {
     fn aspect_viewport_and_pointer_normalization_respect_letterbox_bars() {
         let vp = compute_aspect_viewport(1920, 1200, 3840, 2160);
         assert_eq!(vp, (0.0, 60.0, 1920.0, 1080.0));
-        // Inside letterbox black bar -> None when unclamped
+        // Inside letterbox black bar (including first pixel past exclusive edge) -> None
         assert_eq!(normalize_viewport_point(960, 20, vp, false), None);
-        // Center of active 16:9 image -> (0.5, 0.5)
+        assert_eq!(normalize_viewport_point(1920, 600, vp, false), None);
+        assert_eq!(normalize_viewport_point(960, 1140, vp, false), None);
+        // Center of active 16:9 image -> ~ (0.5, 0.5)
         let (nx, ny) = normalize_viewport_point(960, 600, vp, false).unwrap();
-        assert!((nx - 0.5).abs() < 1e-4 && (ny - 0.5).abs() < 1e-4);
+        assert!((nx - 0.5).abs() < 1e-3 && (ny - 0.5).abs() < 1e-3);
+        // Exact corners reach 0.0 and 1.0 under (vw - 1, vh - 1) mapping.
+        assert_eq!(normalize_viewport_point(0, 60, vp, false), Some((0.0, 0.0)));
+        assert_eq!(
+            normalize_viewport_point(1919, 1139, vp, false),
+            Some((1.0, 1.0))
+        );
     }
 
     #[test]

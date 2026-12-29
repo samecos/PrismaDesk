@@ -1311,24 +1311,71 @@ async fn flush_keyframe_recoveries<T: OutboundTransport>(
 /// polls ready branches without deterministic starvation of either branch; the bounded per-round
 /// work and rotation limit how long recovery itself can monopolize the loop, but a slow
 /// transport admission can still delay ordinary control.
+/// Latest-state-wins slot for pure `MouseMoveAbsolute` batches so high-rate pointer motion
+/// never queues behind multi-megabyte clipboards or TCP relay backpressure.
+#[derive(Default)]
+struct PendingPointerMoveSlot {
+    latest: Mutex<Option<ControlMessage>>,
+    notify: tokio::sync::Notify,
+}
+
+impl PendingPointerMoveSlot {
+    fn set(&self, msg: ControlMessage) {
+        *self.latest.lock() = Some(msg);
+        self.notify.notify_one();
+    }
+
+    fn take(&self) -> Option<ControlMessage> {
+        self.latest.lock().take()
+    }
+
+    fn clear(&self) {
+        *self.latest.lock() = None;
+    }
+}
+
+fn is_pure_abs_pointer_move_events(events: &[InputEvent]) -> bool {
+    !events.is_empty()
+        && events
+            .iter()
+            .all(|ev| matches!(ev, InputEvent::MouseMoveAbsolute { .. }))
+}
+
+#[cfg(test)]
 async fn run_outbound_writer<T: OutboundTransport>(
     transport: T,
+    rx_cmd: mpsc::UnboundedReceiver<OutboundSessionCmd>,
+    recovery_state: Arc<Mutex<KeyframeRecoveryState>>,
+    running: Arc<AtomicBool>,
+) {
+    let pointer_slot = Arc::new(PendingPointerMoveSlot::default());
+    run_outbound_writer_with_pointer_slot(transport, rx_cmd, pointer_slot, recovery_state, running)
+        .await;
+}
+
+async fn run_outbound_writer_with_pointer_slot<T: OutboundTransport>(
+    transport: T,
     mut rx_cmd: mpsc::UnboundedReceiver<OutboundSessionCmd>,
+    pointer_slot: Arc<PendingPointerMoveSlot>,
     recovery_state: Arc<Mutex<KeyframeRecoveryState>>,
     running: Arc<AtomicBool>,
 ) {
     let mut recovery_retry = interval(KEYFRAME_RECOVERY_RETRY_INTERVAL);
     recovery_retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
     while running.load(Ordering::Relaxed) {
+        let mut handled_cmd = false;
         tokio::select! {
+            biased;
             maybe_cmd = rx_cmd.recv() => {
                 match maybe_cmd {
                     Some(OutboundSessionCmd::Control(msg)) => {
+                        handled_cmd = true;
                         if let Err(err) = transport.send_control_owned(msg).await {
                             warn!("outbound control send error: {err}");
                         }
                     }
                     Some(OutboundSessionCmd::ControlBatch(messages)) => {
+                        handled_cmd = true;
                         for msg in messages {
                             if let Err(err) = transport.send_control_owned(msg).await {
                                 warn!("outbound control send error: {err}");
@@ -1336,6 +1383,7 @@ async fn run_outbound_writer<T: OutboundTransport>(
                         }
                     }
                     Some(OutboundSessionCmd::TrackedVirtualDisplay(cmd, sent_at)) => {
+                        handled_cmd = true;
                         let msg = ControlMessage::VirtualDisplay(cmd);
                         match transport.send_control_owned(msg).await {
                             Ok(()) => {
@@ -1345,6 +1393,7 @@ async fn run_outbound_writer<T: OutboundTransport>(
                         }
                     }
                     Some(OutboundSessionCmd::Audio(pkt)) => {
+                        handled_cmd = true;
                         if let Err(err) = transport.send_audio_owned(pkt).await {
                             warn!("outbound reverse audio send error: {err}");
                         }
@@ -1352,9 +1401,26 @@ async fn run_outbound_writer<T: OutboundTransport>(
                     None => break,
                 }
             }
+            _ = pointer_slot.notify.notified() => {
+                if let Some(msg) = pointer_slot.take()
+                    && let Err(err) = transport.send_control_owned(msg).await
+                {
+                    warn!("outbound pointer move send error: {err}");
+                }
+            }
             _ = recovery_retry.tick() => {
+                handled_cmd = true;
                 flush_keyframe_recoveries(&transport, &recovery_state).await;
             }
+        }
+        // Fair 1:1 interleaving: after handling one queued command or recovery tick, flush at
+        // most one latest pointer move so high-rate motion never starves discrete commands and
+        // sustained command queues never stall pointer tracking.
+        if handled_cmd
+            && let Some(msg) = pointer_slot.take()
+            && let Err(err) = transport.send_control_owned(msg).await
+        {
+            warn!("outbound pointer move send error: {err}");
         }
     }
 }
@@ -1404,6 +1470,8 @@ pub struct ClientSession {
     callbacks: SessionCallbacks,
     /// Queue drained by the outbound writer task.
     tx_cmd: mpsc::UnboundedSender<OutboundSessionCmd>,
+    /// Coalescing latest-state-wins slot for pure `MouseMoveAbsolute` input batches.
+    pending_pointer_move: Arc<PendingPointerMoveSlot>,
     /// Inbound liveness tracker armed once authentication succeeds.
     idle_watch: Arc<Mutex<IdleWatch>>,
     /// Effective inbound idle timeout, always at least `MIN_IDLE_TIMEOUT`.
@@ -2267,6 +2335,7 @@ impl ClientSession {
         // accumulate queued sends without backpressure. A bounded queue would need an explicit
         // non-dropping overflow policy, which is intentionally out of scope.
         let (tx_cmd, rx_cmd) = mpsc::unbounded_channel::<OutboundSessionCmd>();
+        let pending_pointer_move = Arc::new(PendingPointerMoveSlot::default());
         let transport_slot = Arc::new(Mutex::new(Some(Arc::clone(&transport))));
         let tasks: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
 
@@ -2285,9 +2354,11 @@ impl ClientSession {
         // Outbound writer: serializes ordinary FIFO traffic and persistently retries recovery.
         let keyframe_recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
         let outbound_recovery = Arc::clone(&keyframe_recovery);
-        let outbound_task = tokio::spawn(run_outbound_writer(
+        let outbound_pointer = Arc::clone(&pending_pointer_move);
+        let outbound_task = tokio::spawn(run_outbound_writer_with_pointer_slot(
             Arc::clone(&transport),
             rx_cmd,
+            outbound_pointer,
             outbound_recovery,
             Arc::clone(&running),
         ));
@@ -2543,6 +2614,7 @@ impl ClientSession {
             media_sync_clock,
             callbacks,
             tx_cmd,
+            pending_pointer_move,
             idle_watch: Arc::clone(&idle_watch),
             idle_timeout: Arc::clone(&idle_timeout),
             running,
@@ -3026,11 +3098,13 @@ impl ClientSession {
 
     /// Queues a single input event as an `InputBatch`.
     pub fn send_input_event(&self, ev: InputEvent) -> Result<(), ClientError> {
-        self.send_control(ControlMessage::InputBatch(vec![ev]))
+        self.send_input_batch(vec![ev])
     }
 
     /// Queues a batch of input events; an empty batch is a no-op returning `Ok(())` on a
-    /// connected session, while non-connected sessions always reject input.
+    /// connected session, while non-connected sessions always reject input. Pure
+    /// `MouseMoveAbsolute` batches bypass the unbounded FIFO via a latest-state-wins slot so
+    /// high-rate motion cannot lag behind clipboards or relay backpressure.
     pub fn send_input_batch(&self, events: Vec<InputEvent>) -> Result<(), ClientError> {
         if !self.accepts_outbound() {
             return Err(ClientError::Disconnected);
@@ -3038,6 +3112,14 @@ impl ClientSession {
         if events.is_empty() {
             return Ok(());
         }
+        if is_pure_abs_pointer_move_events(&events) {
+            self.pending_pointer_move
+                .set(ControlMessage::InputBatch(events));
+            return Ok(());
+        }
+        // Clear any pending stale move before queueing a discrete event (buttons carry their own
+        // exact position prefix and keys/wheels must not be overtaken by an older move).
+        self.pending_pointer_move.clear();
         self.send_control(ControlMessage::InputBatch(events))
     }
 
@@ -5384,5 +5466,121 @@ fn dispatch_inbound_control(
         assert_eq!(next_connection.current, Some(1));
         assert_eq!(next_stats.audio_generation_dropped_packets, 0);
         assert_eq!(next_stats.audio_generation_switches, 0);
+    }
+
+    #[tokio::test]
+    async fn outbound_writer_interleaves_pointer_slot_without_starving_commands() {
+        #[derive(Clone)]
+        struct StormTransport {
+            slot: Arc<PendingPointerMoveSlot>,
+            sent: Arc<Mutex<Vec<ControlMessage>>>,
+            next_seq: Arc<std::sync::atomic::AtomicU32>,
+        }
+
+        impl OutboundTransport for StormTransport {
+            fn send_control_owned(
+                &self,
+                msg: ControlMessage,
+            ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
+                let slot = Arc::clone(&self.slot);
+                let sent = Arc::clone(&self.sent);
+                let next_seq = Arc::clone(&self.next_seq);
+                async move {
+                    sent.lock().push(msg);
+                    let seq = next_seq.fetch_add(1, Ordering::Relaxed);
+                    if seq < 64 {
+                        slot.set(ControlMessage::InputBatch(vec![
+                            InputEvent::MouseMoveAbsolute {
+                                surface_id: 1,
+                                norm_x: seq as f32 / 100.0,
+                                norm_y: 0.5,
+                            },
+                        ]));
+                    }
+                    Ok(())
+                }
+            }
+
+            fn admit_control_for_recovery(
+                &self,
+                _msg: ControlMessage,
+            ) -> impl std::future::Future<Output = Result<ControlAdmission, NetError>> + Send
+            {
+                async {
+                    Ok(ControlAdmission {
+                        first_send_result: Ok(()),
+                    })
+                }
+            }
+
+            fn send_audio_owned(
+                &self,
+                _pkt: AudioPacket,
+            ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
+                async { Ok(()) }
+            }
+        }
+
+        let pointer_slot = Arc::new(PendingPointerMoveSlot::default());
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let transport = StormTransport {
+            slot: Arc::clone(&pointer_slot),
+            sent: Arc::clone(&sent),
+            next_seq: Arc::new(std::sync::atomic::AtomicU32::new(1)),
+        };
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
+
+        pointer_slot.set(ControlMessage::InputBatch(vec![
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 1,
+                norm_x: 0.0,
+                norm_y: 0.5,
+            },
+        ]));
+        for i in 0..8 {
+            tx_cmd
+                .send(OutboundSessionCmd::Control(ControlMessage::Ping {
+                    client_send_us: i,
+                }))
+                .expect("queue control");
+        }
+        drop(tx_cmd);
+
+        let writer = tokio::spawn(run_outbound_writer_with_pointer_slot(
+            transport,
+            rx_cmd,
+            Arc::clone(&pointer_slot),
+            recovery,
+            Arc::clone(&running),
+        ));
+        tokio::time::timeout(Duration::from_secs(2), writer)
+            .await
+            .expect("writer finishes without starvation")
+            .expect("writer join");
+
+        let sent = sent.lock().clone();
+        let pings: Vec<u64> = sent
+            .iter()
+            .filter_map(|msg| match msg {
+                ControlMessage::Ping { client_send_us } => Some(*client_send_us),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(pings, (0..8).collect::<Vec<_>>());
+        assert!(matches!(
+            sent.first(),
+            Some(ControlMessage::Ping { client_send_us: 0 })
+        ));
+        assert!(matches!(
+            sent.get(1),
+            Some(ControlMessage::InputBatch(ev))
+                if matches!(ev.as_slice(), [InputEvent::MouseMoveAbsolute { .. }])
+        ));
+        assert!(matches!(
+            sent.get(2),
+            Some(ControlMessage::Ping { client_send_us: 1 })
+        ));
     }
 }

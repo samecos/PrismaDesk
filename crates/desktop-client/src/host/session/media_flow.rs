@@ -451,6 +451,48 @@ impl<T> SyncVideoConsumer<T> {
         self.shared.sync_wake.wait_for(&mut state, wait);
         state.open
     }
+
+    /// Blocks directly on the bounded queue until a frame arrives, the queue closes, or `wait`
+    /// elapses. Avoids intermediate rendezvous channels and timer-quantized polling.
+    pub fn recv_timeout(&self, wait: Duration) -> Result<T, std::sync::mpsc::RecvTimeoutError> {
+        let deadline = Instant::now() + wait;
+        let mut state = self.shared.state.lock();
+        loop {
+            if let Some(value) = state.queue.pop_front(Instant::now()) {
+                return Ok(value);
+            }
+            if !state.open {
+                return Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let wait_result = self.shared.sync_wake.wait_for(&mut state, remaining);
+            if wait_result.timed_out() {
+                if let Some(value) = state.queue.pop_front(Instant::now()) {
+                    return Ok(value);
+                }
+                if !state.open {
+                    return Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+                }
+                return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            }
+        }
+    }
+
+    /// Returns the front frame immediately if present without blocking.
+    pub fn try_recv(&self) -> Result<T, std::sync::mpsc::TryRecvError> {
+        let mut state = self.shared.state.lock();
+        if let Some(value) = state.queue.pop_front(Instant::now()) {
+            Ok(value)
+        } else if !state.open {
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        } else {
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        }
+    }
 }
 
 impl<T> Drop for SyncVideoConsumer<T> {

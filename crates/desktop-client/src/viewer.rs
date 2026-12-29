@@ -40,7 +40,7 @@ use prismadesk_proto::{
 
 pub(crate) mod connection_recovery;
 #[path = "host/session/media_flow.rs"]
-mod media_flow;
+pub(crate) mod media_flow;
 pub(crate) mod track_metrics;
 
 use crate::config::AppConfig;
@@ -190,6 +190,7 @@ impl TrackFrameSender {
 }
 
 /// Hands frames to the decoder by rendezvous, retaining unsent frames in the bounded policy queue.
+#[cfg(test)]
 pub(crate) fn bounded_decoder_queue() -> (TrackFrameSender, std_mpsc::Receiver<EncodedChunk>) {
     let (tx, consumer) = media_flow::sync_video_queue(VIEWER_VIDEO_QUEUE_LIMITS);
     let (decode_tx, decode_rx) = std_mpsc::sync_channel::<EncodedChunk>(0);
@@ -218,6 +219,17 @@ pub(crate) fn bounded_decoder_queue() -> (TrackFrameSender, std_mpsc::Receiver<E
             inner: TrackFrameSenderInner::Bounded(tx),
         },
         decode_rx,
+    )
+}
+
+/// Hands frames directly to the decoder through the bounded policy queue without a rendezvous pump thread.
+pub(crate) fn direct_bounded_decoder_queue() -> (TrackFrameSender, crate::decode::ChunkReceiver) {
+    let (tx, consumer) = media_flow::sync_video_queue(VIEWER_VIDEO_QUEUE_LIMITS);
+    (
+        TrackFrameSender {
+            inner: TrackFrameSenderInner::Bounded(tx),
+        },
+        crate::decode::ChunkReceiver::Bounded(consumer),
     )
 }
 
@@ -291,7 +303,7 @@ impl MultiTrackSink {
         let decoder_capabilities = Arc::new(Mutex::new(None));
         let thread_capabilities = Arc::clone(&decoder_capabilities);
         let spawner: TrackDecoderSpawner = Arc::new(move |_track_id| {
-            let (tx, rx) = bounded_decoder_queue();
+            let (tx, rx) = direct_bounded_decoder_queue();
             let repaint_box: Option<Box<dyn Fn() + Send + Sync>> = repaint.as_ref().map(|cb| {
                 let cb = Arc::clone(cb);
                 Box::new(move || cb()) as Box<dyn Fn() + Send + Sync>
@@ -1008,6 +1020,8 @@ pub struct ViewerSinks {
     pub events: Arc<Mutex<Vec<UiEvent>>>,
     /// Optional 0ms fast-path cursor sink.
     pub cursor: Option<Arc<RemoteCursorSlot>>,
+    /// Optional direct audio sink invoked on the media receive thread (bypasses UI polling).
+    pub audio_sink: Option<Arc<dyn Fn(AudioPacket) + Send + Sync>>,
 }
 
 /// Connected viewer session bundling the underlying [`ClientSession`], simultaneous multi-track
@@ -1562,7 +1576,7 @@ pub(crate) async fn connect_with_recovery(
     let audio_packets_dropped = Arc::new(AtomicU64::new(0));
     let audio_last_pts_us = Arc::new(AtomicU64::new(0));
 
-    let mut callbacks = build_callbacks(
+    let mut callbacks = build_callbacks_with_audio_sink(
         Arc::clone(&tracks),
         Arc::clone(&events),
         Some(Arc::clone(&cursor)),
@@ -1571,6 +1585,7 @@ pub(crate) async fn connect_with_recovery(
         Arc::clone(&audio_packets_received),
         Arc::clone(&audio_packets_dropped),
         Arc::clone(&audio_last_pts_us),
+        sinks.audio_sink.clone(),
     );
     // Remember the session's own failure detail so a handshake-stage host failure (for example
     // encoder initialization) is reported as a host failure instead of a rejected password.
@@ -1749,6 +1764,7 @@ pub(crate) async fn connect_with_recovery(
 /// also copied into `clipboard_inbox` (capped at `CLIPBOARD_QUEUE_CAPACITY`, dropping the oldest),
 /// and `VideoTrackConfigured` / `VideoTrackRemoved` events clear or set track tombstones on
 /// `tracks`.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn build_callbacks(
     tracks: Arc<MultiTrackSink>,
@@ -1759,6 +1775,33 @@ pub fn build_callbacks(
     audio_packets_received: Arc<AtomicU64>,
     audio_packets_dropped: Arc<AtomicU64>,
     audio_last_pts_us: Arc<AtomicU64>,
+) -> SessionCallbacks {
+    build_callbacks_with_audio_sink(
+        tracks,
+        events,
+        cursor,
+        clipboard_inbox,
+        audio_tx,
+        audio_packets_received,
+        audio_packets_dropped,
+        audio_last_pts_us,
+        None,
+    )
+}
+
+/// Same as [`build_callbacks`], optionally delivering accepted audio packets directly to
+/// `audio_sink` instead of buffering them in `audio_tx` for UI-thread polling.
+#[allow(clippy::too_many_arguments)]
+pub fn build_callbacks_with_audio_sink(
+    tracks: Arc<MultiTrackSink>,
+    events: Arc<Mutex<Vec<UiEvent>>>,
+    cursor: Option<Arc<RemoteCursorSlot>>,
+    clipboard_inbox: Arc<Mutex<VecDeque<ClipboardPayload>>>,
+    audio_tx: std_mpsc::SyncSender<AudioPacket>,
+    audio_packets_received: Arc<AtomicU64>,
+    audio_packets_dropped: Arc<AtomicU64>,
+    audio_last_pts_us: Arc<AtomicU64>,
+    audio_sink: Option<Arc<dyn Fn(AudioPacket) + Send + Sync>>,
 ) -> SessionCallbacks {
     let on_cursor = cursor.map(|slot| -> Arc<dyn Fn(&CursorFastUpdate) + Send + Sync> {
         Arc::new(move |pkt| {
@@ -1784,7 +1827,9 @@ pub fn build_callbacks(
             }
             audio_packets_received.fetch_add(1, Ordering::Relaxed);
             audio_last_pts_us.store(pkt.capture_pts_us, Ordering::Relaxed);
-            if audio_tx.try_send(pkt.clone()).is_err() {
+            if let Some(sink) = &audio_sink {
+                sink(pkt.clone());
+            } else if audio_tx.try_send(pkt.clone()).is_err() {
                 audio_packets_dropped.fetch_add(1, Ordering::Relaxed);
             }
         })),
@@ -2333,6 +2378,51 @@ mod tests {
         );
         // No receiver is waiting now, so the pump cannot drain the bounded queue. Four predicted
         // frames fit; the fifth would break the configured frame budget and invalidate successors.
+        for frame_id in 2..=5 {
+            assert!(tx.push(chunk(frame_id, false), Instant::now()));
+        }
+        assert!(!tx.push(chunk(6, false), Instant::now()));
+        assert!(tx.push(chunk(7, true), Instant::now()));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1))
+                .expect("keyframe jumps stale backlog")
+                .frame_id,
+            7
+        );
+    }
+
+    #[test]
+    fn direct_bounded_decoder_queue_wakes_immediately_and_jumps_to_keyframe() {
+        let (tx, rx) = direct_bounded_decoder_queue();
+        let chunk = |frame_id: u32, is_keyframe: bool| EncodedChunk {
+            track_id: 1,
+            frame_id,
+            bitstream: Bytes::from_static(&[1, 2, 3, 4]),
+            aux_chroma_bitstream: None,
+            width: 640,
+            height: 480,
+            is_keyframe,
+            is_intra_refresh: false,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv420,
+        };
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            assert!(tx.push(chunk(1, true), Instant::now()));
+            tx
+        });
+        let started = Instant::now();
+        let got = rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("direct wakeup delivery");
+        let elapsed = started.elapsed();
+        let tx = producer.join().expect("producer join");
+        assert_eq!(got.frame_id, 1);
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "expected prompt condvar wakeup, got {elapsed:?}"
+        );
+
         for frame_id in 2..=5 {
             assert!(tx.push(chunk(frame_id, false), Instant::now()));
         }

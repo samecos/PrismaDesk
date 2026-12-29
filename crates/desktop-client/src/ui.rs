@@ -86,8 +86,7 @@ use crate::viewer::{
     self, ConnectRequest, DisplayStateDelta, MultiTrackSink, RemoteCursorSlot,
     RemoteCursorSnapshot, Route, ViewerSession, ViewerSinks,
 };
-#[cfg(test)]
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 #[path = "cursor_cache.rs"]
 pub(crate) mod cursor_cache;
@@ -947,7 +946,7 @@ struct Viewer {
     /// Inputs currently held down on the remote host, released on uncapture or disconnect.
     held_inputs: HeldInputTracker,
     /// Low-latency WASAPI / virtual audio renderer + adaptive `AvSyncClock` (`< 15ms` A/V lock).
-    audio_player: AudioPlayer,
+    audio_player: Arc<AudioPlayer>,
     /// Native Win32 D3D11 Flip-Model windows for subscribed remote displays.
     satellites: SatelliteWindowManager,
     /// Input and window-lifecycle events sent back by the native satellite windows.
@@ -1222,15 +1221,22 @@ impl Viewer {
                 };
                 let tex_options =
                     select_texture_options(size, target_rect, target_ppp, self.scale_mode);
-                match self.track_textures.get_mut(&track_id) {
-                    Some(tex) => tex.set(ready.image, tex_options),
-                    None => {
-                        let tex = ctx.load_texture(
-                            format!("remote-s{idx}-track-{track_id}"),
-                            ready.image,
-                            tex_options,
-                        );
-                        self.track_textures.insert(track_id, tex);
+                let skip_main_gl_upload = cfg!(windows)
+                    && self.satellites_open
+                    && self.satellite_sink_tracks.contains(&track_id)
+                    && !main_paint_tracks.contains(&track_id)
+                    && !replay_takeover;
+                if !skip_main_gl_upload {
+                    match self.track_textures.get_mut(&track_id) {
+                        Some(tex) => tex.set(ready.image, tex_options),
+                        None => {
+                            let tex = ctx.load_texture(
+                                format!("remote-s{idx}-track-{track_id}"),
+                                ready.image,
+                                tex_options,
+                            );
+                            self.track_textures.insert(track_id, tex);
+                        }
                     }
                 }
                 if !self.remote.tracks.note_uploaded(track_id, meta.generation) {
@@ -1549,6 +1555,8 @@ enum WorkerEvent {
     Connected {
         /// Established remote session.
         remote: ViewerSession,
+        /// Pre-spawned audio renderer fed directly from the media receive callback.
+        audio_player: Arc<AudioPlayer>,
         /// Display label from the originating `ConnectRequest`.
         label: String,
         /// Human-readable route description captured before connecting.
@@ -1761,6 +1769,19 @@ pub struct DesktopApp {
     os_clipboard: prismadesk_host::clipboard_win::WinClipboardManager,
     /// True on Windows when `PrismaDeskService` (Session-0 unattended console host) is active.
     windows_service_running: bool,
+    /// Latest Windows service running state populated asynchronously off the UI thread.
+    #[cfg(windows)]
+    windows_service_running_atomic: Arc<AtomicBool>,
+    /// Prevents overlapping background SCM status queries.
+    #[cfg(windows)]
+    service_poll_in_flight: Arc<AtomicBool>,
+    /// Timestamp of the last background SCM status poll dispatch.
+    #[cfg(windows)]
+    last_service_poll: Option<Instant>,
+    /// Cached local monitor enumeration refreshed periodically instead of every UI frame.
+    cached_local_monitors: Vec<LocalMonitorRect>,
+    /// Timestamp of the last local monitor enumeration refresh.
+    last_local_monitors_poll: Option<Instant>,
     /// Active centered modal dialog blocking RDP capture/connection attempts.
     rdp_block_dialog: Option<RdpBlockDialogKind>,
     /// Tracks whether the local RDP hosting warning dialog has already been raised for the current
@@ -1850,6 +1871,9 @@ impl DesktopApp {
                     let cursor_slot = RemoteCursorSlot::new(Some(Box::new(move || {
                         cursor_ctx.request_repaint();
                     })));
+                    let audio_player = Arc::new(AudioPlayer::spawn(AvSyncClock::new()));
+                    audio_player.set_muted(!live_cfg.audio_enabled);
+                    let audio_sink_player = Arc::clone(&audio_player);
                     let label = request.label.clone();
                     let route = request.route.describe();
                     let retry_request = request.clone();
@@ -1861,12 +1885,16 @@ impl DesktopApp {
                             tracks,
                             events,
                             cursor: Some(cursor_slot),
+                            audio_sink: Some(Arc::new(move |pkt| {
+                                audio_sink_player.push_packet(pkt);
+                            })),
                         },
                         carried_recovery,
                     )
                     .await;
                     let event = Self::worker_event_from_connect_result(
                         result,
+                        audio_player,
                         label,
                         route,
                         retry_request,
@@ -1933,6 +1961,14 @@ impl DesktopApp {
             #[cfg(windows)]
             os_clipboard: prismadesk_host::clipboard_win::WinClipboardManager::new(),
             windows_service_running: false,
+            #[cfg(windows)]
+            windows_service_running_atomic: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            service_poll_in_flight: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            last_service_poll: None,
+            cached_local_monitors: Vec::new(),
+            last_local_monitors_poll: None,
             rdp_block_dialog: None,
             local_rdp_session_warned: false,
             fullscreen_sequencer: ProjectionFullscreenSequencer::default(),
@@ -2251,6 +2287,9 @@ impl DesktopApp {
         {
             self.windows_service_running =
                 crate::service_win::query_status() == crate::service_win::ServiceState::Running;
+            self.windows_service_running_atomic
+                .store(self.windows_service_running, Ordering::Release);
+            self.last_service_poll = Some(Instant::now());
         }
         #[cfg(not(windows))]
         {
@@ -2684,6 +2723,7 @@ impl DesktopApp {
         self.cfg.projection_display_mode = mode;
         self.draft.projection_display_mode = mode;
         self.save_config();
+        self.last_local_monitors_poll = None;
         let Some(viewer) = self.sessions.get_mut(self.active_session_idx) else {
             return;
         };
@@ -3092,6 +3132,21 @@ impl DesktopApp {
             }
         }
         self.input_dispatch_targets.clear();
+    }
+
+    fn dispatch_coalesced_input_batch(
+        &mut self,
+        active_idx: usize,
+        broadcast: bool,
+        batch: &[InputEvent],
+    ) {
+        let (head, tail_move) = split_coalesced_input_tail(batch);
+        if !head.is_empty() {
+            self.dispatch_input_batch(active_idx, broadcast, &head);
+        }
+        if !tail_move.is_empty() {
+            self.dispatch_input_batch(active_idx, broadcast, &tail_move);
+        }
     }
 
     fn dispatch_input_batch(&mut self, active_idx: usize, broadcast: bool, batch: &[InputEvent]) {
@@ -3557,6 +3612,7 @@ impl DesktopApp {
     /// Converts a completed worker connection into exactly one result event.
     fn worker_event_from_connect_result(
         result: Result<ViewerSession, String>,
+        audio_player: Arc<AudioPlayer>,
         label: String,
         route: String,
         request: ConnectRequest,
@@ -3566,6 +3622,7 @@ impl DesktopApp {
         match result {
             Ok(remote) => WorkerEvent::Connected {
                 remote,
+                audio_player,
                 label,
                 route,
                 key,
@@ -3615,6 +3672,7 @@ impl DesktopApp {
             match event {
                 WorkerEvent::Connected {
                     remote,
+                    audio_player,
                     label,
                     route,
                     key,
@@ -3670,8 +3728,6 @@ impl DesktopApp {
                     self.release_captured_modifiers();
                     let session_id = SessionId(self.next_session_id);
                     self.next_session_id = self.next_session_id.saturating_add(1);
-                    let av_clock = AvSyncClock::new();
-                    let audio_player = AudioPlayer::spawn(av_clock);
                     audio_player.set_muted(!self.cfg.audio_enabled);
                     // Known limitation: the satellite event channel stays unbounded so reliable
                     // releases, focus and close events are never dropped under a burst (dropping
@@ -3869,8 +3925,28 @@ impl DesktopApp {
             self.last_refresh = Some(Instant::now());
             #[cfg(windows)]
             {
-                let svc_now =
-                    crate::service_win::query_status() == crate::service_win::ServiceState::Running;
+                let poll_due = self
+                    .last_service_poll
+                    .is_none_or(|at| at.elapsed() >= Duration::from_secs(2));
+                if poll_due
+                    && self
+                        .service_poll_in_flight
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    self.last_service_poll = Some(Instant::now());
+                    let state_atomic = Arc::clone(&self.windows_service_running_atomic);
+                    let in_flight = Arc::clone(&self.service_poll_in_flight);
+                    let repaint_ctx = self.ctx.clone();
+                    self.runtime.spawn_blocking(move || {
+                        let running = crate::service_win::query_status()
+                            == crate::service_win::ServiceState::Running;
+                        state_atomic.store(running, Ordering::Release);
+                        in_flight.store(false, Ordering::Release);
+                        repaint_ctx.request_repaint();
+                    });
+                }
+                let svc_now = self.windows_service_running_atomic.load(Ordering::Acquire);
                 if svc_now != self.windows_service_running {
                     self.start_services();
                 }
@@ -3912,6 +3988,7 @@ impl DesktopApp {
             .enumerate()
             .filter(|(_, viewer)| viewer.satellites_open)
             .map(|(idx, viewer)| (idx, &viewer.satellites_rx));
+        let mut pending_sat_batch: Option<(usize, bool, Vec<InputEvent>)> = None;
         for (idx, stamped) in drain_satellite_events(sources) {
             let session_id = self.sessions[idx].session_id;
             match stamped.event {
@@ -3972,7 +4049,26 @@ impl DesktopApp {
                         )
                     };
                     if route != InputRoute::Paused {
-                        self.dispatch_input_batch(idx, route == InputRoute::Broadcast, &[event]);
+                        let broadcast = route == InputRoute::Broadcast;
+                        match &mut pending_sat_batch {
+                            Some((batch_idx, batch_broadcast, events))
+                                if *batch_idx == idx && *batch_broadcast == broadcast =>
+                            {
+                                events.push(event);
+                            }
+                            _ => {
+                                if let Some((batch_idx, batch_broadcast, events)) =
+                                    pending_sat_batch.take()
+                                {
+                                    self.dispatch_coalesced_input_batch(
+                                        batch_idx,
+                                        batch_broadcast,
+                                        &events,
+                                    );
+                                }
+                                pending_sat_batch = Some((idx, broadcast, vec![event]));
+                            }
+                        }
                     }
                 }
                 SatelliteInputEvent::FocusChanged {
@@ -3981,6 +4077,9 @@ impl DesktopApp {
                     focused,
                     ..
                 } => {
+                    if let Some((batch_idx, batch_broadcast, events)) = pending_sat_batch.take() {
+                        self.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, &events);
+                    }
                     if self.sessions[idx].satellites.window_lifecycle(display_id) != Some(lifecycle)
                     {
                         continue;
@@ -3992,6 +4091,9 @@ impl DesktopApp {
                     lifecycle,
                     ..
                 } => {
+                    if let Some((batch_idx, batch_broadcast, events)) = pending_sat_batch.take() {
+                        self.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, &events);
+                    }
                     if self.sessions[idx].satellites.window_lifecycle(display_id) != Some(lifecycle)
                     {
                         continue;
@@ -4028,6 +4130,9 @@ impl DesktopApp {
                 }
                 SatelliteInputEvent::FullscreenToggled { .. } => {}
             }
+        }
+        if let Some((batch_idx, batch_broadcast, events)) = pending_sat_batch.take() {
+            self.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, &events);
         }
 
         // Sync low-level `WH_KEYBOARD_LL` chord grabber with active capture state and drain grabbed events!
@@ -4083,7 +4188,14 @@ impl DesktopApp {
         let focused_satellite = self.input_targets.focused_satellite();
         let all_at_once = self.cfg.multi_screen_all_at_once;
         let switch_now = Instant::now();
-        let local_monitors = SatelliteWindowManager::enumerate_local_monitors();
+        if self
+            .last_local_monitors_poll
+            .is_none_or(|at| switch_now.saturating_duration_since(at) >= Duration::from_secs(1))
+        {
+            self.cached_local_monitors = SatelliteWindowManager::enumerate_local_monitors();
+            self.last_local_monitors_poll = Some(switch_now);
+        }
+        let local_monitors = self.cached_local_monitors.clone();
 
         for (idx, viewer) in self.sessions.iter_mut().enumerate() {
             // One snapshot supplies both the terminal state and its failure detail. The event
@@ -5289,10 +5401,14 @@ impl DesktopApp {
                 );
             }
 
+            let pointer_over_remote_tile = match self.raw_pointer_pos {
+                Some(pos) => map_pointer_to_tile(&viewer.track_rects, pos).is_some(),
+                None => response.hovered(),
+            };
             if cursor_overlay::hide_local_cursor(
                 cursor_drawn,
                 viewer.captured,
-                response.hovered(),
+                pointer_over_remote_tile,
                 pin_bar_covers_pointer,
             ) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
@@ -6383,7 +6499,7 @@ impl eframe::App for DesktopApp {
         // Send exact per-screen pointer events to the active session only while that session
         // is `Connected`; failed or disconnected sessions never receive pointer or release events.
         if !pointer_events.is_empty() {
-            self.dispatch_input_batch(self.active_session_idx, false, &pointer_events);
+            self.dispatch_coalesced_input_batch(self.active_session_idx, false, &pointer_events);
         }
 
         // Handle OS paste (`Ctrl+V` / `Cmd+V`): push clipboard text through each target's
@@ -9038,6 +9154,20 @@ fn cmap_format4_has(bytes: &[u8], subtable: usize, codepoint: u32) -> bool {
 }
 
 /// Unit tests for layout geometry, wall placement, input dispatch and modifier release.
+/// Coalesces redundant pointer motion and splits a trailing `MouseMoveAbsolute` out of a mixed
+/// batch so pure absolute cursor motion can take the unreliable latest-value slot without stalling
+/// behind discrete clicks or keys in the reliable stream.
+fn split_coalesced_input_tail(events: &[InputEvent]) -> (Vec<InputEvent>, Vec<InputEvent>) {
+    let mut coalesced = input::coalesce_input_events(events);
+    if coalesced.len() > 1
+        && matches!(coalesced.last(), Some(InputEvent::MouseMoveAbsolute { .. }))
+    {
+        let tail = coalesced.pop().expect("non-empty tail");
+        return (coalesced, vec![tail]);
+    }
+    (coalesced, Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -12093,6 +12223,7 @@ mod tests {
             Err("连接失败：宿主采集或编码失败（encoder initialization failed）".into());
         let event = DesktopApp::worker_event_from_connect_result(
             result,
+            Arc::new(AudioPlayer::spawn_headless(AvSyncClock::new())),
             "host-a".into(),
             "cluster route".into(),
             request,
@@ -14045,7 +14176,7 @@ mod tests {
             captured: false,
             pointer: PointerTracker::default(),
             held_inputs: HeldInputTracker::new(),
-            audio_player: AudioPlayer::spawn_headless(AvSyncClock::new()),
+            audio_player: Arc::new(AudioPlayer::spawn_headless(AvSyncClock::new())),
             satellites: SatelliteWindowManager::new(sat_tx),
             satellites_rx: sat_rx,
             satellites_open: true,

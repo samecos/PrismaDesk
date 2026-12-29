@@ -732,7 +732,7 @@ impl Decoder {
     /// fallback executable. No keyframe recovery callback is installed.
     #[allow(dead_code)]
     pub fn spawn(
-        rx: Receiver<EncodedChunk>,
+        rx: impl Into<ChunkReceiver>,
         ffmpeg: Option<PathBuf>,
         repaint: Option<Box<dyn Fn() + Send + Sync>>,
     ) -> Self {
@@ -742,24 +742,24 @@ impl Decoder {
     /// Like [`Self::spawn`], with an optional keyframe recovery callback invoked when the decoder
     /// needs an immediate keyframe for the stream.
     pub fn spawn_with_recovery(
-        rx: Receiver<EncodedChunk>,
+        rx: impl Into<ChunkReceiver>,
         ffmpeg: Option<PathBuf>,
         repaint: Option<Box<dyn Fn() + Send + Sync>>,
         on_need_keyframe: Option<KeyframeCallback>,
     ) -> Self {
-        Self::spawn_internal(rx, None, ffmpeg, repaint, on_need_keyframe, None)
+        Self::spawn_internal(rx.into(), None, ffmpeg, repaint, on_need_keyframe, None)
     }
 
     /// Starts a decoder with one connection's immutable advertised capability snapshot.
     /// Every backend and fallback handoff receives this same snapshot.
     pub fn spawn_with_recovery_and_capabilities(
-        rx: Receiver<EncodedChunk>,
+        rx: impl Into<ChunkReceiver>,
         ffmpeg: Option<PathBuf>,
         repaint: Option<Box<dyn Fn() + Send + Sync>>,
         on_need_keyframe: Option<KeyframeCallback>,
         declared: Option<ClientCodecCapabilitiesSpec>,
     ) -> Self {
-        Self::spawn_internal(rx, None, ffmpeg, repaint, on_need_keyframe, declared)
+        Self::spawn_internal(rx.into(), None, ffmpeg, repaint, on_need_keyframe, declared)
     }
 
     /// Spawns a push-driven decoder instance (for example per-display satellite track decoders)
@@ -774,7 +774,7 @@ impl Decoder {
         on_need_keyframe: Option<KeyframeCallback>,
     ) -> Self {
         let (tx, rx) = mpsc::channel();
-        Self::spawn_internal(rx, Some(tx), ffmpeg, repaint, on_need_keyframe, None)
+        Self::spawn_internal(rx.into(), Some(tx), ffmpeg, repaint, on_need_keyframe, None)
     }
 
     /// Spawns the `prisma-decoder` thread and selects the platform backend.
@@ -785,7 +785,7 @@ impl Decoder {
     /// its own fallback. Other targets use FFmpeg directly. When the OS thread cannot be created
     /// the error is published to the slot and no thread handle is stored.
     fn spawn_internal(
-        rx: Receiver<EncodedChunk>,
+        rx: ChunkReceiver,
         tx: Option<Sender<EncodedChunk>>,
         ffmpeg: Option<PathBuf>,
         repaint: Option<Box<dyn Fn() + Send + Sync>>,
@@ -1222,13 +1222,52 @@ pub enum RecvOutcome {
     Disconnected,
 }
 
+/// Unified encoded-frame receiver backed either by a standard `mpsc::Receiver` (legacy/push/test
+/// paths) or directly by a bounded `SyncVideoConsumer` (production zero-wait wakeups).
+pub enum ChunkReceiver {
+    Channel(Receiver<EncodedChunk>),
+    Bounded(crate::viewer::media_flow::SyncVideoConsumer<EncodedChunk>),
+}
+
+impl From<Receiver<EncodedChunk>> for ChunkReceiver {
+    fn from(rx: Receiver<EncodedChunk>) -> Self {
+        Self::Channel(rx)
+    }
+}
+
+impl ChunkReceiver {
+    pub fn recv_timeout(&self, timeout: Duration) -> Result<EncodedChunk, RecvTimeoutError> {
+        match self {
+            Self::Channel(rx) => rx.recv_timeout(timeout),
+            Self::Bounded(consumer) => consumer.recv_timeout(timeout),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn try_recv(&self) -> Result<EncodedChunk, std::sync::mpsc::TryRecvError> {
+        match self {
+            Self::Channel(rx) => rx.try_recv(),
+            Self::Bounded(consumer) => consumer.try_recv(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn try_iter(&self) -> std::vec::IntoIter<EncodedChunk> {
+        let mut items = Vec::new();
+        while let Ok(item) = self.try_recv() {
+            items.push(item);
+        }
+        items.into_iter()
+    }
+}
+
 /// Waits for the next encoded chunk that passes `gate`.
 ///
 /// Polls the receiver with [`RECV_POLL`] so the stop flag is observed within that interval.
 /// Chunks rejected by the gate are discarded in place, keeping the decoder thread alive for a
 /// later reconfiguration to a decodable format.
 pub fn recv_allowed(
-    rx: &Receiver<EncodedChunk>,
+    rx: &ChunkReceiver,
     stop: &AtomicBool,
     gate: &mut DecodeGate,
 ) -> RecvOutcome {
@@ -1600,6 +1639,7 @@ mod tests {
         );
         let mut gate = DecodeGate::new(caps, DROPPED_FORMAT_WARN_INTERVAL);
         let (tx, rx) = mpsc::channel();
+        let rx = ChunkReceiver::from(rx);
         let stop = AtomicBool::new(false);
 
         tx.send(chunk(VideoCodec::H264, ChromaFormat::Yuv420)).unwrap();
@@ -1654,6 +1694,7 @@ mod tests {
         assert_eq!(gate.warnings(), 3, "zero interval allows every drop to warn");
 
         let (tx, rx) = mpsc::channel();
+        let rx = ChunkReceiver::from(rx);
         tx.send(chunk(VideoCodec::H264, ChromaFormat::Yuv420)).unwrap();
         let stop = AtomicBool::new(true);
         assert!(matches!(

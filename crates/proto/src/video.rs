@@ -6,7 +6,7 @@
 //! `ControlMessage` and serialized with bincode, so field order and enum variant order are part of
 //! the compatibility-sensitive wire contract.
 
-use bytes::{Buf, BufMut, BytesMut};
+use bytes::{Buf, BytesMut};
 use serde::{Deserialize, Serialize};
 
 use crate::{ProtoError, display_mapping::ClientMonitorSpec};
@@ -143,27 +143,33 @@ impl VideoShardHeader {
         (self.frame_flags & Self::FLAG_KEYFRAME) != 0
     }
 
-    /// Appends the 34-byte big-endian shard header to `dst`.
-    pub fn encode(&self, dst: &mut BytesMut) {
+    /// Encodes the 34-byte big-endian shard header into a stack array without heap allocation.
+    pub fn encode_to_array(&self) -> [u8; Self::LEN] {
         // Wire layout (big-endian): track_id u16 | substream_id u8 | frame_flags u8 |
         // frame_id u32 | shard_index u16 | data_shards u16 | parity_shards u16 |
         // fec_block_index u8 | fec_block_count u8 | frame_data_shards u16 |
         // payload_len u16 | host_encode_us u32 | format_tag u16 | capture_pts_us u64.
-        dst.reserve(Self::LEN);
-        dst.put_u16(self.track_id);
-        dst.put_u8(self.substream_id);
-        dst.put_u8(self.frame_flags);
-        dst.put_u32(self.frame_id);
-        dst.put_u16(self.shard_index);
-        dst.put_u16(self.data_shards);
-        dst.put_u16(self.parity_shards);
-        dst.put_u8(self.fec_block_index);
-        dst.put_u8(self.fec_block_count);
-        dst.put_u16(self.frame_data_shards);
-        dst.put_u16(self.payload_len);
-        dst.put_u32(self.host_encode_us);
-        dst.put_u16(self.format_tag);
-        dst.put_u64(self.capture_pts_us);
+        let mut buf = [0u8; Self::LEN];
+        buf[0..2].copy_from_slice(&self.track_id.to_be_bytes());
+        buf[2] = self.substream_id;
+        buf[3] = self.frame_flags;
+        buf[4..8].copy_from_slice(&self.frame_id.to_be_bytes());
+        buf[8..10].copy_from_slice(&self.shard_index.to_be_bytes());
+        buf[10..12].copy_from_slice(&self.data_shards.to_be_bytes());
+        buf[12..14].copy_from_slice(&self.parity_shards.to_be_bytes());
+        buf[14] = self.fec_block_index;
+        buf[15] = self.fec_block_count;
+        buf[16..18].copy_from_slice(&self.frame_data_shards.to_be_bytes());
+        buf[18..20].copy_from_slice(&self.payload_len.to_be_bytes());
+        buf[20..24].copy_from_slice(&self.host_encode_us.to_be_bytes());
+        buf[24..26].copy_from_slice(&self.format_tag.to_be_bytes());
+        buf[26..34].copy_from_slice(&self.capture_pts_us.to_be_bytes());
+        buf
+    }
+
+    /// Appends the 34-byte big-endian shard header to `dst`.
+    pub fn encode(&self, dst: &mut BytesMut) {
+        dst.extend_from_slice(&self.encode_to_array());
     }
 
     /// Decodes a shard header from the first [`LEN`](Self::LEN) bytes of `src`.
