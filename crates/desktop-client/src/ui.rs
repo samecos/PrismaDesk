@@ -5229,114 +5229,112 @@ impl DesktopApp {
                     );
                 }
 
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("断开连接").clicked() {
-                        disconnect_active = true;
-                    }
-                    let fs_label = if fullscreen_now {
-                        "🗗 退出全屏"
-                    } else {
-                        "⛶ 全屏"
+                ui.separator();
+                // Monitor Layout Selector: Simultaneous All-Screens Wall vs Single Screen 1..N
+                let non_sandbox_displays: Vec<_> = topology
+                    .as_ref()
+                    .map(|t| {
+                        let preferred_ids = viewer.remote.preferred_display_ids(t);
+                        display_switch::ordered_preferred_displays(t, &preferred_ids)
+                    })
+                    .unwrap_or_default();
+
+                // A decoder may outlive its subscription. Count the selectable displays
+                // once the topology is known, even when stale tracks are still draining.
+                let screen_count = topology
+                    .as_ref()
+                    .map_or(snapshots.len(), |_| non_sandbox_displays.len());
+                if screen_count > 1 {
+                    let wall_text = format!("屏幕墙（{screen_count} 屏）");
+                    let current_label = match viewer.layout_mode {
+                        MonitorLayoutMode::AllScreensWall => wall_text.clone(),
+                        MonitorLayoutMode::SingleDisplay(did) => non_sandbox_displays
+                            .iter()
+                            .enumerate()
+                            .find(|(_, d)| d.display_id == did)
+                            .map(|(idx, d)| {
+                                format!(
+                                    "屏 #{}: {} ({})",
+                                    idx + 1,
+                                    d.name,
+                                    display_mode_label(d.width, d.height, d.refresh_hz)
+                                )
+                            })
+                            .unwrap_or_else(|| format!("显示器 {did}")),
                     };
-                    if ui
-                        .button(fs_label)
-                        .on_hover_text("快捷键 Ctrl+Alt+Shift+F：切换主窗口真·全屏并收起全部固定控制栏；全屏下将鼠标移至屏幕顶部中央边缘悬停约 180ms 可唤出自动隐藏悬浮胶囊栏（支持图钉固定）。裸 F11 继续转发给远端")
-                        .clicked()
-                    {
-                        toggle_fullscreen_requested = true;
-                    }
-                    if viewer.captured {
-                        if ui.button("释放键鼠 (Ctrl+Alt+Shift+Esc)").clicked() {
-                            uncapture_active = true;
-                        }
-                    } else {
-                        ui.colored_label(egui::Color32::GRAY, "点击任意屏幕画面捕获键鼠");
-                    }
-                    ui.selectable_value(
-                        &mut viewer.scale_mode,
-                        ScaleMode::PixelExact1To1,
-                        "1:1 像素",
-                    );
-                    ui.selectable_value(&mut viewer.scale_mode, ScaleMode::FitWindow, "适应窗口");
-
-                    // Monitor Layout Selector: Simultaneous All-Screens Wall vs Single Screen 1..N
-                    let non_sandbox_displays: Vec<_> = topology
-                        .as_ref()
-                        .map(|t| {
-                            let preferred_ids = viewer.remote.preferred_display_ids(t);
-                            display_switch::ordered_preferred_displays(t, &preferred_ids)
-                        })
-                        .unwrap_or_default();
-
-                    // A decoder may outlive its subscription. Count the selectable displays
-                    // once the topology is known, even when stale tracks are still draining.
-                    let screen_count = topology
-                        .as_ref()
-                        .map_or(snapshots.len(), |_| non_sandbox_displays.len());
-                    if screen_count > 1 {
-                        let wall_text = format!("屏幕墙（{screen_count} 屏）");
-                        let current_label = match viewer.layout_mode {
-                            MonitorLayoutMode::AllScreensWall => wall_text.clone(),
-                            MonitorLayoutMode::SingleDisplay(did) => non_sandbox_displays
-                                .iter()
-                                .enumerate()
-                                .find(|(_, d)| d.display_id == did)
-                                .map(|(idx, d)| {
-                                    format!(
-                                        "屏 #{}: {} ({})",
-                                        idx + 1,
-                                        d.name,
-                                        display_mode_label(d.width, d.height, d.refresh_hz)
-                                    )
-                                })
-                                .unwrap_or_else(|| format!("显示器 {did}")),
-                        };
-                        egui::ComboBox::from_id_salt("remote-wall-mode-select")
-                            .selected_text(current_label)
-                            .show_ui(ui, |ui| {
+                    egui::ComboBox::from_id_salt("remote-wall-mode-select")
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(
+                                    viewer.layout_mode == MonitorLayoutMode::AllScreensWall,
+                                    wall_text,
+                                )
+                                .clicked()
+                            {
+                                let _ = apply_display_selection(
+                                    viewer,
+                                    DisplaySelection::Wall,
+                                    self.cfg.multi_screen_all_at_once,
+                                    false,
+                                    Instant::now(),
+                                );
+                            }
+                            for (idx, d) in non_sandbox_displays.iter().enumerate() {
+                                let item_label = format!(
+                                    "屏 #{}{}: {} ({})",
+                                    idx + 1,
+                                    if d.is_primary { " [主屏]" } else { "" },
+                                    d.name,
+                                    display_mode_label(d.width, d.height, d.refresh_hz)
+                                );
                                 if ui
                                     .selectable_label(
-                                        viewer.layout_mode == MonitorLayoutMode::AllScreensWall,
-                                        wall_text,
+                                        viewer.layout_mode
+                                            == MonitorLayoutMode::SingleDisplay(d.display_id),
+                                        item_label,
                                     )
                                     .clicked()
                                 {
                                     let _ = apply_display_selection(
                                         viewer,
-                                        DisplaySelection::Wall,
+                                        DisplaySelection::Single(d.display_id),
                                         self.cfg.multi_screen_all_at_once,
                                         false,
                                         Instant::now(),
                                     );
                                 }
-                                for (idx, d) in non_sandbox_displays.iter().enumerate() {
-                                    let item_label = format!(
-                                        "屏 #{}{}: {} ({})",
-                                        idx + 1,
-                                        if d.is_primary { " [主屏]" } else { "" },
-                                        d.name,
-                                        display_mode_label(d.width, d.height, d.refresh_hz)
-                                    );
-                                    if ui
-                                        .selectable_label(
-                                            viewer.layout_mode
-                                                == MonitorLayoutMode::SingleDisplay(d.display_id),
-                                            item_label,
-                                        )
-                                        .clicked()
-                                    {
-                                        let _ = apply_display_selection(
-                                            viewer,
-                                            DisplaySelection::Single(d.display_id),
-                                            self.cfg.multi_screen_all_at_once,
-                                            false,
-                                            Instant::now(),
-                                        );
-                                    }
-                                }
-                            });
+                            }
+                        });
+                }
+                ui.selectable_value(&mut viewer.scale_mode, ScaleMode::FitWindow, "适应窗口");
+                ui.selectable_value(
+                    &mut viewer.scale_mode,
+                    ScaleMode::PixelExact1To1,
+                    "1:1 像素",
+                );
+                if viewer.captured {
+                    if ui.button("释放键鼠 (Ctrl+Alt+Shift+Esc)").clicked() {
+                        uncapture_active = true;
                     }
-                });
+                } else {
+                    ui.colored_label(egui::Color32::GRAY, "点击任意屏幕画面捕获键鼠");
+                }
+                let fs_label = if fullscreen_now {
+                    "🗗 退出全屏"
+                } else {
+                    "⛶ 全屏"
+                };
+                if ui
+                    .button(fs_label)
+                    .on_hover_text("快捷键 Ctrl+Alt+Shift+F：切换主窗口真·全屏并收起全部固定控制栏；全屏下将鼠标移至屏幕顶部中央边缘悬停约 180ms 可唤出自动隐藏悬浮胶囊栏（支持图钉固定）。裸 F11 继续转发给远端")
+                    .clicked()
+                {
+                    toggle_fullscreen_requested = true;
+                }
+                if ui.button("断开连接").clicked() {
+                    disconnect_active = true;
+                }
             });
 
             ui.collapsing("逐轨指标（主窗提交 / 卫星呈现分开统计）", |ui| {

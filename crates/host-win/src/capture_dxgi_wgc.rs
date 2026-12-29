@@ -2310,7 +2310,16 @@ pub mod windows_dxgi {
         container_lookup: &mut dyn FnMut(&str) -> Result<Option<u128>, String>,
     ) -> Result<DxgiOutputIdentity, String> {
         let key = output_key(&adapter_luid, device_name);
-        if let Some(direct) = direct_paths.paths.get(&key).cloned() {
+        let direct_match = direct_paths.paths.get(&key).cloned().or_else(|| {
+            let mut by_name = direct_paths
+                .paths
+                .iter()
+                .filter(|((_, _, name), _)| name.eq_ignore_ascii_case(device_name))
+                .map(|(_, path)| path);
+            let first = by_name.next()?;
+            by_name.next().is_none().then(|| first.clone())
+        });
+        if let Some(direct) = direct_match {
             match container_lookup(&direct.monitor_device_path) {
                 Ok(Some(actual_container)) if actual_container == direct.container_id => {
                     return Ok(DxgiOutputIdentity {
@@ -3874,8 +3883,8 @@ pub mod windows_dxgi {
         use std::collections::{BTreeMap, BTreeSet};
 
         use super::{
-            BatchDisplayBinding, BoundDisplayIdentity, CursorState, DirectIddPathResolution,
-            DisplayTopologySnapshotBuilder, DxgiOutputIdentity, GdiDisplayIdentity,
+            BatchDisplayBinding, BoundDisplayIdentity, CursorState, DirectIddPath,
+            DirectIddPathResolution, DisplayTopologySnapshotBuilder, DxgiOutputIdentity, GdiDisplayIdentity,
             GdiPhysicalDisplayProof, OutputFailure, QdcMonitorPath, build_direct_idd_paths,
             correlate_gdi_display_identity, correlate_gdi_display_identity_with_proof,
             find_monitor_path_for_dxgi_output, output_key, resolve_output_identity_with_lookup,
@@ -4495,6 +4504,81 @@ pub mod windows_dxgi {
             .err()
             .expect("PrismaDesk adapter without a valid IDD container must fail");
             assert!(err.contains("did not yield a valid IDD ContainerId"), "{err}");
+        }
+
+        #[test]
+        fn resolve_output_identity_matches_unique_direct_idd_path_across_adapter_luids() {
+            let dxgi_luid = LUID {
+                HighPart: 0,
+                LowPart: 0x15A6B,
+            };
+            let qdc_luid = LUID {
+                HighPart: 0,
+                LowPart: 0x26AD4,
+            };
+            let other_luid = LUID {
+                HighPart: 0,
+                LowPart: 0x261AE,
+            };
+            let device = r"\\.\DISPLAY15";
+            let monitor_path = "monitor-idd-100";
+            let mut direct = DirectIddPathResolution::new();
+            direct.paths.insert(
+                output_key(&qdc_luid, device),
+                DirectIddPath {
+                    display_id: 100,
+                    container_id: prisma_container_id(100),
+                    os_target_id: 256,
+                    monitor_device_path: monitor_path.into(),
+                },
+            );
+            let qdc = Ok(vec![QdcMonitorPath {
+                source_adapter_luid: qdc_luid,
+                source_device_name: device.into(),
+                target_adapter_luid: qdc_luid,
+                target_id: 256,
+                output_technology: 0,
+                monitor_device_path: monitor_path.into(),
+            }]);
+            let mut lookup = |_path: &str| Ok(Some(prisma_container_id(100)));
+            let resolved = resolve_output_identity_with_lookup(
+                1,
+                dxgi_luid,
+                device,
+                "NVIDIA GeForce RTX 5070 Ti",
+                &qdc,
+                &mut direct,
+                &mut lookup,
+            )
+            .expect("unique GDI name matches direct IDD path across adapter LUIDs");
+            assert_eq!(resolved.display_id, 100);
+            assert!(resolved.is_prismadesk_idd);
+            assert_eq!(resolved.os_target_id, Some(256));
+
+            // Adding a second entry with the same GDI name on another LUID makes the fallback
+            // ambiguous; it must not select an arbitrary direct IDD path.
+            direct.paths.insert(
+                output_key(&other_luid, device),
+                DirectIddPath {
+                    display_id: 101,
+                    container_id: prisma_container_id(101),
+                    os_target_id: 257,
+                    monitor_device_path: "monitor-idd-101".into(),
+                },
+            );
+            let mut lookup_ambiguous = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
+            let resolved_ambiguous = resolve_output_identity_with_lookup(
+                1,
+                dxgi_luid,
+                device,
+                "NVIDIA GeForce RTX 5070 Ti",
+                &qdc,
+                &mut direct,
+                &mut lookup_ambiguous,
+            )
+            .expect("ambiguous cross-LUID direct entries fall through to QDC lookup");
+            assert_eq!(resolved_ambiguous.display_id, 1);
+            assert!(!resolved_ambiguous.is_prismadesk_idd);
         }
 
         #[test]

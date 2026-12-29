@@ -36,7 +36,7 @@ use prismadesk_host::audio_wasapi::{
 };
 use prismadesk_host::capture_dxgi_wgc::{
     CaptureError as DxgiCaptureError, CaptureTarget, CursorShapeCache, FrameCaptureBackend,
-    windows_dxgi::DxgiWgcCaptureBackend,
+    IddOsIdentity, windows_dxgi::DxgiWgcCaptureBackend,
 };
 use prismadesk_host::clipboard_win::WinClipboardManager;
 use prismadesk_host::encode_nvenc::{
@@ -873,20 +873,9 @@ where
     Ok(())
 }
 
-/// Binds and commits a refreshed DXGI/IDD topology from one immutable capture identity snapshot.
-///
-/// Carries the non-OS flags forward from the provisional command topology, asks the capture
-/// backend to bind every pending target in one batch, revalidates the mapping report, then runs
-/// the final same-generation read-back and one final backend binding verification before commit.
-/// The backend batch guarantees later targets never prune earlier bindings; final verification is
-/// the only proof that every successful target is still bound to its captured identity. The public
-/// descriptor comparison is an additional generation barrier and cannot prove private bindings.
-fn bind_refreshed_dxgi_displays(
-    capture: &mut dyn FrameCaptureBackend,
-    virtual_display: &mut VirtualDisplayController,
-    provisional: &DisplayTopology,
-    mut actual: DisplayTopology,
-) -> Result<DisplayTopology, String> {
+/// Copies non-OS flags (`privacy_blank_screen` and `is_seamless_sandbox`) from `provisional`
+/// into `actual`.
+fn carry_forward_non_os_display_flags(actual: &mut DisplayTopology, provisional: &DisplayTopology) {
     actual.privacy_blank_screen = provisional.privacy_blank_screen;
     for display in &mut actual.displays {
         if provisional.displays.iter().any(|previous| {
@@ -895,51 +884,112 @@ fn bind_refreshed_dxgi_displays(
             display.is_seamless_sandbox = true;
         }
     }
-    let targets = virtual_display.pending_capture_validation_display_ids(&actual);
-    let batch_binding = capture.bind_desktop_displays_batch(&targets);
-    let mut capture_confirmed_ids = BTreeSet::new();
-    let validated = virtual_display
-        .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
-            let result = batch_binding.result_for(display_id);
-            if result.is_ok() {
-                capture_confirmed_ids.insert(display_id);
+}
+
+/// Returns whether two already-normalized snapshots describe the same public OS display
+/// generation, independent of DXGI output enumeration order.
+fn same_display_generation(left: &DisplayTopology, right: &DisplayTopology) -> bool {
+    if left.displays.len() != right.displays.len() {
+        return false;
+    }
+    let mut left_displays: Vec<&DisplayDescriptor> = left.displays.iter().collect();
+    let mut right_displays: Vec<&DisplayDescriptor> = right.displays.iter().collect();
+    left_displays.sort_by_key(|display| display.display_id);
+    right_displays.sort_by_key(|display| display.display_id);
+    left_displays == right_displays
+}
+
+/// Returns whether every expected IDD output id has appeared in `actual`.
+fn all_idd_identities_present(actual: &DisplayTopology, identities: &[IddOsIdentity]) -> bool {
+    identities.iter().all(|identity| {
+        actual
+            .displays
+            .iter()
+            .any(|display| display.is_virtual_idd && display.display_id == identity.display_id)
+    })
+}
+
+/// Binds and commits a refreshed DXGI/IDD topology from one immutable capture identity snapshot.
+///
+/// Carries the non-OS flags forward from the provisional command topology, asks the capture
+/// backend to bind every pending target in one batch, verifies the same public generation (up to
+/// three clean rebinds if OS PnP arrives mid-batch), then revalidates the mapping report and runs
+/// one final backend binding verification before commit. Degraded mode mismatches (such as DPI
+/// or refresh rate differing from the client's request) are accepted because only the refreshed
+/// OS snapshot is compared against itself.
+fn bind_refreshed_dxgi_displays(
+    capture: &mut dyn FrameCaptureBackend,
+    virtual_display: &mut VirtualDisplayController,
+    provisional: &DisplayTopology,
+    actual: DisplayTopology,
+    os_complete: bool,
+    identities: &[IddOsIdentity],
+) -> Result<DisplayTopology, String> {
+    const MAX_GENERATION_REBIND_ATTEMPTS: usize = 3;
+    let mut current_actual = actual;
+    let mut current_complete = os_complete;
+    carry_forward_non_os_display_flags(&mut current_actual, provisional);
+
+    for attempt in 0..MAX_GENERATION_REBIND_ATTEMPTS {
+        let targets = virtual_display.pending_capture_validation_display_ids(&current_actual);
+        let batch_binding = capture.bind_desktop_displays_batch(&targets);
+        let final_refresh =
+            match capture.refresh_display_topology_with_idd_identities_complete(identities) {
+                Ok(refresh) => refresh,
+                Err(error) => {
+                    let _ = virtual_display.take_display_mapping_report();
+                    return Err(format!("DXGI final topology verification failed: {error}"));
+                }
+            };
+        let mut final_actual = final_refresh.topology;
+        carry_forward_non_os_display_flags(&mut final_actual, provisional);
+
+        let generation_stable = same_display_generation(&current_actual, &final_actual)
+            && !(current_complete && !final_refresh.complete);
+        if !generation_stable {
+            if attempt + 1 < MAX_GENERATION_REBIND_ATTEMPTS {
+                warn!(
+                    attempt = attempt + 1,
+                    before_displays = current_actual.displays.len(),
+                    after_displays = final_actual.displays.len(),
+                    "DXGI topology generation shifted during batch capture binding; rebinding against newest snapshot"
+                );
+                current_actual = final_actual;
+                current_complete = final_refresh.complete;
+                #[cfg(not(test))]
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
             }
-            result
-        })
-        .map_err(|err| err.to_string())?;
-    let final_refresh = match capture.refresh_physical_display_topology() {
-        Ok(refresh) => refresh,
-        Err(error) => {
             let _ = virtual_display.take_display_mapping_report();
-            return Err(format!("DXGI final topology verification failed: {error}"));
+            return Err("DXGI topology generation changed during batch capture binding".into());
         }
-    };
-    let mut final_actual = final_refresh.topology;
-    final_actual.privacy_blank_screen = provisional.privacy_blank_screen;
-    for display in &mut final_actual.displays {
-        if provisional.displays.iter().any(|previous| {
-            previous.display_id == display.display_id && previous.is_seamless_sandbox
-        }) {
-            display.is_seamless_sandbox = true;
+
+        let mut capture_confirmed_ids = BTreeSet::new();
+        let validated = virtual_display
+            .try_revalidate_pending_display_mapping_with_capture(&final_actual, |display_id| {
+                let result = batch_binding.result_for(display_id);
+                if result.is_ok() {
+                    capture_confirmed_ids.insert(display_id);
+                }
+                result
+            })
+            .map_err(|err| err.to_string())?;
+        let confirmed_binding = batch_binding.confirmed_subset(&capture_confirmed_ids);
+        if let Err(error) = capture.verify_desktop_display_bindings(&confirmed_binding) {
+            let _ = virtual_display.take_display_mapping_report();
+            return Err(format!(
+                "DXGI final capture binding verification failed: {error}"
+            ));
         }
+        virtual_display.commit_display_topology_with_observed_and_completeness(
+            &final_actual,
+            validated.clone(),
+            current_complete,
+        );
+        return Ok(validated);
     }
-    if !final_refresh.complete
-        || final_actual.displays != actual.displays
-        || !virtual_display.pending_display_mapping_outputs_present(&final_actual)
-        || !virtual_display.idd_output_ids_match_actual(&final_actual)
-    {
-        let _ = virtual_display.take_display_mapping_report();
-        return Err("DXGI topology generation changed during batch capture binding".into());
-    }
-    let confirmed_binding = batch_binding.confirmed_subset(&capture_confirmed_ids);
-    if let Err(error) = capture.verify_desktop_display_bindings(&confirmed_binding) {
-        let _ = virtual_display.take_display_mapping_report();
-        return Err(format!(
-            "DXGI final capture binding verification failed: {error}"
-        ));
-    }
-    virtual_display.commit_display_topology_with_observed(&final_actual, validated.clone());
-    Ok(validated)
+    let _ = virtual_display.take_display_mapping_report();
+    Err("DXGI topology generation changed during batch capture binding".into())
 }
 
 /// GDI enumeration ordinals are not IDD ownership identities. Fail closed before any driver call.
@@ -1673,33 +1723,53 @@ impl HostBackend for WinBackend {
         {
             let identities = virtual_display.idd_os_identity_snapshot();
             let mut refreshed = None;
+            let mut previous_actual: Option<DisplayTopology> = None;
+            let mut stable_polls = 0_u32;
             let mut last_error = String::new();
-            for attempt in 0..10 {
-                match dxgi.refresh_display_topology_with_idd_identities(&identities) {
-                    Ok(actual) => {
-                        let outputs_present = virtual_display
+            for attempt in 0..20 {
+                match dxgi.refresh_display_topology_with_idd_identities_complete(&identities) {
+                    Ok(refresh) => {
+                        let actual = refresh.topology;
+                        let exact_match = virtual_display
                             .pending_display_mapping_outputs_present(&actual)
                             && virtual_display.idd_output_ids_match_actual(&actual);
-                        refreshed = Some(actual);
-                        if outputs_present {
+                        if exact_match {
+                            refreshed = Some((actual, refresh.complete));
+                            break;
+                        }
+                        if all_idd_identities_present(&actual, &identities)
+                            && previous_actual
+                                .as_ref()
+                                .is_some_and(|prev| same_display_generation(prev, &actual))
+                        {
+                            stable_polls += 1;
+                        } else {
+                            stable_polls = 0;
+                        }
+                        previous_actual = Some(actual.clone());
+                        refreshed = Some((actual, refresh.complete));
+                        if stable_polls >= 4 {
                             break;
                         }
                         last_error =
                             "one or more requested outputs have not appeared in the OS topology"
                                 .to_string();
-                        if attempt < 9 {
+                        if attempt < 19 {
                             std::thread::sleep(std::time::Duration::from_millis(50));
                         }
                     }
                     Err(err) => {
+                        refreshed = None;
+                        previous_actual = None;
+                        stable_polls = 0;
                         last_error = err.to_string();
-                        if attempt < 9 {
+                        if attempt < 19 {
                             std::thread::sleep(std::time::Duration::from_millis(50));
                         }
                     }
                 }
             }
-            let Some(actual) = refreshed else {
+            let Some((actual, os_complete)) = refreshed else {
                 let _ = virtual_display.take_display_mapping_report();
                 if !is_reconcile {
                     // No output can be considered present or capturable after total refresh failure.
@@ -1718,7 +1788,14 @@ impl HostBackend for WinBackend {
                     "OS display topology did not stabilize after IDD changes: {last_error}"
                 ));
             };
-            topo = bind_refreshed_dxgi_displays(dxgi.as_mut(), virtual_display, &topo, actual)?;
+            topo = bind_refreshed_dxgi_displays(
+                dxgi.as_mut(),
+                virtual_display,
+                &topo,
+                actual,
+                os_complete,
+                &identities,
+            )?;
         }
 
         if let Capture::Gdi(ref mut gdi) = self.capture {
@@ -4002,6 +4079,7 @@ mod tests {
         reconfigure_calls: Vec<u32>,
         final_refreshes: usize,
         lose_binding_on_final_refresh: Option<u32>,
+        refresh_sequence: std::collections::VecDeque<PhysicalTopologyRefresh>,
     }
 
     impl DesktopBatchFakeCapture {
@@ -4020,6 +4098,7 @@ mod tests {
                 reconfigure_calls: Vec::new(),
                 final_refreshes: 0,
                 lose_binding_on_final_refresh: None,
+                refresh_sequence: std::collections::VecDeque::new(),
             }
         }
     }
@@ -4104,10 +4183,27 @@ mod tests {
             if let Some(display_id) = self.lose_binding_on_final_refresh.take() {
                 self.bound.remove(&display_id);
             }
+            if let Some(next) = self.refresh_sequence.pop_front() {
+                self.topology = next.topology.clone();
+                self.identities = next
+                    .topology
+                    .displays
+                    .iter()
+                    .map(|display| (display.display_id, batch_test_identity(display)))
+                    .collect();
+                return Ok(next);
+            }
             Ok(PhysicalTopologyRefresh {
                 topology: self.topology.clone(),
                 complete: true,
             })
+        }
+
+        fn refresh_display_topology_with_idd_identities_complete(
+            &mut self,
+            _identities: &[IddOsIdentity],
+        ) -> Result<PhysicalTopologyRefresh, CaptureError> {
+            self.refresh_physical_display_topology()
         }
     }
 
@@ -4234,8 +4330,9 @@ mod tests {
     fn dxgi_batch_binding_keeps_every_target_and_verifies_once() {
         let (mut controller, topo) = reconcile_two_target_controller();
         let mut fake = DesktopBatchFakeCapture::new(topo.clone());
-        let validated = bind_refreshed_dxgi_displays(&mut fake, &mut controller, &topo, topo.clone())
-            .expect("batch binding and verification succeed");
+        let validated =
+            bind_refreshed_dxgi_displays(&mut fake, &mut controller, &topo, topo.clone(), true, &[])
+                .expect("batch binding and verification succeed");
         assert_eq!(fake.batch_targets.len(), 1);
         let mut targets = fake.batch_targets[0].clone();
         targets.sort_unstable();
@@ -4261,8 +4358,9 @@ mod tests {
         actual.displays[1].desktop_x = 2560;
         let mut fake = DesktopBatchFakeCapture::new(actual.clone());
         fake.lose_binding_on_final_refresh = Some(100);
-        let error = bind_refreshed_dxgi_displays(&mut fake, &mut controller, &topo, actual)
-            .expect_err("a binding lost before final verification must fail");
+        let error =
+            bind_refreshed_dxgi_displays(&mut fake, &mut controller, &topo, actual, true, &[])
+                .expect_err("a binding lost before final verification must fail");
         assert!(
             error.contains("DXGI final capture binding verification failed"),
             "{error}"
@@ -4290,7 +4388,7 @@ mod tests {
         let mut fake = DesktopBatchFakeCapture::new(topo.clone());
         fake.identities.remove(&100);
         let validated =
-            bind_refreshed_dxgi_displays(&mut fake, &mut controller, &topo, topo.clone())
+            bind_refreshed_dxgi_displays(&mut fake, &mut controller, &topo, topo.clone(), true, &[])
                 .expect("the healthy target still maps successfully");
         assert_eq!(
             validated
@@ -4323,6 +4421,151 @@ mod tests {
         );
         assert!(report.entries[1].applied.is_none());
         assert!(report.entries[1].detail.contains("capture binding failed"));
+    }
+
+    #[test]
+    fn dxgi_batch_binding_accepts_degraded_dpi_and_refresh_modes() {
+        let requested_primary = DisplayDescriptor {
+            width: 3024,
+            height: 1964,
+            refresh_hz: 120,
+            dpi_scale_percent: 200,
+            ..batch_test_descriptor(0, r"\\.\DISPLAY1", false)
+        };
+        let requested_virtual = DisplayDescriptor {
+            desktop_x: 3024,
+            width: 3024,
+            height: 1964,
+            refresh_hz: 120,
+            dpi_scale_percent: 200,
+            ..batch_test_descriptor(100, r"\\.\PRISMA_EXTERNAL_100", true)
+        };
+        let provisional = DisplayTopology {
+            displays: vec![requested_primary.clone(), requested_virtual.clone()],
+            privacy_blank_screen: false,
+        };
+        let mut controller = VirtualDisplayController::new(provisional.clone()).with_dry_run(true);
+        let specs = provisional
+            .displays
+            .iter()
+            .enumerate()
+            .map(|(index, display)| prismadesk_proto::ClientMonitorSpec {
+                display_index: index as u32,
+                desktop_x: display.desktop_x,
+                desktop_y: display.desktop_y,
+                width: display.width,
+                height: display.height,
+                refresh_hz: display.refresh_hz,
+                dpi_scale_percent: display.dpi_scale_percent,
+                is_primary: display.is_primary,
+            })
+            .collect();
+        controller
+            .apply_command(VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 91,
+                displays: specs,
+                restore_on_disconnect: true,
+            })
+            .expect("dry-run reconciliation");
+        let actual_degraded = DisplayTopology {
+            displays: vec![
+                DisplayDescriptor {
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    ..requested_primary
+                },
+                DisplayDescriptor {
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    ..requested_virtual
+                },
+            ],
+            privacy_blank_screen: false,
+        };
+        let mut fake = DesktopBatchFakeCapture::new(actual_degraded.clone());
+        let validated = bind_refreshed_dxgi_displays(
+            &mut fake,
+            &mut controller,
+            &provisional,
+            actual_degraded.clone(),
+            true,
+            &[],
+        )
+        .expect("degraded DPI/refresh modes must commit instead of reporting generation shift");
+        assert_eq!(validated.displays.len(), 2);
+        let report = controller
+            .take_display_mapping_report()
+            .expect("mapping report preserved");
+        assert_eq!(report.entries.len(), 2);
+        assert!(report
+            .entries
+            .iter()
+            .all(|entry| entry.status == prismadesk_proto::DisplayMappingStatus::Degraded));
+        assert_eq!(controller.topology().displays, actual_degraded.displays);
+    }
+
+    #[test]
+    fn dxgi_batch_binding_retries_when_os_topology_stabilizes_one_tick_later() {
+        let (mut controller, topo) = reconcile_two_target_controller();
+        let initial_actual = DisplayTopology {
+            displays: vec![topo.displays[0].clone()],
+            privacy_blank_screen: false,
+        };
+        let mut fake = DesktopBatchFakeCapture::new(initial_actual.clone());
+        fake.refresh_sequence.push_back(PhysicalTopologyRefresh {
+            topology: topo.clone(),
+            complete: true,
+        });
+        fake.refresh_sequence.push_back(PhysicalTopologyRefresh {
+            topology: topo.clone(),
+            complete: true,
+        });
+        let validated = bind_refreshed_dxgi_displays(
+            &mut fake,
+            &mut controller,
+            &topo,
+            initial_actual,
+            true,
+            &[],
+        )
+        .expect("rebind against newly arrived snapshot should succeed");
+        assert_eq!(fake.batch_targets.len(), 2);
+        assert_eq!(fake.final_refreshes, 2);
+        assert_eq!(fake.verify_bindings.len(), 1);
+        assert_eq!(
+            fake.verify_bindings[0]
+                .bound
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![0, 100]
+        );
+        assert_eq!(validated.displays.len(), 2);
+    }
+
+    #[test]
+    fn dxgi_batch_binding_fails_cleanly_when_topology_keeps_churning() {
+        let (mut controller, topo) = reconcile_two_target_controller();
+        let mut fake = DesktopBatchFakeCapture::new(topo.clone());
+        for offset in [10, 20, 30] {
+            let mut moved = topo.clone();
+            moved.displays[1].desktop_x += offset;
+            fake.refresh_sequence.push_back(PhysicalTopologyRefresh {
+                topology: moved,
+                complete: true,
+            });
+        }
+        let error =
+            bind_refreshed_dxgi_displays(&mut fake, &mut controller, &topo, topo.clone(), true, &[])
+                .expect_err("persistently churning topology must fail after bounded retries");
+        assert_eq!(
+            error,
+            "DXGI topology generation changed during batch capture binding"
+        );
+        assert_eq!(fake.final_refreshes, 3);
+        assert!(fake.verify_bindings.is_empty());
+        assert!(controller.take_display_mapping_report().is_none());
+        assert_eq!(controller.topology().displays, topo.displays);
     }
 
     struct AsyncFakeEncoder {
