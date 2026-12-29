@@ -45,7 +45,7 @@
 //! the secret or ciphertext. Non-Windows targets have no DPAPI and keep the existing plaintext
 //! JSON format in both directions; a `dpapi:v1:` value is not interpreted there.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use crate::display_profile::{DisplayProfile, MonitorMode};
@@ -197,11 +197,11 @@ impl ServerSettings {
     }
 }
 
-/// A peer that is not on the local network, reached through a signaling server by device id.
+/// 手动保存的远端设备（支持跨网信令设备号与固定 IP:端口直连）。
 ///
 /// Entries are stored in [`AppConfig::manual_peers`] and saved to `client.json`. Older files
-/// that omit `pinned_host_pubkey` still load because the field defaults to an empty string.
-/// After the first successful cluster connection the desktop client records the host's
+/// that omit `pinned_host_pubkey` or `direct_addr` still load because both default to empty
+/// strings. After the first successful cluster connection the desktop client records the host's
 /// negotiated X25519 public key here as 64 hex characters; later connections reject a
 /// mismatched signaling-supplied key with `HostKeyMismatch` before any handshake or
 /// authentication traffic until the operator explicitly resets the pin.
@@ -213,6 +213,9 @@ pub struct ManualPeer {
     pub name: String,
     /// `host:port` of the signaling server the peer is registered with; empty = my own server.
     pub signaling: String,
+    /// Optional direct-LAN `IP:PORT` endpoint (or bare IP defaulting to `DEFAULT_DIRECT_PORT`).
+    #[serde(default)]
+    pub direct_addr: String,
     /// TOFU-pinned 32-byte X25519 host public key as 64 hex characters; empty = not pinned yet.
     #[serde(default)]
     pub pinned_host_pubkey: String,
@@ -293,6 +296,52 @@ impl ProjectionDisplayMode {
     }
 }
 
+/// 连接建立后的默认会话视图呈现方式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionLaunchMode {
+    /// 在当前窗口内进入纯净远程会话视图（仅顶部连接栏，零多余工具栏）。
+    #[default]
+    WindowedImmersive,
+    /// 连接建立后自动进入单窗口真·全屏沉浸模式。
+    AutoFullscreen,
+    /// 连接建立后自动开启多屏纯净投送（单显示器环境下自动回退为真·全屏）。
+    AutoMultiScreenProjection,
+}
+
+impl SessionLaunchMode {
+    /// 返回全部可选启动呈现模式，按推荐顺序排列。
+    pub const ALL: [Self; 3] = [
+        Self::WindowedImmersive,
+        Self::AutoFullscreen,
+        Self::AutoMultiScreenProjection,
+    ];
+
+    /// 返回适合下拉框展示的简洁中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::WindowedImmersive => "窗口内纯净视图（默认）",
+            Self::AutoFullscreen => "连接后自动全屏",
+            Self::AutoMultiScreenProjection => "连接后自动开启多屏投送",
+        }
+    }
+
+    /// 返回悬停提示用的中文说明。
+    pub fn description(self) -> &'static str {
+        match self {
+            Self::WindowedImmersive => {
+                "建连后在当前窗口内直接展示纯净远程桌面，顶部提供可固定或自动隐藏的连接栏。"
+            }
+            Self::AutoFullscreen => {
+                "建连后自动进入单窗口真·全屏沉浸模式，鼠标悬停顶部中央可唤出连接栏。"
+            }
+            Self::AutoMultiScreenProjection => {
+                "建连且多屏画面就绪后，若两端均为多显示器则自动开启多屏纯净投送；单屏环境自动回退为真·全屏。"
+            }
+        }
+    }
+}
+
 /// Desktop client configuration persisted to `client.json`.
 ///
 /// Missing JSON fields deserialize from [`AppConfig::default`] because of `#[serde(default)]`,
@@ -360,6 +409,16 @@ pub struct AppConfig {
     pub auto_open_multi_screen_windows: bool,
     /// Preferred presentation mode when projecting remote displays onto local monitors.
     pub projection_display_mode: ProjectionDisplayMode,
+    /// 连接建立后的默认会话视图呈现方式（单设备可在投射设置中单独覆盖）。
+    pub session_launch_mode: SessionLaunchMode,
+    /// 已加入收藏的设备键集合。
+    pub favorite_devices: BTreeSet<String>,
+    /// 用户为设备设置的本地显示备注名（键为设备规范键）。
+    pub device_aliases: BTreeMap<String, String>,
+    /// 按设备键保存的远端访问密码（内存明文，Windows 磁盘下走机器级 DPAPI 加密）。
+    pub saved_device_passwords: BTreeMap<String, String>,
+    /// 用户明确标记为「免密直接连接」的设备键集合。
+    pub passwordless_devices: BTreeSet<String>,
     /// Preferred encode quality mode: `444`, `lossless` or `adaptive`.
     ///
     /// Any other value falls back to 4:4:4 in [`Self::quality_mode`].
@@ -403,6 +462,11 @@ impl Default for AppConfig {
             multi_screen_all_at_once: true,
             auto_open_multi_screen_windows: true,
             projection_display_mode: ProjectionDisplayMode::default(),
+            session_launch_mode: SessionLaunchMode::default(),
+            favorite_devices: BTreeSet::new(),
+            device_aliases: BTreeMap::new(),
+            saved_device_passwords: BTreeMap::new(),
+            passwordless_devices: BTreeSet::new(),
             quality: "444".into(),
             max_fps: 160,
             max_bitrate_kbps: 120_000,
@@ -418,6 +482,7 @@ impl AppConfig {
         DisplayProfile {
             auto_match: self.match_client_resolution,
             monitors: self.display_modes.clone(),
+            launch_mode: None,
         }
     }
 
@@ -426,6 +491,53 @@ impl AppConfig {
             .get(device)
             .cloned()
             .unwrap_or_else(|| self.default_display_profile())
+    }
+
+    /// 返回连接指定设备时的生效启动呈现模式（优先采用单设备投射设置覆盖）。
+    pub fn effective_launch_mode(&self, device_key: &str) -> SessionLaunchMode {
+        self.device_display_profiles
+            .get(device_key)
+            .and_then(|profile| profile.launch_mode)
+            .unwrap_or(self.session_launch_mode)
+    }
+
+    /// 返回指定设备已保存的非空访问密码。
+    pub fn saved_password_for(&self, key: &str) -> Option<&str> {
+        self.saved_device_passwords
+            .get(key)
+            .map(String::as_str)
+            .filter(|pw| !pw.is_empty())
+    }
+
+    /// 保存或清除指定设备的访问密码；设置非空密码时自动清除免密标记。
+    pub fn set_saved_password(&mut self, key: &str, password: String) {
+        if password.is_empty() {
+            self.saved_device_passwords.remove(key);
+        } else {
+            self.passwordless_devices.remove(key);
+            self.saved_device_passwords.insert(key.to_owned(), password);
+        }
+    }
+
+    /// 标记或取消指定设备的免密直连状态；开启免密时自动清除已保存密码。
+    pub fn mark_device_passwordless(&mut self, key: &str, passwordless: bool) {
+        if passwordless {
+            self.saved_device_passwords.remove(key);
+            self.passwordless_devices.insert(key.to_owned());
+        } else {
+            self.passwordless_devices.remove(key);
+        }
+    }
+
+    /// 切换指定设备的收藏状态，返回切换后是否已收藏。
+    pub fn toggle_favorite(&mut self, key: &str) -> bool {
+        if self.favorite_devices.contains(key) {
+            self.favorite_devices.remove(key);
+            false
+        } else {
+            self.favorite_devices.insert(key.to_owned());
+            true
+        }
     }
 
     /// Returns the device identity derived from `identity_secret`.
@@ -647,6 +759,16 @@ fn config_for_disk(cfg: &AppConfig) -> Result<AppConfig, String> {
         .map_err(|e| format!("encrypt identity_secret: {e}"))?;
     disk.server.cluster_key = protect_secret(&cfg.server.cluster_key)
         .map_err(|e| format!("encrypt server.cluster_key: {e}"))?;
+    let mut encrypted_passwords = BTreeMap::new();
+    for (device_key, secret) in &cfg.saved_device_passwords {
+        if secret.is_empty() {
+            continue;
+        }
+        let protected =
+            protect_secret(secret).map_err(|e| format!("encrypt saved_device_passwords: {e}"))?;
+        encrypted_passwords.insert(device_key.clone(), protected);
+    }
+    disk.saved_device_passwords = encrypted_passwords;
     Ok(disk)
 }
 
@@ -670,9 +792,17 @@ fn decrypt_loaded_config(cfg: &mut AppConfig) -> Result<(), String> {
         unprotect_secret(&cfg.identity_secret).map_err(|e| format!("identity_secret: {e}"))?;
     let cluster_key = unprotect_secret(&cfg.server.cluster_key)
         .map_err(|e| format!("server.cluster_key: {e}"))?;
+    let mut decrypted_passwords = BTreeMap::new();
+    for (device_key, stored) in &cfg.saved_device_passwords {
+        let plain = unprotect_secret(stored).map_err(|e| format!("saved_device_passwords: {e}"))?;
+        if !plain.is_empty() {
+            decrypted_passwords.insert(device_key.clone(), plain);
+        }
+    }
     cfg.password = password;
     cfg.identity_secret = identity_secret;
     cfg.server.cluster_key = cluster_key;
+    cfg.saved_device_passwords = decrypted_passwords;
     Ok(())
 }
 
@@ -1125,7 +1255,10 @@ mod tests {
         assert!(cfg.multi_screen_all_at_once);
 
         let cfg2 = AppConfig::default();
-        assert_ne!(cfg.password, cfg2.password, "passwords must be randomly generated");
+        assert_ne!(
+            cfg.password, cfg2.password,
+            "passwords must be randomly generated"
+        );
     }
 
     #[test]
@@ -1135,7 +1268,10 @@ mod tests {
         cfg.set_passwordless(true);
         assert!(cfg.password.is_empty());
         assert!(cfg.is_passwordless());
-        assert!(cfg.host_password().is_none(), "empty password must disable the password check");
+        assert!(
+            cfg.host_password().is_none(),
+            "empty password must disable the password check"
+        );
         cfg.set_passwordless(false);
         assert!(!cfg.is_passwordless());
         assert_eq!(cfg.password.len(), 8);
@@ -1144,10 +1280,8 @@ mod tests {
         // An explicitly saved empty password must load back as passwordless, never regenerated.
         let mut open = AppConfig::default();
         open.set_passwordless(true);
-        let dir = std::env::temp_dir().join(format!(
-            "prismadesk-config-test-{}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("prismadesk-config-test-{}", std::process::id()));
         let path = dir.join("client.json");
         let _ = std::fs::remove_dir_all(&dir);
         save(&open, &path).expect("save open config");
@@ -1166,7 +1300,10 @@ mod tests {
         let cluster = s.to_cluster().expect("configured");
         assert_eq!(cluster.stun_primary, "prisma.example.com:21117");
         assert_eq!(cluster.stun_secondary, "prisma.example.com:21118");
-        assert_eq!(cluster.relay_nodes[0].udp_endpoint, "prisma.example.com:21119");
+        assert_eq!(
+            cluster.relay_nodes[0].udp_endpoint,
+            "prisma.example.com:21119"
+        );
         assert!(cluster.cluster_access_key.is_none());
         assert!(ServerSettings::default().to_cluster().is_none());
     }
@@ -1209,6 +1346,7 @@ mod tests {
             device_id: "host-1".into(),
             name: "Office PC".into(),
             signaling: String::new(),
+            direct_addr: String::new(),
             pinned_host_pubkey: String::new(),
         };
         assert!(!peer.has_pinned_host_pubkey());
@@ -1246,6 +1384,7 @@ mod tests {
             device_id: "host-1".into(),
             name: "Office PC".into(),
             signaling: "sig.example:21116".into(),
+            direct_addr: String::new(),
             pinned_host_pubkey: String::new(),
         };
         peer.set_pinned_host_pubkey([0x42; 32]);
@@ -1400,6 +1539,7 @@ mod tests {
             device_id: "peer-host-1".into(),
             name: "Office PC".into(),
             signaling: "sig.example:21116".into(),
+            direct_addr: String::new(),
             pinned_host_pubkey: String::new(),
         };
         peer.set_pinned_host_pubkey([0x42; 32]);
@@ -1632,6 +1772,7 @@ mod tests {
             serde_json::from_str(r#"{"match_client_resolution":true}"#).unwrap();
         let mut defaults = DisplayProfile {
             auto_match: true,
+            launch_mode: None,
             ..Default::default()
         };
         assert_eq!(cfg.display_profile("office"), defaults);
@@ -1668,6 +1809,7 @@ mod tests {
             DisplayProfile {
                 auto_match: true,
                 monitors: BTreeMap::from([("panel".into(), mode)]),
+                launch_mode: None,
             },
         );
         save(&cfg, &path).unwrap();
@@ -1700,5 +1842,78 @@ mod tests {
             assert!(!mode.label().is_empty());
             assert!(!mode.description().is_empty());
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saved_device_passwords_roundtrip_through_dpapi_and_never_persist_plaintext_on_windows() {
+        let dir = unique_temp_config_dir("saved-device-passwords");
+        let path = dir.join("client.json");
+        let mut cfg = AppConfig::default();
+        cfg.session_launch_mode = SessionLaunchMode::AutoFullscreen;
+        cfg.favorite_devices.insert("office-pc".into());
+        cfg.device_aliases
+            .insert("office-pc".into(), "公司主力机".into());
+        cfg.set_saved_password("office-pc", "RemoteSecret7x!".into());
+        cfg.set_saved_password("empty-entry", String::new());
+        cfg.mark_device_passwordless("lab-box", true);
+        cfg.manual_peers.push(ManualPeer {
+            device_id: "office-pc".into(),
+            name: "Office".into(),
+            signaling: "sig.example:21116".into(),
+            direct_addr: "192.168.10.20:21121".into(),
+            pinned_host_pubkey: String::new(),
+        });
+        assert_eq!(cfg.saved_password_for("office-pc"), Some("RemoteSecret7x!"));
+        assert_eq!(cfg.saved_password_for("empty-entry"), None);
+        assert!(cfg.passwordless_devices.contains("lab-box"));
+
+        save(&cfg, &path).expect("save config with saved device password");
+        let raw = std::fs::read_to_string(&path).expect("read config file");
+        assert!(
+            !raw.contains("RemoteSecret7x!"),
+            "saved_device_passwords must never be written in plaintext on Windows"
+        );
+        let value: serde_json::Value = serde_json::from_str(&raw).expect("parse saved JSON");
+        let token = value["saved_device_passwords"]["office-pc"]
+            .as_str()
+            .expect("DPAPI token present");
+        assert!(is_dpapi_token(token));
+        assert!(value["saved_device_passwords"].get("empty-entry").is_none());
+
+        let (loaded, _) = load_or_create_at(Some(&path));
+        assert_eq!(
+            loaded.session_launch_mode,
+            SessionLaunchMode::AutoFullscreen
+        );
+        assert!(loaded.favorite_devices.contains("office-pc"));
+        assert_eq!(
+            loaded.device_aliases.get("office-pc").map(String::as_str),
+            Some("公司主力机")
+        );
+        assert_eq!(
+            loaded.saved_password_for("office-pc"),
+            Some("RemoteSecret7x!")
+        );
+        assert!(loaded.passwordless_devices.contains("lab-box"));
+        assert_eq!(loaded.manual_peers[0].direct_addr, "192.168.10.20:21121");
+
+        // Switching a device from saved password to passwordless clears its secret.
+        let mut updated = loaded.clone();
+        updated.mark_device_passwordless("office-pc", true);
+        assert_eq!(updated.saved_password_for("office-pc"), None);
+        assert!(updated.passwordless_devices.contains("office-pc"));
+
+        // Legacy JSON missing new fields loads safely with defaults.
+        let legacy: AppConfig = serde_json::from_str("{}").expect("legacy JSON");
+        assert_eq!(
+            legacy.session_launch_mode,
+            SessionLaunchMode::WindowedImmersive
+        );
+        assert!(legacy.favorite_devices.is_empty());
+        assert!(legacy.device_aliases.is_empty());
+        assert!(legacy.saved_device_passwords.is_empty());
+        assert!(legacy.passwordless_devices.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

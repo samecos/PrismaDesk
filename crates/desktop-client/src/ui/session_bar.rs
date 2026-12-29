@@ -1,0 +1,963 @@
+//! 纯净远程会话视图的顶部悬浮连接栏（Connection Bar）与四大交互浮层。
+//!
+//! 统一窗口内纯净视图与真·全屏沉浸模式的操控体验，移除旧版三排工程工具栏：
+//! - `SessionPopover::Sessions`：多会话切换、新建连接、多机同步输入广播开关。
+//! - `SessionPopover::ConnectionInfo`：路由/加密、延迟/FPS/码率、无损与降级原因、音频遥测、逐轨 OSD 开关与脱敏报告。
+//! - `SessionPopover::Display`：屏幕墙/单屏切换、适应/1:1、多屏纯净投送与呈现模式、匹配本机屏幕。
+//! - `SessionPopover::Actions`：系统组合键、剪贴板策略与拉推、释放键鼠捕获。
+
+use std::sync::atomic::Ordering;
+use std::time::Instant;
+
+use egui::{Align2, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
+use prismadesk_proto::{ClipboardFormatKind, ClipboardPolicy, ControlMessage, HostPowerCommand};
+
+use super::display_switch::{self, DisplaySelection};
+use super::viewer::connection_recovery::{ConnectionPhase, failure_advice};
+use super::viewer::track_metrics::redacted_report;
+use super::{
+    DesktopApp, MonitorLayoutMode, Page, RecoveryPanelAction, ScaleMode, SystemChord,
+    apply_display_selection, can_cancel_auto_retry, clipboard_policy_combo, display_mode_label,
+    format_route_tier_badge, format_track_metrics_line, humanize_disconnect_reason, quality, theme,
+};
+use crate::config::ProjectionDisplayMode;
+
+/// 连接栏下展开的按需浮层类型。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SessionPopover {
+    Sessions,
+    ConnectionInfo,
+    Display,
+    Actions,
+}
+
+impl DesktopApp {
+    /// 绘制纯净会话视图内的顶部胶囊连接栏及当前展开的浮层，并缓存命中矩形供 `raw_input_hook` 隔离指针。
+    pub(super) fn draw_unified_session_bar(&mut self, ctx: &egui::Context) {
+        let Some(active_idx) =
+            (self.active_session_idx < self.sessions.len()).then_some(self.active_session_idx)
+        else {
+            self.active_bar_rect = None;
+            self.active_popover_rect = None;
+            return;
+        };
+
+        let is_immersive = self.immersive_active();
+        let root_proj = self.root_projection_active();
+        let session_count = self.sessions.len();
+        let broadcast_input = self.broadcast_input;
+        let current_popover = self.session_popover;
+        let pinned = if is_immersive {
+            self.pin_bar.is_pinned()
+        } else {
+            self.windowed_pin_bar.is_pinned()
+        };
+
+        let (
+            label,
+            rtt_ms,
+            quality_short,
+            quality_degraded,
+            audio_enabled,
+            privacy_active,
+            privacy_label,
+            privacy_summary,
+        ) = {
+            let viewer = &self.sessions[active_idx];
+            let stats = viewer.remote.session.stats();
+            let track_configs: Vec<_> = viewer
+                .remote
+                .session
+                .active_track_ids()
+                .into_iter()
+                .filter_map(|track_id| viewer.remote.session.track_config(track_id))
+                .collect();
+            let qd = quality::format_track_quality_display(
+                Some(self.cfg.quality_mode()),
+                &track_configs,
+            );
+            let short = short_quality_label(&qd.summary);
+            (
+                viewer.label.clone(),
+                stats.rtt_ms,
+                short,
+                qd.degradation_note.is_some(),
+                viewer.audio_enabled,
+                viewer.privacy_mode_active,
+                viewer.privacy.toolbar_label(),
+                viewer.privacy.component_summary(),
+            )
+        };
+
+        let border_color = if broadcast_input {
+            Color32::from_rgb(255, 190, 64)
+        } else {
+            Color32::from_rgba_unmultiplied(88, 190, 255, 125)
+        };
+
+        let mut go_center = false;
+        let mut toggle_popover: Option<SessionPopover> = None;
+        let mut toggle_audio = false;
+        let mut toggle_privacy = false;
+        let mut toggle_pin = false;
+        let mut toggle_fs_or_proj = false;
+        let mut disconnect_active = false;
+
+        let bar_area = egui::Area::new(egui::Id::unique("unified_session_bar"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
+            .movable(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(18, 22, 30, 234))
+                    .stroke(Stroke::new(
+                        if broadcast_input { 1.5 } else { 1.0 },
+                        border_color,
+                    ))
+                    .corner_radius(CornerRadius::same(18))
+                    .inner_margin(Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+
+                            if ui
+                                .button("⌂ 连接中心")
+                                .on_hover_text("返回设备连接中心（后台保持会话不断开）")
+                                .clicked()
+                            {
+                                go_center = true;
+                            }
+
+                            let sess_text = if session_count > 1 {
+                                format!("🖥 {label} ({}/{session_count}) ▾", active_idx + 1)
+                            } else {
+                                format!("🖥 {label} ▾")
+                            };
+                            if ui
+                                .selectable_label(
+                                    current_popover == Some(SessionPopover::Sessions),
+                                    RichText::new(sess_text).strong(),
+                                )
+                                .on_hover_text("切换活动会话、连接更多设备或开关多机同步广播")
+                                .clicked()
+                            {
+                                toggle_popover = Some(SessionPopover::Sessions);
+                            }
+
+                            if broadcast_input {
+                                ui.colored_label(
+                                    Color32::from_rgb(255, 195, 65),
+                                    RichText::new("⚡ 广播中").strong().size(12.0),
+                                )
+                                .on_hover_text("当前键盘与剪贴板输入正在同步广播到所有已连接主机");
+                            }
+
+                            let signal_color = if rtt_ms < 25.0 {
+                                theme::STATUS_ONLINE
+                            } else if rtt_ms < 75.0 {
+                                theme::STATUS_WARN
+                            } else {
+                                theme::STATUS_ERR
+                            };
+                            let info_text = format!(
+                                "● {rtt_ms:.0}ms · {quality_short}{}",
+                                if quality_degraded { " ⚠" } else { "" }
+                            );
+                            if ui
+                                .selectable_label(
+                                    current_popover == Some(SessionPopover::ConnectionInfo),
+                                    RichText::new(info_text).color(signal_color).size(12.0),
+                                )
+                                .on_hover_text("查看加密链路、画质降级说明、解码与逐轨指标")
+                                .clicked()
+                            {
+                                toggle_popover = Some(SessionPopover::ConnectionInfo);
+                            }
+
+                            ui.separator();
+
+                            if ui
+                                .selectable_label(
+                                    current_popover == Some(SessionPopover::Display),
+                                    "显示 ▾",
+                                )
+                                .on_hover_text(
+                                    "切换屏幕墙/单屏、缩放比例、多屏纯净投送与分辨率匹配",
+                                )
+                                .clicked()
+                            {
+                                toggle_popover = Some(SessionPopover::Display);
+                            }
+
+                            let audio_icon = if audio_enabled { "🔊" } else { "🔇" };
+                            if ui
+                                .selectable_label(audio_enabled, audio_icon)
+                                .on_hover_text("切换远端音频静音（Ctrl+Alt+Shift+M）")
+                                .clicked()
+                            {
+                                toggle_audio = true;
+                            }
+
+                            let short_privacy = if privacy_active {
+                                "🕶 已遮罩"
+                            } else {
+                                "🕶"
+                            };
+                            if ui
+                                .selectable_label(privacy_active, short_privacy)
+                                .on_hover_text(format!(
+                                    "{privacy_label}：{privacy_summary}（Ctrl+Alt+Shift+P）"
+                                ))
+                                .clicked()
+                            {
+                                toggle_privacy = true;
+                            }
+
+                            if ui
+                                .selectable_label(
+                                    current_popover == Some(SessionPopover::Actions),
+                                    "操作 ▾",
+                                )
+                                .on_hover_text("系统组合键、剪贴板安全策略与键鼠释放")
+                                .clicked()
+                            {
+                                toggle_popover = Some(SessionPopover::Actions);
+                            }
+
+                            ui.separator();
+
+                            let pin_text = if pinned { "📌" } else { "📍" };
+                            if ui
+                                .selectable_label(pinned, pin_text)
+                                .on_hover_text(if pinned {
+                                    "已固定连接栏；点击取消固定并自动隐藏（移至顶部中央唤出）"
+                                } else {
+                                    "固定连接栏，使其始终保持显示"
+                                })
+                                .clicked()
+                            {
+                                toggle_pin = true;
+                            }
+
+                            let fs_text = if root_proj {
+                                "🗗 退出投送"
+                            } else if self.fullscreen {
+                                "🗗 退出全屏"
+                            } else {
+                                "⛶ 全屏"
+                            };
+                            if ui
+                                .button(fs_text)
+                                .on_hover_text("快捷键 Ctrl+Alt+Shift+F（裸 F11 继续发往远端）")
+                                .clicked()
+                            {
+                                toggle_fs_or_proj = true;
+                            }
+
+                            if ui
+                                .button(RichText::new("✕").color(theme::STATUS_ERR))
+                                .on_hover_text("断开当前会话")
+                                .clicked()
+                            {
+                                disconnect_active = true;
+                            }
+                        });
+                    });
+            });
+
+        let bar_rect = bar_area.response.rect;
+        self.active_bar_rect = Some(bar_rect);
+
+        // 先应用连接栏按钮切换。
+        if let Some(pop) = toggle_popover {
+            let next = if self.session_popover == Some(pop) {
+                None
+            } else {
+                Some(pop)
+            };
+            if next.is_some() {
+                self.release_captured_modifiers();
+            }
+            self.session_popover = next;
+        }
+        if toggle_pin {
+            if is_immersive {
+                self.pin_bar.toggle_pin(Instant::now());
+            } else {
+                self.windowed_pin_bar.toggle_pin(Instant::now());
+            }
+        }
+        if toggle_audio {
+            self.toggle_active_audio_mute();
+        }
+        if toggle_privacy {
+            self.toggle_active_privacy_mode();
+        }
+        if go_center {
+            self.session_popover = None;
+            self.exit_active_projection(None);
+            self.set_fullscreen(false);
+            self.release_captured_modifiers();
+            self.page = Page::Devices;
+            return;
+        }
+        if toggle_fs_or_proj {
+            self.session_popover = None;
+            if root_proj {
+                self.exit_active_projection(Some(active_idx));
+            } else {
+                self.toggle_fullscreen();
+            }
+            return;
+        }
+        if disconnect_active {
+            self.session_popover = None;
+            self.disconnect_session(active_idx);
+            return;
+        }
+
+        // 若当前有展开浮层，锚定在连接栏正下方渲染并缓存其矩形。
+        if let Some(popover) = self.session_popover {
+            self.draw_session_popover(ctx, popover, bar_rect.bottom() + 6.0);
+        } else {
+            self.active_popover_rect = None;
+        }
+    }
+
+    fn draw_session_popover(&mut self, ctx: &egui::Context, popover: SessionPopover, top_y: f32) {
+        let mut switch_to_tab = None;
+        let mut close_tab = None;
+        let mut open_devices = false;
+        let mut close_all = false;
+        let mut toggle_broadcast = false;
+        let mut uncapture_active = false;
+        let mut request_match_res = false;
+        let mut edit_projection = false;
+        let mut toggle_satellites = false;
+        let mut pending_projection_mode: Option<ProjectionDisplayMode> = None;
+        let mut request_push_clip = false;
+        let mut fire_chord: Option<SystemChord> = None;
+        let mut fire_power: Option<HostPowerCommand> = None;
+        let mut close_popover = false;
+
+        let push_clip_enabled = self.clipboard_push_has_allowed_target(self.clipboard_scope());
+        let operator_only = !self.cfg.is_hosting_enabled();
+        let active_idx = self.active_session_idx;
+        let broadcast_now = self.broadcast_input;
+        let current_proj_mode = self.cfg.projection_display_mode;
+        let requested_quality = self.cfg.quality_mode();
+        let all_at_once = self.cfg.multi_screen_all_at_once;
+
+        let area = egui::Area::new(egui::Id::unique("unified_session_popover"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_TOP, Vec2::new(0.0, top_y))
+            .movable(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::BG_ELEVATED)
+                    .stroke(Stroke::new(1.0, theme::BORDER_HOVER))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| match popover {
+                        SessionPopover::Sessions => {
+                            ui.set_width(340.0);
+                            ui.label(RichText::new("活动会话与广播控制").size(14.5).strong());
+                            ui.separator();
+                            for (idx, sess) in self.sessions.iter().enumerate() {
+                                let selected = idx == active_idx;
+                                let tracks_n = sess.remote.tracks.track_ids().len().max(1);
+                                ui.horizontal(|ui| {
+                                    let title = format!(
+                                        "{} {}（{tracks_n} 屏）",
+                                        if selected { "●" } else { "○" },
+                                        sess.label
+                                    );
+                                    if ui
+                                        .selectable_label(selected, title)
+                                        .clicked()
+                                        && !selected
+                                    {
+                                        switch_to_tab = Some(idx);
+                                        close_popover = true;
+                                    }
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui
+                                                .small_button("✕")
+                                                .on_hover_text("断开此主机")
+                                                .clicked()
+                                            {
+                                                close_tab = Some(idx);
+                                            }
+                                        },
+                                    );
+                                });
+                            }
+                            ui.separator();
+                            if ui
+                                .selectable_label(
+                                    broadcast_now,
+                                    RichText::new(if broadcast_now {
+                                        "⚡ 多机同步输入广播：已开启"
+                                    } else {
+                                        "⚡ 开启多机同步输入广播"
+                                    })
+                                    .color(if broadcast_now {
+                                        theme::STATUS_WARN
+                                    } else {
+                                        theme::TEXT_PRIMARY
+                                    }),
+                                )
+                                .on_hover_text("快捷键 Ctrl+Alt+Shift+B：开启后键盘输入、快捷键、中文输入与剪贴板将同步发送给全部已连接主机")
+                                .clicked()
+                            {
+                                toggle_broadcast = true;
+                            }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if ui.button("+ 连接更多设备").clicked() {
+                                    open_devices = true;
+                                    close_popover = true;
+                                }
+                                if self.sessions.len() > 1
+                                    && ui
+                                        .button(
+                                            RichText::new("全部断开").color(theme::STATUS_ERR),
+                                        )
+                                        .clicked()
+                                {
+                                    close_all = true;
+                                    close_popover = true;
+                                }
+                            });
+                        }
+                        SessionPopover::ConnectionInfo => {
+                            ui.set_width(460.0);
+                            ui.label(RichText::new("连接详情与信号质量").size(14.5).strong());
+                            ui.separator();
+                            if let Some(viewer) = self.sessions.get(active_idx) {
+                                let stats = viewer.remote.session.stats();
+                                let tier_badge = format_route_tier_badge(stats.active_tier);
+                                let snapshots = viewer.remote.tracks.track_snapshots();
+                                let track_configs: Vec<_> = viewer
+                                    .remote
+                                    .session
+                                    .active_track_ids()
+                                    .into_iter()
+                                    .filter_map(|track_id| viewer.remote.session.track_config(track_id))
+                                    .collect();
+                                let qd = quality::format_track_quality_display(
+                                    Some(requested_quality),
+                                    &track_configs,
+                                );
+                                let first_dec = snapshots
+                                    .first()
+                                    .map(|(_, _, slot)| slot.decoder_info())
+                                    .unwrap_or_default();
+                                let aud_telem = viewer.audio_player.telemetry();
+                                let audio_pkts = viewer
+                                    .remote
+                                    .audio_packets_received
+                                    .load(Ordering::Relaxed);
+                                let audio_dropped = viewer
+                                    .remote
+                                    .audio_packets_dropped
+                                    .load(Ordering::Relaxed);
+                                let per_track_metrics: Vec<_> = snapshots
+                                    .iter()
+                                    .filter_map(|(track_id, _, _)| {
+                                        viewer
+                                            .remote
+                                            .tracks
+                                            .track_metrics(*track_id)
+                                            .map(|m| (*track_id, m))
+                                    })
+                                    .collect();
+
+                                egui::Grid::new("conn-info-grid")
+                                    .num_columns(2)
+                                    .spacing([14.0, 6.0])
+                                    .show(ui, |ui| {
+                                        ui.label("安全边界");
+                                        ui.colored_label(
+                                            if operator_only {
+                                                theme::STATUS_ONLINE
+                                            } else {
+                                                theme::STATUS_WARN
+                                            },
+                                            if operator_only {
+                                                "🛡 严格单向主控（零入站）"
+                                            } else {
+                                                "⇄ 本机同时允许被控"
+                                            },
+                                        );
+                                        ui.end_row();
+                                        ui.label("加密链路");
+                                        ui.colored_label(
+                                            theme::ACCENT_LIGHT,
+                                            format!("🔒 {tier_badge}"),
+                                        );
+                                        ui.end_row();
+                                        ui.label("连接路由");
+                                        ui.label(&viewer.route);
+                                        ui.end_row();
+                                        ui.label("实时吞吐");
+                                        ui.label(format!(
+                                            "{} 轨 · {:.0} fps · {:.1} Mbps · RTT {:.0} ms",
+                                            snapshots.len().max(1),
+                                            stats.fps,
+                                            stats.bitrate_mbps,
+                                            stats.rtt_ms,
+                                        ));
+                                        ui.end_row();
+                                        ui.label("实际编码");
+                                        ui.label(&qd.summary);
+                                        ui.end_row();
+                                        if !first_dec.backend.is_empty() {
+                                            ui.label("解码后端");
+                                            ui.label(format!(
+                                                "{}（{:.1} ms）",
+                                                first_dec.backend,
+                                                first_dec.last_decode_us as f64 / 1000.0
+                                            ));
+                                            ui.end_row();
+                                        }
+                                        ui.label("音频同步");
+                                        ui.label(format!(
+                                            "{} · 偏差 {:+.1} ms · 已收 {audio_pkts} 包（丢弃 {audio_dropped}）",
+                                            aud_telem.backend, aud_telem.av_skew_ms
+                                        ));
+                                        ui.end_row();
+                                    });
+
+                                if let Some(note) = &qd.degradation_note {
+                                    ui.add_space(4.0);
+                                    ui.colored_label(theme::STATUS_WARN, format!("⚠ {note}"));
+                                }
+                                ui.separator();
+                                ui.checkbox(
+                                    &mut self.show_canvas_osd,
+                                    "在画面左上角叠印实时逐轨指标 (OSD)",
+                                );
+                                ui.collapsing("逐轨收 / 解 / 传 / 呈现明细", |ui| {
+                                    for (index, (_, metrics)) in
+                                        per_track_metrics.iter().enumerate()
+                                    {
+                                        ui.label(
+                                            RichText::new(format_track_metrics_line(
+                                                index, metrics,
+                                            ))
+                                            .size(11.5)
+                                            .monospace(),
+                                        );
+                                    }
+                                    ui.small("卫星窗口 Present 计数仅在收到成功回执后展示。");
+                                });
+                                if ui.button("📋 复制脱敏诊断报告").clicked() {
+                                    ui.ctx().copy_text(redacted_report(&per_track_metrics));
+                                    self.notify("已复制脱敏诊断报告到剪贴板", false);
+                                }
+                            }
+                        }
+                        SessionPopover::Display => {
+                            ui.set_width(360.0);
+                            ui.label(RichText::new("显示布局与多屏投送").size(14.5).strong());
+                            ui.separator();
+                            if let Some(viewer) = self.sessions.get_mut(active_idx) {
+                                let topology = viewer.remote.session.topology();
+                                let non_sandbox_displays: Vec<_> = topology
+                                    .as_ref()
+                                    .map(|t| {
+                                        let preferred_ids = viewer.remote.preferred_display_ids(t);
+                                        display_switch::ordered_preferred_displays(
+                                            t,
+                                            &preferred_ids,
+                                        )
+                                    })
+                                    .unwrap_or_default();
+                                if non_sandbox_displays.len() > 1 {
+                                    ui.label(
+                                        RichText::new("选择远端显示画面")
+                                            .size(12.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    );
+                                    if ui
+                                        .selectable_label(
+                                            viewer.layout_mode == MonitorLayoutMode::AllScreensWall,
+                                            format!(
+                                                "屏幕墙（同屏平铺 {} 屏）",
+                                                non_sandbox_displays.len()
+                                            ),
+                                        )
+                                        .clicked()
+                                    {
+                                        let _ = apply_display_selection(
+                                            viewer,
+                                            DisplaySelection::Wall,
+                                            all_at_once,
+                                            false,
+                                            Instant::now(),
+                                        );
+                                    }
+                                    for (idx, d) in non_sandbox_displays.iter().enumerate() {
+                                        let item_label = format!(
+                                            "屏幕 #{}{}: {}（{}）",
+                                            idx + 1,
+                                            if d.is_primary { " · 主屏" } else { "" },
+                                            d.name,
+                                            display_mode_label(d.width, d.height, d.refresh_hz)
+                                        );
+                                        if ui
+                                            .selectable_label(
+                                                viewer.layout_mode
+                                                    == MonitorLayoutMode::SingleDisplay(
+                                                        d.display_id,
+                                                    ),
+                                                item_label,
+                                            )
+                                            .clicked()
+                                        {
+                                            let _ = apply_display_selection(
+                                                viewer,
+                                                DisplaySelection::Single(d.display_id),
+                                                all_at_once,
+                                                false,
+                                                Instant::now(),
+                                            );
+                                        }
+                                    }
+                                    ui.separator();
+                                }
+
+                                ui.horizontal(|ui| {
+                                    ui.label("画面缩放");
+                                    ui.selectable_value(
+                                        &mut viewer.scale_mode,
+                                        ScaleMode::FitWindow,
+                                        "适应窗口",
+                                    );
+                                    ui.selectable_value(
+                                        &mut viewer.scale_mode,
+                                        ScaleMode::PixelExact1To1,
+                                        "1:1 原始像素",
+                                    );
+                                });
+
+                                ui.separator();
+                                let sat_btn = if viewer.satellites_open {
+                                    "🗗 退出多屏投送 (Ctrl+Alt+Shift+W)"
+                                } else {
+                                    "🖥 开启多屏纯净投送 (Ctrl+Alt+Shift+W)"
+                                };
+                                if theme::primary_button(ui, sat_btn, true).clicked() {
+                                    toggle_satellites = true;
+                                    close_popover = true;
+                                }
+                            }
+                            ui.horizontal(|ui| {
+                                ui.label("投送方式");
+                                let mut selected_mode = current_proj_mode;
+                                egui::ComboBox::from_id_salt("popover-projection-mode")
+                                    .width(220.0)
+                                    .selected_text(current_proj_mode.label())
+                                    .show_ui(ui, |ui| {
+                                        for mode in ProjectionDisplayMode::ALL {
+                                            ui.selectable_value(
+                                                &mut selected_mode,
+                                                mode,
+                                                mode.label(),
+                                            )
+                                            .on_hover_text(mode.description());
+                                        }
+                                    });
+                                if selected_mode != current_proj_mode {
+                                    pending_projection_mode = Some(selected_mode);
+                                }
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .button("立即匹配本机屏幕")
+                                    .on_hover_text("按已保存的投射设置立即请求调整被控端分辨率、刷新率与缩放")
+                                    .clicked()
+                                {
+                                    request_match_res = true;
+                                    close_popover = true;
+                                }
+                                if ui.button("投射设置…").clicked() {
+                                    edit_projection = true;
+                                    close_popover = true;
+                                }
+                            });
+                        }
+                        SessionPopover::Actions => {
+                            ui.set_width(370.0);
+                            ui.label(RichText::new("系统键、剪贴板与输入控制").size(14.5).strong());
+                            ui.separator();
+                            ui.label(
+                                RichText::new("向远端发送系统组合键")
+                                    .size(12.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("Ctrl+Alt+Del").clicked() {
+                                    fire_power = Some(HostPowerCommand::SendCtrlAltDel);
+                                    close_popover = true;
+                                }
+                                if ui.button("Alt+Tab").clicked() {
+                                    fire_chord = Some(SystemChord::AltTab);
+                                    close_popover = true;
+                                }
+                                if ui.button("Win").clicked() {
+                                    fire_chord = Some(SystemChord::WindowsKey);
+                                    close_popover = true;
+                                }
+                                if ui.button("Ctrl+Shift+Esc").clicked() {
+                                    fire_chord = Some(SystemChord::CtrlShiftEsc);
+                                    close_popover = true;
+                                }
+                                if ui.button("Win+D").clicked() {
+                                    fire_chord = Some(SystemChord::WinShowDesktop);
+                                    close_popover = true;
+                                }
+                                if ui.button("🔒 锁定受控机").clicked() {
+                                    fire_power = Some(HostPowerCommand::LockWorkstation);
+                                    close_popover = true;
+                                }
+                            });
+
+                            ui.separator();
+                            if let Some(viewer) = self.sessions.get_mut(active_idx) {
+                                ui.horizontal(|ui| {
+                                    ui.label("剪贴板策略");
+                                    clipboard_policy_combo(
+                                        ui,
+                                        "live-clip-policy",
+                                        &mut viewer.clipboard_policy,
+                                    );
+                                });
+                                let pull_tip = match viewer.last_clipboard_chars {
+                                    Some(n) => format!("拉取远端纯文本剪贴板（最近 {n} 字符）"),
+                                    None => "主动向受控主机拉取当前纯文本剪贴板".to_owned(),
+                                };
+                                ui.horizontal(|ui| {
+                                    if ui
+                                        .add_enabled(
+                                            viewer.clipboard_policy != ClipboardPolicy::Disabled,
+                                            egui::Button::new("📥 拉取远端剪贴板"),
+                                        )
+                                        .on_hover_text(pull_tip)
+                                        .clicked()
+                                    {
+                                        viewer.allow_next_clipboard_pull = true;
+                                        let _ = viewer
+                                            .remote
+                                            .session
+                                            .request_remote_clipboard(ClipboardFormatKind::PlainText);
+                                        close_popover = true;
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            push_clip_enabled,
+                                            egui::Button::new("📤 推送本机剪贴板"),
+                                        )
+                                        .clicked()
+                                    {
+                                        request_push_clip = true;
+                                        close_popover = true;
+                                    }
+                                });
+                                ui.separator();
+                                ui.horizontal(|ui| {
+                                    let cap_text = if viewer.captured {
+                                        "键鼠状态：已捕获至远端"
+                                    } else {
+                                        "键鼠状态：点击画面即可捕获"
+                                    };
+                                    ui.label(RichText::new(cap_text).color(theme::TEXT_SECONDARY));
+                                    if viewer.captured
+                                        && ui.button("释放捕获 (Ctrl+Alt+Shift+Esc)").clicked()
+                                    {
+                                        uncapture_active = true;
+                                        close_popover = true;
+                                    }
+                                });
+                            }
+                        }
+                    });
+            });
+
+        self.active_popover_rect = Some(area.response.rect);
+
+        if close_popover {
+            self.session_popover = None;
+        }
+        if let Some(next_idx) = switch_to_tab {
+            self.switch_active_session_tab(next_idx);
+        }
+        if toggle_broadcast {
+            self.toggle_broadcast_input();
+        }
+        if open_devices {
+            self.exit_active_projection(None);
+            self.set_fullscreen(false);
+            self.release_captured_modifiers();
+            self.page = Page::Devices;
+            return;
+        }
+        if close_all {
+            self.disconnect_all();
+            return;
+        }
+        if let Some(idx) = close_tab {
+            self.disconnect_session(idx);
+            if self.sessions.is_empty() {
+                return;
+            }
+        }
+        if uncapture_active {
+            self.release_captured_modifiers();
+        }
+        if request_match_res {
+            self.match_client_native_resolution();
+        }
+        if edit_projection {
+            self.edit_active_projection();
+        }
+        if request_push_clip {
+            self.push_local_clipboard_to_targets();
+        }
+        if toggle_satellites {
+            self.toggle_active_satellite_windows();
+        }
+        if let Some(new_mode) = pending_projection_mode {
+            self.apply_projection_mode_change(new_mode);
+        }
+        if let Some(chord) = fire_chord {
+            self.trigger_system_chord(chord);
+        }
+        if let Some(power_cmd) = fire_power {
+            self.send_target_control(ControlMessage::Power(power_cmd));
+        }
+    }
+
+    /// 渲染会话页内的居中「连接已断开」卡片（替代旧版顶部裸文本）。
+    pub(super) fn draw_disconnected_session_card(&mut self, ui: &mut egui::Ui) {
+        let mut action: Option<RecoveryPanelAction> = None;
+        let mut switch_other = None;
+        let mut back_center = false;
+        let connecting_busy = self.connecting.is_some();
+
+        ui.centered_and_justified(|ui| {
+            theme::card_frame().show(ui, |ui| {
+                ui.set_max_width(480.0);
+                ui.spacing_mut().item_spacing.y = 8.0;
+                ui.label(RichText::new("连接已断开").size(20.0).strong());
+                if let Some(viewer) = self.sessions.get(self.active_session_idx) {
+                    let recovery = &viewer.remote.recovery;
+                    ui.label(
+                        RichText::new(format!("{} · {}", viewer.label, viewer.route))
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    if let Some(reason) = recovery.reason() {
+                        ui.colored_label(theme::STATUS_ERR, humanize_disconnect_reason(reason));
+                    }
+                    ui.label(
+                        RichText::new(failure_advice(recovery.failure()))
+                            .size(12.5)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    if let Some(deadline) = recovery.retry_at() {
+                        ui.colored_label(
+                            theme::STATUS_WARN,
+                            format!(
+                                "第 {} 次自动重连将在约 {} 秒后开始",
+                                recovery.retries(),
+                                deadline.saturating_duration_since(Instant::now()).as_secs()
+                            ),
+                        );
+                    }
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        if theme::primary_button(ui, "立即重连", !connecting_busy).clicked() {
+                            action =
+                                Some(RecoveryPanelAction::RetrySession(self.active_session_idx));
+                        }
+                        if can_cancel_auto_retry(recovery.retry_at())
+                            && ui.button("取消自动重试").clicked()
+                        {
+                            action =
+                                Some(RecoveryPanelAction::CancelSession(self.active_session_idx));
+                        }
+                        if ui.button("断开并关闭").clicked() {
+                            action =
+                                Some(RecoveryPanelAction::CloseSession(self.active_session_idx));
+                        }
+                        if let Some((other_idx, _)) =
+                            self.sessions.iter().enumerate().find(|(i, v)| {
+                                *i != self.active_session_idx
+                                    && v.remote.recovery.phase() != ConnectionPhase::Disconnected
+                            })
+                            && ui.button("切换到其他会话").clicked()
+                        {
+                            switch_other = Some(other_idx);
+                        }
+                        if ui.button("返回连接中心").clicked() {
+                            back_center = true;
+                        }
+                    });
+                } else {
+                    if let Some(act) = self.recovery_panel(ui) {
+                        action = Some(act);
+                    }
+                    if ui.button("返回连接中心").clicked() {
+                        back_center = true;
+                    }
+                }
+            });
+        });
+
+        if let Some(idx) = switch_other {
+            self.switch_active_session_tab(idx);
+        } else if back_center {
+            self.page = Page::Devices;
+        } else if let Some(act) = action {
+            self.apply_recovery_action(act);
+        }
+    }
+}
+
+/// 当连接栏自动收起时，在顶部中央绘制一条极细微光提示条，引导用户悬停唤出。
+pub(super) fn draw_top_hot_zone_hint(ctx: &egui::Context) {
+    let screen = ctx.content_rect();
+    let hint_rect = egui::Rect::from_center_size(
+        egui::Pos2::new(screen.center().x, screen.top() + 3.0),
+        Vec2::new((screen.width() * 0.14).clamp(96.0, 180.0), 3.0),
+    );
+    ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Foreground,
+        egui::Id::unique("pin-bar-hint-strip"),
+    ))
+    .rect_filled(
+        hint_rect,
+        CornerRadius::same(2),
+        Color32::from_rgba_unmultiplied(150, 200, 255, 110),
+    );
+}
+
+fn short_quality_label(summary: &str) -> &'static str {
+    if summary.contains("编码无损 QP 0") {
+        "真无损"
+    } else if summary.contains("Dual-NV12") {
+        "4:4:4 双轨"
+    } else if summary.contains("4:4:4") {
+        "4:4:4"
+    } else if summary.contains("4:2:0") {
+        "4:2:0"
+    } else {
+        "协商中"
+    }
+}

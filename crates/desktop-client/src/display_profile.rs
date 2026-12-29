@@ -6,6 +6,7 @@ use std::ops::RangeInclusive;
 use prismadesk_proto::ClientMonitorSpec;
 use serde::{Deserialize, Serialize};
 
+use crate::config::SessionLaunchMode;
 use crate::local_displays::{LocalDisplay, LocalDisplayBounds, compute_pixel_desktop_positions};
 
 /// Settings for one remote desktop. A manual match also uses these overrides.
@@ -16,6 +17,8 @@ pub struct DisplayProfile {
     pub auto_match: bool,
     /// Overrides keyed by the local system display identifier, independent of layout order.
     pub monitors: BTreeMap<String, MonitorMode>,
+    /// 单设备连接后的启动呈现模式覆盖；为 `None` 时跟随全局设置。
+    pub launch_mode: Option<SessionLaunchMode>,
 }
 
 /// Each unspecified setting follows the corresponding local display.

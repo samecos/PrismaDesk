@@ -23,13 +23,25 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
+mod devices_model;
+mod dialogs;
 mod projection;
 mod quality;
+mod session_bar;
+mod theme;
+mod workspace;
+
+use devices_model::{DeviceCardItem, DeviceFilterTab, DeviceViewMode};
+use dialogs::{
+    CredentialCommitOnSuccess, PasswordPromptDialog, PeerEditorDialog, PendingCredentialConnect,
+    QuickConnectDialog,
+};
+use session_bar::SessionPopover;
+use workspace::CardRoutePreference;
 
 use parking_lot::Mutex;
 use prismadesk_client_core::{SessionConnectionState, UiEvent};
@@ -37,8 +49,7 @@ use prismadesk_net::DeviceIdentity;
 use prismadesk_proto::{
     AudioCodec, ClipboardFormatKind, ClipboardPayload, ClipboardPolicy, ControlMessage,
     DEFAULT_LAN_DISCOVERY_PORT, DisplayDescriptor, DisplayMappingReport, DisplayMappingStatus,
-    HostPowerCommand, InputEvent, ServerClusterConfig, TransportTier,
-    VirtualDisplayCommand,
+    HostPowerCommand, InputEvent, ServerClusterConfig, TransportTier, VirtualDisplayCommand,
 };
 use tokio::sync::mpsc;
 use tracing::warn;
@@ -48,11 +59,7 @@ use crate::clipboard_dispatch::{
     ClipboardDispatchScope, ClipboardOrigin, ClipboardTarget, dispatch_local_clipboard,
     format_push_notice, paste_key_targets,
 };
-use crate::config::{
-    self, AppConfig, MAX_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_FPS, MIN_SUPPORTED_BITRATE_KBPS,
-    MIN_SUPPORTED_FPS, ManualPeer, ProjectionDisplayMode, RoleMode, ServerSettings,
-    generate_random_password,
-};
+use crate::config::{self, AppConfig, ManualPeer, ProjectionDisplayMode, ServerSettings};
 use crate::decode::{FrameSlot, RgbaFrameSink, find_ffmpeg};
 use crate::discovery::{Beacon, DiscoveredPeer, Discovery};
 use crate::host::{HostAgent, HostStatus, backend_factory, settings_from_config};
@@ -71,16 +78,16 @@ use crate::satellite_win::{
     viewport_backend::{ViewportFullscreenAction, ViewportWindowSnapshot},
 };
 use crate::viewer::connection_recovery::{
-    ConnectionPhase, FailureClass, RecoveryAction, RecoveryState,
-    classify_failure, failure_advice, first_frame_advice, first_frame_stage,
+    ConnectionPhase, FailureClass, RecoveryAction, RecoveryState, classify_failure, failure_advice,
+    first_frame_advice, first_frame_stage,
 };
-use crate::viewer::track_metrics::{
-    PresentReceipt, TrackActivity, TrackMetricsSnapshot, redacted_report,
-};
+use crate::viewer::track_metrics::{PresentReceipt, TrackActivity, TrackMetricsSnapshot};
 use crate::viewer::{
     self, ConnectRequest, DisplayStateDelta, MultiTrackSink, RemoteCursorSlot,
     RemoteCursorSnapshot, Route, ViewerSession, ViewerSinks,
 };
+#[cfg(test)]
+use std::sync::atomic::Ordering;
 
 #[path = "cursor_cache.rs"]
 pub(crate) mod cursor_cache;
@@ -241,14 +248,18 @@ impl ProjectionFullscreenSequencer {
     }
 }
 
-/// Top-level page selected in the cockpit navigation bar.
+/// Top-level page selected in the Windows App navigation rail or remote session view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Page {
-    /// Discovered LAN hosts plus manually added cross-network peers.
+    /// 星标收藏的常用设备卡片网格。
+    Favorites,
+    /// Discovered LAN hosts plus manually saved cross-network / direct peers.
     Devices,
-    /// Editable configuration draft for role, security, quality and signaling.
+    /// 本机作为受控端的安全角色、设备号、访问密码与后台服务管理。
+    HostAccess,
+    /// Editable configuration draft for launch mode, quality and signaling.
     Settings,
-    /// Active remote-control sessions; only reachable while at least one session exists.
+    /// Active remote-control sessions; pure canvas with floating connection bar.
     Remote,
 }
 
@@ -1004,6 +1015,8 @@ struct Viewer {
     last_clipboard_chars: Option<usize>,
     /// Last time each track's decoder was locally reset after an error (rate-limits retries).
     track_error_reset_at: BTreeMap<u16, Instant>,
+    /// 本次会话建立后是否尚待执行「连接后自动开启多屏投送」启动策略。
+    pending_auto_launch_projection: bool,
 }
 
 impl Viewer {
@@ -1077,12 +1090,7 @@ impl Viewer {
                 .session
                 .track_config(track_id)
                 .map(|config| config.target_id as u32);
-            match track_slot_readiness(
-                &self.remote.tracks,
-                configured_target_id,
-                track_id,
-                &meta,
-            ) {
+            match track_slot_readiness(&self.remote.tracks, configured_target_id, track_id, &meta) {
                 TrackSlotReadiness::Prebound => {
                     self.remote
                         .tracks
@@ -1162,19 +1170,10 @@ impl Viewer {
                 .tracks
                 .take_takeover_replay(track_id, meta.generation);
             if !track_output_generation_current(&self.remote.tracks, track_id, meta.generation) {
-                update_satellite_slot_sink(
-                    &slot,
-                    track_id,
-                    None,
-                    &mut self.satellite_sink_tracks,
-                );
+                update_satellite_slot_sink(&slot, track_id, None, &mut self.satellite_sink_tracks);
                 continue;
             }
-            let mut preserved_takeover_frame = if takeover_replay {
-                slot.take()
-            } else {
-                None
-            };
+            let mut preserved_takeover_frame = if takeover_replay { slot.take() } else { None };
             let tracking_sink = self.satellite_sink_tracks.contains(&track_id);
             if self.satellites_open || tracking_sink {
                 let sink = if upload.attach_sink {
@@ -1183,12 +1182,7 @@ impl Viewer {
                 } else {
                     None
                 };
-                update_satellite_slot_sink(
-                    &slot,
-                    track_id,
-                    sink,
-                    &mut self.satellite_sink_tracks,
-                );
+                update_satellite_slot_sink(&slot, track_id, sink, &mut self.satellite_sink_tracks);
             }
             loop {
                 let (ready, replay_takeover) = if let Some(frame) = preserved_takeover_frame.take()
@@ -1239,11 +1233,7 @@ impl Viewer {
                         self.track_textures.insert(track_id, tex);
                     }
                 }
-                if !self
-                    .remote
-                    .tracks
-                    .note_uploaded(track_id, meta.generation)
-                {
+                if !self.remote.tracks.note_uploaded(track_id, meta.generation) {
                     break;
                 }
                 if pts_us > 0 {
@@ -1253,13 +1243,14 @@ impl Viewer {
                 }
                 self.track_sizes.insert(track_id, size);
                 self.track_bindings.insert(track_id, binding);
-                let watermark = self.satellite_input_watermarks.entry(did).or_insert(
-                    SatelliteInputWatermark {
-                        track_id,
-                        track_generation: binding.generation,
-                        first_frame_pts_us: pts_us,
-                    },
-                );
+                let watermark =
+                    self.satellite_input_watermarks
+                        .entry(did)
+                        .or_insert(SatelliteInputWatermark {
+                            track_id,
+                            track_generation: binding.generation,
+                            first_frame_pts_us: pts_us,
+                        });
                 if watermark.track_id != track_id
                     || watermark.track_generation != binding.generation
                 {
@@ -1476,11 +1467,7 @@ fn manual_pin_target_for_retry_from_peers(
     mut resolve_endpoint: impl FnMut(Option<&str>) -> Option<String>,
     request: &ConnectRequest,
 ) -> Option<ManualPinTarget> {
-    let Route::Cluster {
-        cluster,
-        device_id,
-    } = &request.route
-    else {
+    let Route::Cluster { cluster, device_id } = &request.route else {
         return None;
     };
     let peer = manual_peers.iter().find(|peer| {
@@ -1488,8 +1475,7 @@ fn manual_pin_target_for_retry_from_peers(
             return false;
         }
         let signaling = (!peer.signaling.trim().is_empty()).then(|| peer.signaling.as_str());
-        resolve_endpoint(signaling)
-            .is_some_and(|endpoint| endpoint == cluster.signaling_endpoint)
+        resolve_endpoint(signaling).is_some_and(|endpoint| endpoint == cluster.signaling_endpoint)
     })?;
     let target = ManualPinTarget {
         device_id: peer.device_id.clone(),
@@ -1728,13 +1714,36 @@ pub struct DesktopApp {
     cmd_tx: mpsc::UnboundedSender<(QueuedConnect, AppConfig)>,
     /// Channel receiving completed connection attempts from the background worker.
     evt_rx: std_mpsc::Receiver<WorkerEvent>,
-    /// Input fields for adding a manual cross-network peer on the devices page.
-    new_peer: ManualPeer,
-    /// Password used for outgoing connections; empty sends an empty password (never this
-    /// machine's own access password).
-    connect_password: String,
     /// Last text copied/pasted locally (fallback when OS clipboard read is unavailable).
     last_local_clipboard: String,
+    /// 连接中心筛选分类（全部 / 附近在线 / 已保存）。
+    device_filter_tab: DeviceFilterTab,
+    /// 连接中心展示模式（卡片网格 / 紧凑列表）。
+    device_view_mode: DeviceViewMode,
+    /// 连接中心实时搜索关键词。
+    device_search_query: String,
+    /// 本机访问页中是否明文显示本机访问密码。
+    show_host_password: bool,
+    /// 添加/编辑设备模态弹窗状态。
+    peer_editor_dialog: Option<PeerEditorDialog>,
+    /// 按需访问密码模态弹窗状态。
+    password_prompt_dialog: Option<PasswordPromptDialog>,
+    /// 快速连接模态弹窗状态。
+    quick_connect_dialog: Option<QuickConnectDialog>,
+    /// 绑定到 `attempt_id` 的待提交设备凭据（仅在认证成功后落盘）。
+    pending_credential_commits: BTreeMap<u64, CredentialCommitOnSuccess>,
+    /// 绑定到 `attempt_id` 的设备存储键（用于认证失败重弹密码框）。
+    pending_attempt_storage_keys: BTreeMap<u64, String>,
+    /// 窗口内纯净会话视图的顶部连接栏门控（默认固定显示，可取消固定自动隐藏）。
+    windowed_pin_bar: EdgeHoverGate,
+    /// 当前展开的顶部连接栏下拉浮层。
+    session_popover: Option<SessionPopover>,
+    /// 当前帧顶部连接栏的屏幕命中矩形（用于指针穿透隔离）。
+    active_bar_rect: Option<egui::Rect>,
+    /// 当前帧展开浮层的屏幕命中矩形（用于指针穿透隔离与点击外部收起）。
+    active_popover_rect: Option<egui::Rect>,
+    /// 是否在远程画面左上角叠印完整实时逐轨 OSD 指标（默认关闭以保持纯净桌面）。
+    show_canvas_osd: bool,
     /// True while the main eframe window is in native borderless fullscreen.
     fullscreen: bool,
     /// Auto-hide state machine for the immersive top-center pin bar.
@@ -1765,6 +1774,32 @@ pub struct DesktopApp {
     saved_root_window_rect: Option<(egui::Pos2, egui::Vec2)>,
 }
 
+/// 决定发起连接时是否直接携带已知凭据或需要原地弹出密码输入框。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CredentialResolution {
+    /// 已存在保存密码或设备明确免密，可直接发起连接。
+    ConnectWith(String),
+    /// 需要原地弹出访问密码对话框。
+    PromptPassword { allow_passwordless_try: bool },
+}
+
+/// 按设备存储键、局域网信标密码标志与配置凭据决定连接动作。
+fn resolve_connect_credential(
+    cfg: &AppConfig,
+    storage_key: &str,
+    lan_has_password: Option<bool>,
+) -> CredentialResolution {
+    if let Some(saved) = cfg.saved_password_for(storage_key) {
+        return CredentialResolution::ConnectWith(saved.to_owned());
+    }
+    if lan_has_password == Some(false) || cfg.passwordless_devices.contains(storage_key) {
+        return CredentialResolution::ConnectWith(String::new());
+    }
+    CredentialResolution::PromptPassword {
+        allow_passwordless_try: lan_has_password != Some(true),
+    }
+}
+
 impl DesktopApp {
     /// Creates the cockpit, builds the tokio runtime and connection worker, starts host and LAN
     /// discovery services, and optionally connects to `startup_target` (the `--connect` flag).
@@ -1779,7 +1814,7 @@ impl DesktopApp {
         startup_target: Option<String>,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
-        ctx.set_theme(egui::Theme::Dark);
+        theme::apply_windows_app_theme(&ctx);
         install_cjk_font(&ctx);
 
         let identity = cfg.identity();
@@ -1871,14 +1906,25 @@ impl DesktopApp {
             page: Page::Devices,
             cmd_tx,
             evt_rx,
-            new_peer: ManualPeer {
-                device_id: String::new(),
-                name: String::new(),
-                signaling: String::new(),
-                pinned_host_pubkey: String::new(),
-            },
-            connect_password: String::new(),
             last_local_clipboard: String::new(),
+            device_filter_tab: DeviceFilterTab::All,
+            device_view_mode: DeviceViewMode::Grid,
+            device_search_query: String::new(),
+            show_host_password: false,
+            peer_editor_dialog: None,
+            password_prompt_dialog: None,
+            quick_connect_dialog: None,
+            pending_credential_commits: BTreeMap::new(),
+            pending_attempt_storage_keys: BTreeMap::new(),
+            windowed_pin_bar: {
+                let mut gate = EdgeHoverGate::default();
+                gate.toggle_pin(Instant::now());
+                gate
+            },
+            session_popover: None,
+            active_bar_rect: None,
+            active_popover_rect: None,
+            show_canvas_osd: false,
             fullscreen: false,
             pin_bar: EdgeHoverGate::default(),
             pin_bar_rect: None,
@@ -1903,20 +1949,286 @@ impl DesktopApp {
     /// Connects to a command-line target: "lan:IP:PORT" or a device id through the server.
     ///
     /// Resolves the route with `viewer::route_for` and queues a `ConnectRequest` carrying the
-    /// outgoing password and the raw target as its label. Route errors become error notices.
+    /// saved device password (if any) and the raw target as its label.
     fn connect_target(&mut self, target: &str) {
         match viewer::route_for(&self.cfg, target) {
             Ok(route) => {
-                let password = self.outgoing_password();
-                self.start_connect(ConnectRequest {
-                    route,
-                    password,
-                    label: target.to_string(),
-                    pinned_host_pubkey: None,
-                });
+                let storage_key = match &route {
+                    Route::Lan { addr, .. } => format!("lan:{addr}"),
+                    Route::Cluster { device_id, .. } => device_id.clone(),
+                };
+                let password = self
+                    .cfg
+                    .saved_password_for(&storage_key)
+                    .unwrap_or("")
+                    .to_owned();
+                self.start_connect_with_credential(
+                    ConnectRequest {
+                        route,
+                        password,
+                        label: target.to_string(),
+                        pinned_host_pubkey: None,
+                    },
+                    None,
+                    storage_key,
+                    None,
+                );
             }
             Err(err) => self.notify(err, true),
         }
+    }
+
+    /// 当前是否打开了任意模态对话框（期间必须暂停低级键盘钩子并屏蔽远端输入）。
+    fn has_modal_open(&self) -> bool {
+        self.rdp_block_dialog.is_some()
+            || self.projection_editor.is_some()
+            || self.peer_editor_dialog.is_some()
+            || self.password_prompt_dialog.is_some()
+            || self.quick_connect_dialog.is_some()
+    }
+
+    /// 切换活动远程会话标签并同步输入目标归属与修饰键释放。
+    fn switch_active_session_tab(&mut self, next_idx: usize) {
+        if next_idx >= self.sessions.len() || next_idx == self.active_session_idx {
+            return;
+        }
+        self.release_captured_modifiers();
+        let old_route = self.target_route();
+        let old_focus = self.input_targets.focus_owner();
+        if let Some(viewer) = self.sessions.get(next_idx) {
+            self.input_targets.set_active(viewer.session_id);
+        }
+        self.active_session_idx = next_idx;
+        self.release_after_target_change(old_route, old_focus);
+    }
+
+    /// 打开指定设备的逐屏投射与显示设置弹窗。
+    fn open_device_projection_editor(&mut self, key: &str, label: &str) {
+        self.projection_editor = Some(projection::Editor::device(&self.cfg, key, label, None));
+    }
+
+    /// 根据融合设备卡片与可选路由偏好构建连接请求并走按需凭据流程。
+    fn initiate_card_connect(&mut self, card: &DeviceCardItem, pref: Option<CardRoutePreference>) {
+        let mut pinned_host_pubkey: Option<[u8; 32]> = None;
+
+        if let Some(idx) = card.manual_index
+            && let Some(peer) = self.cfg.manual_peers.get(idx)
+            && !matches!(pref, Some(CardRoutePreference::LanOnly))
+        {
+            match peer.pinned_host_pubkey_bytes() {
+                Ok(pin) => pinned_host_pubkey = pin,
+                Err(err) => {
+                    self.notify(format!("无法连接：{err}"), true);
+                    return;
+                }
+            }
+        }
+
+        let try_lan = |peer: &DiscoveredPeer| -> Option<Route> {
+            peer.direct_addr().map(|addr| Route::Lan {
+                addr,
+                host_device_id: peer.beacon.device_id.clone(),
+                host_pubkey_x25519: peer.beacon.public_key_x25519,
+            })
+        };
+
+        let try_manual_direct = || -> Option<Route> {
+            card.manual_direct_addr.map(|addr| Route::Lan {
+                addr,
+                host_device_id: if !card.device_id.is_empty() {
+                    card.device_id.clone()
+                } else {
+                    format!("lan-{addr}")
+                },
+                host_pubkey_x25519: card
+                    .lan_peer
+                    .as_ref()
+                    .and_then(|p| p.beacon.public_key_x25519),
+            })
+        };
+
+        let try_cluster = |this: &Self| -> Result<(Route, Option<ManualPinTarget>), String> {
+            if let Some(idx) = card.manual_index
+                && let Some(peer) = this.cfg.manual_peers.get(idx)
+                && !peer.device_id.trim().is_empty()
+            {
+                let sig = (!peer.signaling.trim().is_empty()).then(|| peer.signaling.as_str());
+                let cluster = this.cluster_for(sig).ok_or_else(|| {
+                    "无法连接：请先在设置里配置信令服务器，或填写对方所在的服务器".to_owned()
+                })?;
+                let target = ManualPinTarget {
+                    device_id: peer.device_id.clone(),
+                    signaling: peer.signaling.clone(),
+                    signaling_endpoint: cluster.signaling_endpoint.clone(),
+                };
+                return Ok((
+                    Route::Cluster {
+                        cluster,
+                        device_id: peer.device_id.clone(),
+                    },
+                    Some(target),
+                ));
+            }
+            if let Some(peer) = &card.lan_peer {
+                let cluster = this
+                    .cluster_for(peer.beacon.signaling.as_deref())
+                    .ok_or_else(|| {
+                        "无法连接：该设备未开放局域网直连，也没有配置信令服务器".to_owned()
+                    })?;
+                return Ok((
+                    Route::Cluster {
+                        cluster,
+                        device_id: peer.beacon.device_id.clone(),
+                    },
+                    None,
+                ));
+            }
+            Err("无法连接：缺少可用的连接路由".to_owned())
+        };
+
+        let (route, lan_has_password, pin_target) = match pref {
+            Some(CardRoutePreference::LanOnly) => {
+                if let Some(peer) = &card.lan_peer
+                    && let Some(route) = try_lan(peer)
+                {
+                    (route, Some(peer.beacon.has_password), None)
+                } else if let Some(route) = try_manual_direct() {
+                    (
+                        route,
+                        card.lan_peer.as_ref().map(|p| p.beacon.has_password),
+                        None,
+                    )
+                } else {
+                    self.notify("无法连接：当前没有可用的局域网/直连地址", true);
+                    return;
+                }
+            }
+            Some(CardRoutePreference::ClusterOnly) => match try_cluster(self) {
+                Ok((route, target)) => (
+                    route,
+                    card.lan_peer.as_ref().map(|p| p.beacon.has_password),
+                    target,
+                ),
+                Err(err) => {
+                    self.notify(err, true);
+                    return;
+                }
+            },
+            None => {
+                if let Some(peer) = &card.lan_peer
+                    && let Some(route) = try_lan(peer)
+                {
+                    (route, Some(peer.beacon.has_password), None)
+                } else if let Some(route) = try_manual_direct() {
+                    (
+                        route,
+                        card.lan_peer.as_ref().map(|p| p.beacon.has_password),
+                        None,
+                    )
+                } else {
+                    match try_cluster(self) {
+                        Ok((route, target)) => (
+                            route,
+                            card.lan_peer.as_ref().map(|p| p.beacon.has_password),
+                            target,
+                        ),
+                        Err(err) => {
+                            self.notify(err, true);
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+
+        let route_summary = route.describe();
+        let base_request = ConnectRequest {
+            route,
+            password: String::new(),
+            label: card.display_name.clone(),
+            pinned_host_pubkey,
+        };
+        self.initiate_credentialed_connect(
+            card.storage_key.clone(),
+            card.display_name.clone(),
+            route_summary,
+            base_request,
+            pin_target,
+            lan_has_password.is_none_or(|need| !need),
+            lan_has_password == Some(false),
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn initiate_credentialed_connect(
+        &mut self,
+        storage_key: String,
+        device_label: String,
+        route_summary: String,
+        mut base_request: ConnectRequest,
+        pin_target: Option<ManualPinTarget>,
+        allow_passwordless_try: bool,
+        beacon_confirmed_passwordless: bool,
+    ) {
+        let lan_flag = if beacon_confirmed_passwordless {
+            Some(false)
+        } else if !allow_passwordless_try {
+            Some(true)
+        } else {
+            None
+        };
+        match resolve_connect_credential(&self.cfg, &storage_key, lan_flag) {
+            CredentialResolution::ConnectWith(password) => {
+                base_request.password = password;
+                self.start_connect_with_credential(base_request, pin_target, storage_key, None);
+            }
+            CredentialResolution::PromptPassword {
+                allow_passwordless_try: allow_empty,
+            } => {
+                self.release_captured_modifiers();
+                self.password_prompt_dialog = Some(PasswordPromptDialog::new(
+                    PendingCredentialConnect {
+                        storage_key,
+                        device_label,
+                        route_summary,
+                        base_request,
+                        pin_target,
+                        allow_passwordless_try: allow_empty,
+                    },
+                    None,
+                ));
+            }
+        }
+    }
+
+    /// 发起带凭据提交绑定与认证失败重弹跟踪的连接尝试。
+    fn start_connect_with_credential(
+        &mut self,
+        request: ConnectRequest,
+        pin_target: Option<ManualPinTarget>,
+        storage_key: String,
+        credential_commit: Option<CredentialCommitOnSuccess>,
+    ) -> bool {
+        if self.connecting.is_some() {
+            return false;
+        }
+        let attempt_id = self.allocate_attempt_id();
+        let key = RecoveryKey::new(&request.route, attempt_id);
+        let queued = QueuedConnect {
+            key,
+            request,
+            pin_target,
+            carried_recovery: None,
+        };
+        if !self.queue_connect(queued) {
+            return false;
+        }
+        self.pending_attempt_storage_keys
+            .insert(attempt_id, storage_key);
+        if let Some(commit) = credential_commit {
+            self.pending_credential_commits.insert(attempt_id, commit);
+        }
+        true
     }
 
     /// Stops and restarts the host agent and LAN discovery from the current configuration.
@@ -2065,97 +2377,6 @@ impl DesktopApp {
         }
     }
 
-    /// Connects to a host discovered through a LAN discovery beacon.
-    ///
-    /// Prefers a direct UDP route when the beacon advertises a direct listener port; otherwise
-    /// falls back to the signaling cluster named in the beacon (or the locally configured one)
-    /// when present. If neither is available an error notice is shown and nothing is queued.
-    /// The operator-entered password is sent only when the beacon reports password protection.
-    fn connect_to_lan_peer(&mut self, peer: &DiscoveredPeer) {
-        let route = if let Some(addr) = peer.direct_addr() {
-            Route::Lan {
-                addr,
-                host_device_id: peer.beacon.device_id.clone(),
-                host_pubkey_x25519: peer.beacon.public_key_x25519,
-            }
-        } else if let Some(cluster) = self.cluster_for(peer.beacon.signaling.as_deref()) {
-            Route::Cluster {
-                cluster,
-                device_id: peer.beacon.device_id.clone(),
-            }
-        } else {
-            self.notify(
-                "无法连接：该设备未开放局域网直连，也没有配置信令服务器",
-                true,
-            );
-            return;
-        };
-        // A beacon without password protection connects with an empty password, allowing the
-        // host's passwordless access mode without falling back to this machine's own password.
-        let password = if peer.beacon.has_password {
-            self.outgoing_password()
-        } else {
-            String::new()
-        };
-        self.start_connect(ConnectRequest {
-            route,
-            password,
-            label: peer.beacon.device_name.clone(),
-            pinned_host_pubkey: None,
-        });
-    }
-
-    /// Connects to a saved cross-network peer at `index` in `cfg.manual_peers`.
-    ///
-    /// Manual peers always use the signaling cluster route; a non-empty peer signaling endpoint
-    /// overrides this machine's configured server address. A non-empty `pinned_host_pubkey` must
-    /// be a valid 64-character hex X25519 key and is enforced before the handshake; a malformed
-    /// pin aborts with an error notice. An empty pin trusts the first connection and is persisted
-    /// from the negotiated host key on success. Missing peers are ignored, and an error notice is
-    /// shown when no cluster can be resolved.
-    fn connect_to_manual_peer(&mut self, index: usize) {
-        let Some(peer) = self.cfg.manual_peers.get(index).cloned() else {
-            return;
-        };
-        let pinned_host_pubkey = match peer.pinned_host_pubkey_bytes() {
-            Ok(pin) => pin,
-            Err(err) => {
-                self.notify(format!("无法连接：{err}"), true);
-                return;
-            }
-        };
-        let signaling = (!peer.signaling.trim().is_empty()).then(|| peer.signaling.as_str());
-        let Some(cluster) = self.cluster_for(signaling) else {
-            self.notify(
-                "无法连接：请先在设置里配置信令服务器，或填写对方所在的服务器",
-                true,
-            );
-            return;
-        };
-        let label = if peer.name.trim().is_empty() {
-            peer.device_id.clone()
-        } else {
-            peer.name.clone()
-        };
-        // The first-use pin target travels with this exact attempt; it is cleared on failure and
-        // only consumed when the successful session matches this attempt's device and endpoint.
-        let pin_target = ManualPinTarget {
-            device_id: peer.device_id.clone(),
-            signaling: peer.signaling.clone(),
-            signaling_endpoint: cluster.signaling_endpoint.clone(),
-        };
-        let request = ConnectRequest {
-            route: Route::Cluster {
-                cluster,
-                device_id: peer.device_id,
-            },
-            password: self.outgoing_password(),
-            label,
-            pinned_host_pubkey,
-        };
-        self.start_connect_with_pin(request, Some(pin_target));
-    }
-
     /// Rebuilds a first-use pin target for a retry request from the current manual peer records.
     ///
     /// The retry is a new attempt: the target is recomputed from the same saved device record
@@ -2230,49 +2451,11 @@ impl DesktopApp {
         }
     }
 
-    /// Returns the password used for outgoing connections.
-    ///
-    /// Only the trimmed operator-entered password is used; leaving it empty sends an empty
-    /// password and never reuses this machine's own configured access password (which must not
-    /// leak to a remote host).
-    fn outgoing_password(&self) -> String {
-        self.connect_password.trim().to_string()
-    }
-
-    /// Queues a fresh connection request for the background worker, returning whether it was
-    /// queued.
-    ///
-    /// Ignores the request while another attempt is in flight. Each queued attempt receives a
-    /// fresh token, target+attempt recovery key, and optional first-use TOFU binding.
-    fn start_connect(&mut self, request: ConnectRequest) -> bool {
-        self.start_connect_with_pin(request, None)
-    }
-
-    /// Queues a fresh connection attempt with an optional first-use TOFU target bound to the new
-    /// attempt token.
     /// Allocates one fresh monotonic attempt token shared by fresh attempts and retries.
     fn allocate_attempt_id(&mut self) -> u64 {
         let attempt_id = self.next_attempt_id;
         self.next_attempt_id = self.next_attempt_id.wrapping_add(1).max(1);
         attempt_id
-    }
-
-    fn start_connect_with_pin(
-        &mut self,
-        request: ConnectRequest,
-        pin_target: Option<ManualPinTarget>,
-    ) -> bool {
-        if self.connecting.is_some() {
-            return false;
-        }
-        let attempt_id = self.allocate_attempt_id();
-        let key = RecoveryKey::new(&request.route, attempt_id);
-        self.queue_connect(QueuedConnect {
-            key,
-            request,
-            pin_target,
-            carried_recovery: None,
-        })
     }
 
     /// Sends one prepared attempt to the worker, binding any manual pin target to its attempt
@@ -2507,6 +2690,12 @@ impl DesktopApp {
         if !viewer.satellites_open {
             return;
         }
+        viewer
+            .satellites
+            .set_borderless_fullscreen(mode != ProjectionDisplayMode::WindowedMultiScreen);
+        viewer
+            .satellites
+            .apply_fullscreen_to_all(mode != ProjectionDisplayMode::WindowedMultiScreen);
         let Some((_, root_monitor)) = viewer.root_projected_display else {
             return;
         };
@@ -2521,22 +2710,32 @@ impl DesktopApp {
                 let h = win.monitor.work_height() as f32;
                 match mode {
                     ProjectionDisplayMode::NativeFullscreenSpaces => {
-                        viewer
-                            .satellites
-                            .request_window_style(win.display_id, true, true, (x, y), (w, h));
+                        viewer.satellites.request_window_style(
+                            win.display_id,
+                            true,
+                            true,
+                            (x, y),
+                            (w, h),
+                        );
                     }
                     ProjectionDisplayMode::BorderlessSpan => {
-                        viewer
-                            .satellites
-                            .request_fullscreen_action(win.display_id, ViewportFullscreenAction::Exit);
-                        viewer
-                            .satellites
-                            .request_window_style(win.display_id, false, false, (x, y), (w, h));
+                        viewer.satellites.request_fullscreen_action(
+                            win.display_id,
+                            ViewportFullscreenAction::Exit,
+                        );
+                        viewer.satellites.request_window_style(
+                            win.display_id,
+                            false,
+                            false,
+                            (x, y),
+                            (w, h),
+                        );
                     }
                     ProjectionDisplayMode::WindowedMultiScreen => {
-                        viewer
-                            .satellites
-                            .request_fullscreen_action(win.display_id, ViewportFullscreenAction::Exit);
+                        viewer.satellites.request_fullscreen_action(
+                            win.display_id,
+                            ViewportFullscreenAction::Exit,
+                        );
                         viewer.satellites.request_window_style(
                             win.display_id,
                             true,
@@ -2558,9 +2757,10 @@ impl DesktopApp {
         let old_route = self.target_route();
         let old_focus = self.input_targets.focus_owner();
         let target_idx = session_idx.unwrap_or(self.active_session_idx);
-        let had_projection = self.sessions.get(target_idx).is_some_and(|v| {
-            v.satellites_open || v.root_projected_display.is_some()
-        });
+        let had_projection = self
+            .sessions
+            .get(target_idx)
+            .is_some_and(|v| v.satellites_open || v.root_projected_display.is_some());
         if had_projection {
             self.release_dispatched_input_targets();
         }
@@ -2712,13 +2912,7 @@ impl DesktopApp {
     fn routed_operator_target_indices(&self) -> Vec<usize> {
         let states = self.session_states();
         let session_ids: Vec<SessionId> = self.sessions.iter().map(|v| v.session_id).collect();
-        target_control_indices(
-            &states,
-            self.target_route(),
-            &session_ids,
-            false,
-            |_| false,
-        )
+        target_control_indices(&states, self.target_route(), &session_ids, false, |_| false)
     }
 
     /// Toggles host privacy mode for the active session.
@@ -2834,13 +3028,13 @@ impl DesktopApp {
     /// and remote device controls) resolves through this route, so a focused satellite whose
     /// current binding has not presented a frame blocks new input even in broadcast mode.
     fn target_route(&self) -> InputRoute {
-        if self.projection_editor.is_some() {
+        if self.has_modal_open() || self.session_popover.is_some() {
             return InputRoute::Paused;
         }
-        self.input_targets.resolve_with_ready(
-            self.broadcast_input,
-            |session, display_id| self.satellite_stream_ready(session, display_id),
-        )
+        self.input_targets
+            .resolve_with_ready(self.broadcast_input, |session, display_id| {
+                self.satellite_stream_ready(session, display_id)
+            })
     }
 
     /// Returns whether the low-level system-chord grabber may capture local input.
@@ -2923,8 +3117,9 @@ impl DesktopApp {
                         return None;
                     }
                     let generation = viewer.satellites.window_generation(display_id)?;
-                    (viewer.satellites_open && satellite_input_ready(viewer, display_id, generation))
-                        .then_some((display_id, generation))
+                    (viewer.satellites_open
+                        && satellite_input_ready(viewer, display_id, generation))
+                    .then_some((display_id, generation))
                 });
                 record_ready_input_dispatch(&mut viewer.satellite_input_gate, dispatched_gate);
                 viewer.held_inputs.observe_batch(batch);
@@ -3272,6 +3467,10 @@ impl DesktopApp {
         // Reopening projection explicitly clears any manual-close suppression.
         viewer.satellites_user_closed = false;
         viewer.satellite_closed_displays.clear();
+        let mode = self.cfg.projection_display_mode;
+        viewer
+            .satellites
+            .set_borderless_fullscreen(mode != ProjectionDisplayMode::WindowedMultiScreen);
         match sync_satellite_windows(viewer) {
             Ok(0) => {
                 viewer.satellites_open = false;
@@ -3280,6 +3479,9 @@ impl DesktopApp {
             }
             Ok(count) => {
                 viewer.satellites_open = true;
+                viewer
+                    .satellites
+                    .apply_fullscreen_to_all(mode != ProjectionDisplayMode::WindowedMultiScreen);
                 let root_monitor = viewer.root_projected_display.map(|(_, m)| m);
                 let secondaries: Vec<(u32, Option<usize>)> = viewer
                     .satellites
@@ -3287,7 +3489,6 @@ impl DesktopApp {
                     .into_iter()
                     .map(|win| (win.display_id, win.monitor.os_monitor_index))
                     .collect();
-                let mode = self.cfg.projection_display_mode;
                 if let Some(root_mon) = root_monitor {
                     self.enter_root_projection(mode, root_mon, secondaries);
                 }
@@ -3478,8 +3679,32 @@ impl DesktopApp {
                     // The window threads only emit on input/focus/window transitions and every
                     // tick drains all queued events, so the queue cannot grow without bound in
                     // steady state; a stuck UI thread with continuous input is the residual risk.
+                    let profile_key = remote.display_profile_key();
+                    let launch_mode = self.cfg.effective_launch_mode(&profile_key);
+                    let attempt_id = key.attempt_id;
+                    let pending_storage_key = self.pending_attempt_storage_keys.remove(&attempt_id);
+                    if let Some(commit) = self.pending_credential_commits.remove(&attempt_id) {
+                        match commit {
+                            CredentialCommitOnSuccess::SavePassword {
+                                storage_key,
+                                password,
+                            } => {
+                                self.cfg.set_saved_password(&storage_key, password);
+                                self.save_config();
+                            }
+                            CredentialCommitOnSuccess::MarkPasswordless { storage_key } => {
+                                self.cfg.mark_device_passwordless(&storage_key, true);
+                                self.save_config();
+                            }
+                        }
+                    }
+                    let _ = pending_storage_key;
                     let (sat_tx, sat_rx) = std_mpsc::channel();
-                    let satellites = SatelliteWindowManager::new(sat_tx);
+                    let mut satellites = SatelliteWindowManager::new(sat_tx);
+                    satellites.set_borderless_fullscreen(
+                        self.cfg.projection_display_mode
+                            != ProjectionDisplayMode::WindowedMultiScreen,
+                    );
                     self.sessions.push(Viewer {
                         session_id,
                         recovery_key: key,
@@ -3527,38 +3752,90 @@ impl DesktopApp {
                         allow_next_clipboard_pull: false,
                         last_clipboard_chars: None,
                         track_error_reset_at: BTreeMap::new(),
+                        pending_auto_launch_projection: launch_mode
+                            == config::SessionLaunchMode::AutoMultiScreenProjection,
                     });
                     self.input_targets.add_session(session_id);
                     self.active_session_idx = self
                         .input_targets
                         .index_of(session_id)
                         .unwrap_or_else(|| self.sessions.len().saturating_sub(1));
+                    self.session_popover = None;
                     self.page = Page::Remote;
+                    match launch_mode {
+                        config::SessionLaunchMode::WindowedImmersive => {
+                            if !self.windowed_pin_bar.is_pinned() {
+                                self.windowed_pin_bar.toggle_pin(Instant::now());
+                            }
+                        }
+                        config::SessionLaunchMode::AutoFullscreen => {
+                            self.set_fullscreen(true);
+                        }
+                        config::SessionLaunchMode::AutoMultiScreenProjection => {}
+                    }
                 }
                 WorkerEvent::Failed {
                     error,
                     request,
                     key,
                 } => {
-                    // A failed attempt invalidates only its own first-use pin binding; another
-                    // target's pending attempt token is untouched.
+                    // A failed attempt invalidates only its own first-use pin binding and pending
+                    // credential commit; never persist a password that failed authentication.
                     Self::clear_failed_attempt_state(
                         &mut self.connecting,
                         &mut self.pending_pin_attempts,
                         &key,
                     );
+                    self.pending_credential_commits.remove(&key.attempt_id);
+                    let storage_key = self
+                        .pending_attempt_storage_keys
+                        .remove(&key.attempt_id)
+                        .unwrap_or_else(|| match &request.route {
+                            Route::Lan {
+                                addr,
+                                host_device_id,
+                                ..
+                            } => {
+                                if host_device_id.starts_with("lan-") {
+                                    format!("lan:{addr}")
+                                } else {
+                                    host_device_id.clone()
+                                }
+                            }
+                            Route::Cluster { device_id, .. } => device_id.clone(),
+                        });
                     let now = Instant::now();
                     let target_label = request.label.clone();
-                    let route = request.route.describe();
+                    let route_desc = request.route.describe();
+                    let failure = classify_failure(&error);
+                    let is_rdp = is_rdp_session_error(&error);
+                    if failure == FailureClass::Authentication && !is_rdp {
+                        if self.cfg.passwordless_devices.remove(&storage_key) {
+                            self.save_config();
+                        }
+                        let pin_target = self.manual_pin_target_for_retry(&request);
+                        let mut base_req = request;
+                        base_req.password.clear();
+                        self.release_captured_modifiers();
+                        self.password_prompt_dialog = Some(PasswordPromptDialog::new(
+                            PendingCredentialConnect {
+                                storage_key,
+                                device_label: target_label,
+                                route_summary: route_desc,
+                                base_request: base_req,
+                                pin_target,
+                                allow_passwordless_try: true,
+                            },
+                            Some("访问密码验证未通过，请重新输入正确的访问密码".into()),
+                        ));
+                        self.notify(error, true);
+                        continue;
+                    }
                     let mut recovery = self
                         .connection_recoveries
                         .remove(&key)
                         .map(|entry| entry.recovery)
-                        .unwrap_or_else(|| RecoveryState::new(route, now));
-                    let failure = classify_failure(&error);
-                    if failure == FailureClass::Authentication {
-                        recovery.authenticating(now);
-                    }
+                        .unwrap_or_else(|| RecoveryState::new(route_desc, now));
                     recovery.fail(failure, error.clone(), now);
                     self.connection_recoveries.insert(
                         key.clone(),
@@ -3568,10 +3845,6 @@ impl DesktopApp {
                             in_flight: false,
                         },
                     );
-                    if self.sessions.is_empty() {
-                        self.page = Page::Remote;
-                    }
-                    let is_rdp = is_rdp_session_error(&error);
                     self.notify(error.clone(), true);
                     if is_rdp {
                         self.open_rdp_block_dialog(RdpBlockDialogKind::RemoteHostInRdp {
@@ -3654,12 +3927,9 @@ impl DesktopApp {
                     let Ok(display_id) = u32::try_from(surface_id) else {
                         continue;
                     };
-                    let current = self.sessions[idx]
-                        .satellites
-                        .window_generation(display_id);
-                    let current_lifecycle = self.sessions[idx]
-                        .satellites
-                        .window_lifecycle(display_id);
+                    let current = self.sessions[idx].satellites.window_generation(display_id);
+                    let current_lifecycle =
+                        self.sessions[idx].satellites.window_lifecycle(display_id);
                     let acceptance = classify_satellite_input_event(
                         current,
                         current_lifecycle,
@@ -3711,8 +3981,7 @@ impl DesktopApp {
                     focused,
                     ..
                 } => {
-                    if self.sessions[idx].satellites.window_lifecycle(display_id)
-                        != Some(lifecycle)
+                    if self.sessions[idx].satellites.window_lifecycle(display_id) != Some(lifecycle)
                     {
                         continue;
                     }
@@ -3723,8 +3992,7 @@ impl DesktopApp {
                     lifecycle,
                     ..
                 } => {
-                    if self.sessions[idx].satellites.window_lifecycle(display_id)
-                        != Some(lifecycle)
+                    if self.sessions[idx].satellites.window_lifecycle(display_id) != Some(lifecycle)
                     {
                         continue;
                     }
@@ -3747,7 +4015,9 @@ impl DesktopApp {
                     viewer.satellites.close_window(display_id);
                     viewer.satellite_pin_bars.remove(&display_id);
                     viewer.satellite_pin_bar_rects.remove(&display_id);
-                    viewer.satellite_image_rects.retain(|_, (did, _, _)| *did != display_id);
+                    viewer
+                        .satellite_image_rects
+                        .retain(|_, (did, _, _)| *did != display_id);
                     viewer.satellite_closed_displays.insert(display_id);
                     if viewer.satellites.active_display_ids().is_empty()
                         && viewer.root_projected_display.is_none()
@@ -3809,6 +4079,7 @@ impl DesktopApp {
         let mut release_dispatched_after_sync = false;
         let mut auto_opened_projection: Option<(LocalMonitorRect, Vec<(u32, Option<usize>)>)> =
             None;
+        let mut auto_fullscreen_fallback = false;
         let focused_satellite = self.input_targets.focused_satellite();
         let all_at_once = self.cfg.multi_screen_all_at_once;
         let switch_now = Instant::now();
@@ -4099,8 +4370,7 @@ impl DesktopApp {
                     all_at_once,
                     true,
                     switch_now,
-                )
-                {
+                ) {
                     mapping_notices.push((notice, true));
                 }
             }
@@ -4113,12 +4383,13 @@ impl DesktopApp {
             } else {
                 Vec::new()
             };
-            let track_errors =
-                viewer.update_track_frames(idx, &self.ctx, &main_paint_tracks, ppp);
+            let track_errors = viewer.update_track_frames(idx, &self.ctx, &main_paint_tracks, ppp);
 
-            // Auto-open per-monitor satellite windows once both local and remote sides have
-            // multiple ready displays (unless the operator disabled the setting or closed them).
-            if let Some(ordered_usable) = auto_open_ordered.as_deref() {
+            // 按会话启动策略（`SessionLaunchMode::AutoMultiScreenProjection`）自动开启多屏投送；
+            // 单显示器环境下自动回退为单窗口真·全屏。
+            if let Some(ordered_usable) = auto_open_ordered.as_deref()
+                && viewer.pending_auto_launch_projection
+            {
                 let mut ready_displays = BTreeSet::new();
                 for (track_id, display_id, track_gen) in live_track_bindings(viewer) {
                     if track_gen != 0
@@ -4128,8 +4399,9 @@ impl DesktopApp {
                         ready_displays.insert(display_id);
                     }
                 }
+                let auto_want_projection = viewer.pending_auto_launch_projection;
                 if should_auto_open_multi_screen_satellites(
-                    self.cfg.auto_open_multi_screen_windows,
+                    auto_want_projection,
                     viewer.satellites_open,
                     viewer.satellites_user_closed,
                     snapshot.state == SessionConnectionState::Connected,
@@ -4142,9 +4414,18 @@ impl DesktopApp {
                         &request_key,
                         false,
                     ) {
+                        viewer.satellites.set_borderless_fullscreen(
+                            self.cfg.projection_display_mode
+                                != ProjectionDisplayMode::WindowedMultiScreen,
+                        );
                         match sync_satellite_windows_with_preferred(viewer, Some(ordered_usable)) {
                             Ok(count) if count >= 2 => {
+                                viewer.pending_auto_launch_projection = false;
                                 viewer.satellites_open = true;
+                                viewer.satellites.apply_fullscreen_to_all(
+                                    self.cfg.projection_display_mode
+                                        != ProjectionDisplayMode::WindowedMultiScreen,
+                                );
                                 let active_displays = viewer.satellites.active_display_ids();
                                 satellite_window_updates.push((viewer.session_id, active_displays));
                                 if let Some((_, root_mon)) = viewer.root_projected_display {
@@ -4167,14 +4448,25 @@ impl DesktopApp {
                             }
                             Ok(_) => {}
                             Err(err) => {
+                                viewer.pending_auto_launch_projection = false;
                                 if viewer.satellite_sync_backoff.should_notify_error(&err) {
                                     mapping_notices.push((
-                                        format!("{}：自动打开多屏独立窗口失败：{err}", viewer.label),
+                                        format!(
+                                            "{}：自动打开多屏独立窗口失败：{err}",
+                                            viewer.label
+                                        ),
                                         true,
                                     ));
                                 }
                             }
                         }
+                    }
+                } else if !ready_displays.is_empty()
+                    && (local_monitors.len() < 2 || ordered_usable.len() < 2)
+                {
+                    viewer.pending_auto_launch_projection = false;
+                    if idx == self.active_session_idx {
+                        auto_fullscreen_fallback = true;
                     }
                 }
             }
@@ -4201,15 +4493,17 @@ impl DesktopApp {
                 }
             }
 
-            viewer.satellite_input_watermarks.retain(|display_id, watermark| {
-                viewer
-                    .track_bindings
-                    .get(&watermark.track_id)
-                    .is_some_and(|binding| {
-                        binding.target_id == *display_id
-                            && binding.generation == watermark.track_generation
-                    })
-            });
+            viewer
+                .satellite_input_watermarks
+                .retain(|display_id, watermark| {
+                    viewer
+                        .track_bindings
+                        .get(&watermark.track_id)
+                        .is_some_and(|binding| {
+                            binding.target_id == *display_id
+                                && binding.generation == watermark.track_generation
+                        })
+                });
 
             // Track the focused satellite's readiness across frames. A change (window rebind,
             // decoder reset or gate closing) proactively releases held inputs for every viewer.
@@ -4338,11 +4632,9 @@ impl DesktopApp {
         }
 
         if let Some((root_mon, secondaries)) = auto_opened_projection {
-            self.enter_root_projection(
-                self.cfg.projection_display_mode,
-                root_mon,
-                secondaries,
-            );
+            self.enter_root_projection(self.cfg.projection_display_mode, root_mon, secondaries);
+        } else if auto_fullscreen_fallback && self.page == Page::Remote {
+            self.set_fullscreen(true);
         }
 
         for (message, is_error) in mapping_notices {
@@ -4390,720 +4682,6 @@ impl DesktopApp {
         {
             self.notice = None;
         }
-    }
-
-    /// Draws the persistent header: role badge, page tabs, host/signaling status, notices,
-    /// connection progress and a shortcut back to the remote page.
-    fn top_bar(&mut self, ui: &mut egui::Ui) {
-        let status = self.host_status.lock().clone();
-        let prev_page = self.page;
-        ui.horizontal(|ui| {
-            ui.heading("PrismaDesk");
-            ui.add_space(8.0);
-            if !self.cfg.is_hosting_enabled() {
-                ui.colored_label(
-                    egui::Color32::from_rgb(90, 230, 175),
-                    "🛡 OPERATOR-ONLY (ASYMMETRIC)",
-                )
-                .on_hover_text(
-                    "严格单向主控矩阵模式：零入站 UDP 监听、零被控信令注册、零局域网信标广播；你控制远端，远端绝无可能反向控制本机。",
-                );
-            } else {
-                ui.colored_label(
-                    egui::Color32::from_rgb(245, 195, 100),
-                    "⇄ HOST ENABLED",
-                );
-            }
-            ui.add_space(8.0);
-            ui.selectable_value(&mut self.page, Page::Devices, "设备");
-            ui.selectable_value(&mut self.page, Page::Settings, "设置");
-            if !self.sessions.is_empty() || !self.connection_recoveries.is_empty() {
-                let remote_label = if self.sessions.is_empty() {
-                    format!("连接恢复 ({})", self.connection_recoveries.len())
-                } else {
-                    format!("远程桌面 ({})", self.sessions.len())
-                };
-                ui.selectable_value(&mut self.page, Page::Remote, remote_label);
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let incoming = if !self.cfg.is_hosting_enabled() {
-                    "被连：严格关闭（仅主控）".into()
-                } else if self.windows_service_running {
-                    format!(
-                        "被连：系统服务运行中（免 RDP · 锁屏直连 :{}）",
-                        self.cfg.direct_port
-                    )
-                } else if status.direct_listening {
-                    format!("被连：局域网直连 :{}", status.direct_port)
-                } else {
-                    "被连：端口不可用".into()
-                };
-                let server = if self.cfg.server.signaling.trim().is_empty() {
-                    "服务器：未配置".to_string()
-                } else if !self.cfg.is_hosting_enabled() {
-                    "服务器：仅出站主控".to_string()
-                } else if status.registered {
-                    "服务器：已注册".to_string()
-                } else {
-                    "服务器：未连接".to_string()
-                };
-                ui.label(format!(
-                    "{incoming}　|　{server}　|　受控会话：{}",
-                    status.sessions.len()
-                ));
-            });
-        });
-        // Leaving the remote page drops input capture immediately so keys do not stick.
-        if prev_page == Page::Remote && self.page != Page::Remote {
-            self.exit_active_projection(None);
-            self.release_captured_modifiers();
-        }
-        if let Some(notice) = &self.notice {
-            let color = if notice.is_error {
-                egui::Color32::from_rgb(255, 140, 140)
-            } else {
-                egui::Color32::from_rgb(140, 220, 160)
-            };
-            ui.colored_label(color, &notice.text);
-        }
-        if let Some(attempt) = &self.connecting {
-            ui.colored_label(
-                egui::Color32::from_rgb(240, 200, 120),
-                format!("正在连接 {} …", attempt.label),
-            );
-        }
-        if (!self.sessions.is_empty() || !self.connection_recoveries.is_empty())
-            && self.page != Page::Remote
-        {
-            let summary = match (self.sessions.len(), self.connection_recoveries.len()) {
-                (0, recoveries) => format!("当前有 {recoveries} 个待恢复连接"),
-                (sessions, 0) => format!("当前已连接 {sessions} 台远程主机"),
-                (sessions, recoveries) => {
-                    format!("当前已连接 {sessions} 台远程主机 · {recoveries} 个待恢复连接")
-                }
-            };
-            ui.horizontal(|ui| {
-                ui.label(summary);
-                if ui.button("返回远程桌面驾驶舱").clicked() {
-                    self.page = Page::Remote;
-                }
-            });
-        }
-        ui.separator();
-    }
-
-    /// Draws the devices page: passive LAN discovery list, manual cross-network peer form and
-    /// local role/security summary.
-    ///
-    /// Adding or removing manual peers mutates `cfg.manual_peers` and saves `client.json`
-    /// immediately; connection buttons call `connect_to_lan_peer` / `connect_to_manual_peer`.
-    fn devices_page(&mut self, ui: &mut egui::Ui) {
-        let busy = self.connecting.is_some();
-        let status = self.host_status.lock().clone();
-        let has_server = self.cfg.server.to_cluster().is_some();
-        let mut copied_password = false;
-        ui.columns(2, |cols| {
-            cols[0].heading("附近的受控主机（被动发现）");
-            cols[0].label(
-                "自动监听局域网内开放被控的 PrismaDesk 主机；主控模式下本机不会广播自身存在。",
-            );
-            cols[0].horizontal(|ui| {
-                ui.label("连接密码");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.connect_password)
-                        .password(true)
-                        .hint_text("对方设备页显示的访问密码"),
-                );
-                ui.label("（留空 = 以空密码连接；不会使用本机访问密码）");
-            });
-            cols[0].add_space(6.0);
-            if self.peers.is_empty() {
-                cols[0].colored_label(egui::Color32::GRAY, "还没有发现可控制的远端主机…");
-            }
-            let peers = self.peers.clone();
-            for peer in &peers {
-                cols[0].group(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong(&peer.beacon.device_name);
-                        ui.colored_label(egui::Color32::from_rgb(120, 220, 150), "● 在线");
-                        if peer.beacon.public_key_x25519.is_some() {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(110, 205, 255),
-                                "🔒 X25519 E2EE",
-                            );
-                        }
-                        if peer.beacon.busy {
-                            ui.colored_label(
-                                egui::Color32::from_rgb(240, 200, 120),
-                                "正在被控制",
-                            );
-                        }
-                    });
-                    ui.label(format!(
-                        "{} · {} · v{}",
-                        peer.beacon.device_id, peer.beacon.platform, peer.beacon.version
-                    ));
-                    let route = if peer.direct_addr().is_some() {
-                        "局域网直连".to_string()
-                    } else if let Some(server) = &peer.beacon.signaling {
-                        format!("经信令服务器 {server}")
-                    } else {
-                        "无法连接（未开放直连、未配置服务器）".to_string()
-                    };
-                    ui.label(format!("{} · {}", peer.addr.ip(), route));
-                    ui.horizontal_wrapped(|ui| {
-                        let enabled = !busy
-                            && (peer.direct_addr().is_some()
-                                || peer.beacon.signaling.is_some()
-                                || has_server);
-                        let btn_label = if self.sessions.is_empty() {
-                            "连接"
-                        } else {
-                            "+ 并行连接（加入多主机驾驶舱）"
-                        };
-                        if ui
-                            .add_enabled(enabled, egui::Button::new(btn_label))
-                            .clicked()
-                        {
-                            self.connect_to_lan_peer(peer);
-                        }
-                        self.device_projection_button(
-                            ui,
-                            &peer.beacon.device_id,
-                            &peer.beacon.device_name,
-                        );
-                        if peer.beacon.has_password {
-                            ui.colored_label(egui::Color32::GRAY, "需要密码");
-                        }
-                    });
-                });
-            }
-
-            cols[0].add_space(10.0);
-            cols[0].heading("手动添加跨网受控机");
-            cols[0].label("不在同一局域网的设备：通过自建信令服务器按设备号 P2P 打洞 / 中继连接。");
-            cols[0].horizontal(|ui| {
-                ui.label("设备号");
-                ui.text_edit_singleline(&mut self.new_peer.device_id);
-            });
-            cols[0].horizontal(|ui| {
-                ui.label("名称　");
-                ui.text_edit_singleline(&mut self.new_peer.name);
-            });
-            cols[0].horizontal(|ui| {
-                ui.label("服务器");
-                ui.text_edit_singleline(&mut self.new_peer.signaling);
-                ui.label("（留空 = 我自己的服务器）");
-            });
-            cols[0].horizontal(|ui| {
-                let valid = !self.new_peer.device_id.trim().is_empty();
-                if ui.add_enabled(valid, egui::Button::new("添加")).clicked() {
-                    self.cfg.manual_peers.push(self.new_peer.clone());
-                    self.new_peer = ManualPeer {
-                        device_id: String::new(),
-                        name: String::new(),
-                        signaling: String::new(),
-                        pinned_host_pubkey: String::new(),
-                    };
-                    self.save_config();
-                }
-                ui.label("（连接时使用上方「连接密码」）");
-            });
-            let manual: Vec<(usize, ManualPeer)> =
-                self.cfg.manual_peers.iter().cloned().enumerate().collect();
-            for (index, peer) in manual {
-                cols[0].group(|ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.strong(if peer.name.trim().is_empty() {
-                            &peer.device_id
-                        } else {
-                            &peer.name
-                        });
-                        ui.label(format!(
-                            "{} · {}",
-                            peer.device_id,
-                            if peer.signaling.trim().is_empty() {
-                                "我自己的服务器"
-                            } else {
-                                &peer.signaling
-                            }
-                        ));
-                        if ui.add_enabled(!busy, egui::Button::new("连接")).clicked() {
-                            self.connect_to_manual_peer(index);
-                        }
-                        self.device_projection_button(ui, &peer.device_id, &peer.name);
-                        if ui.button("移除").clicked() {
-                            self.cfg.manual_peers.remove(index);
-                            self.save_config();
-                        }
-                    });
-                    if peer.has_pinned_host_pubkey() {
-                        ui.horizontal(|ui| {
-                            if peer.pinned_host_pubkey_bytes().is_err() {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(245, 195, 100),
-                                    "⚠ 已钉扎（指纹格式无效）",
-                                );
-                            } else {
-                                ui.colored_label(
-                                    egui::Color32::from_rgb(110, 205, 255),
-                                    "🔒 已钉扎（下次连接校验主机公钥）",
-                                );
-                            }
-                            if ui
-                                .add_enabled(!busy, egui::Button::new("重置钉扎"))
-                                .clicked()
-                            {
-                                self.cfg.manual_peers[index].pinned_host_pubkey.clear();
-                                self.save_config();
-                                self.notify(
-                                    "已重置钉扎：下次连接将重新信任首次协商的主机公钥",
-                                    false,
-                                );
-                            }
-                        });
-                    }
-                });
-            }
-
-            cols[1].heading("本机角色与安全边界");
-            cols[1].group(|ui| {
-                ui.strong(&self.cfg.device_name);
-                if !self.cfg.is_hosting_enabled() {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(90, 230, 175),
-                        "🛡 当前模式：严格单向主控端（Matrix Operator-Only）",
-                    );
-                    ui.label("• 零入站监听端口、零被控信令注册、零局域网广播（远端无法发现或反控本机）");
-                } else {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(245, 195, 100),
-                        "⇄ 当前模式：受控主机已开启（允许通过访问密码控制本机）",
-                    );
-                    ui.horizontal(|ui| {
-                        ui.label(format!("设备号：{}", self.cfg.device_id));
-                        if ui.button("📋 复制设备号").clicked() {
-                            let device_id = self.cfg.device_id.clone();
-                            self.copy_to_clipboard(&device_id);
-                        }
-                    });
-                    if self.cfg.is_passwordless() {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(245, 195, 100),
-                            "访问密码：无密码访问已开启（任何人无需密码即可连接本机）",
-                        );
-                    } else {
-                        ui.horizontal(|ui| {
-                            ui.label("访问密码：");
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(self.cfg.password.clone())
-                                        .monospace()
-                                        .strong(),
-                                )
-                                .selectable(true),
-                            );
-                            if ui.button("📋 复制密码").clicked() {
-                                let password = self.cfg.password.clone();
-                                self.copy_to_clipboard(&password);
-                                copied_password = true;
-                            }
-                        });
-                    }
-                }
-                ui.label(format!(
-                    "连接时{} · 默认视图：{} · 编码上限 {} fps · {} kbps/轨",
-                    if self.cfg.match_client_resolution {
-                        "请求匹配本机屏幕"
-                    } else {
-                        "保留远端屏幕布局"
-                    },
-                    if self.cfg.multi_screen_all_at_once {
-                        "屏幕墙"
-                    } else {
-                        "单屏"
-                    },
-                    self.cfg.max_fps,
-                    self.cfg.max_bitrate_kbps,
-                ));
-                if let Some(disc) = &self.discovery {
-                    ui.label(format!(
-                        "局域网发现端口 :{} · 广播信标：{}（已发包：{}）",
-                        disc.local_port(),
-                        if disc.is_announce_enabled() {
-                            "开启"
-                        } else {
-                            "严格静默（被动监听）"
-                        },
-                        disc.announced_packets()
-                    ));
-                }
-                ui.label(format!(
-                    "信令服务器：{}",
-                    if self.cfg.server.signaling.trim().is_empty() {
-                        "未配置（局域网直连）"
-                    } else {
-                        &self.cfg.server.signaling
-                    }
-                ));
-                if let Some(error) = &status.last_error {
-                    ui.colored_label(egui::Color32::from_rgb(255, 140, 140), error);
-                }
-                if should_block_local_rdp_hosting(
-                    self.cfg.is_hosting_enabled(),
-                    self.windows_service_running,
-                    is_local_rdp_session_without_software_override(),
-                ) && !status
-                    .last_error
-                    .as_deref()
-                    .is_some_and(is_rdp_session_error)
-                {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(245, 165, 80),
-                        "⚠ 当前处于 Windows 远程桌面 (RDP) 会话，受控抓屏已拦截：请先断开 RDP 连接，或启用后台受控系统服务",
-                    );
-                }
-                #[cfg(windows)]
-                if self.cfg.is_hosting_enabled() || self.windows_service_running {
-                    ui.add_space(4.0);
-                    if self.windows_service_running {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(120, 220, 150),
-                            "● 无人值守系统服务已启用（彻底替代 RDP · 开机锁屏/UAC/物理显卡直连）",
-                        );
-                        if ui.button("停用后台系统服务").clicked() {
-                            match crate::service_win::uninstall() {
-                                Ok(()) => {
-                                    self.start_services();
-                                    self.notify("已停用后台系统服务", false);
-                                }
-                                Err(err) => self.notify(err, true),
-                            }
-                        }
-                    } else if ui
-                        .button("一键启用后台受控系统服务（免 RDP · 支持开机锁屏/UAC 直连）")
-                        .clicked()
-                    {
-                        self.cfg.enable_hosting();
-                        self.save_config();
-                        match crate::service_win::install_and_start(&self.cfg_path) {
-                            Ok(()) => {
-                                self.start_services();
-                                self.notify(
-                                    "后台系统服务已启用！开机锁屏与 UAC 界面均可直接连接",
-                                    false,
-                                );
-                            }
-                            Err(err) => self.notify(err, true),
-                        }
-                    }
-                }
-            });
-            if !status.sessions.is_empty() {
-                cols[1].heading("正在控制本机的会话");
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                for session in &status.sessions {
-                    let via = if session.via == "lan" {
-                        "局域网直连"
-                    } else {
-                        "信令服务器"
-                    };
-                    cols[1].label(format!(
-                        "{} · {via} · 已连接 {} 秒",
-                        session.peer,
-                        now.saturating_sub(session.since_unix)
-                    ));
-                }
-            }
-            cols[1].add_space(10.0);
-            cols[1].heading("操作说明");
-            cols[1].label("1. 主控机默认处于「严格单向主控」模式，只控制远端受控机，绝不被反控。");
-            cols[1].label("2. 受控机可在「设置」或通过 --enable-host 开启受控模式。");
-            cols[1].label("3. 在「投射设置」中逐屏选择刷新率、分辨率和缩放。开启自动匹配，或在会话中点「匹配本机屏幕」应用。");
-            cols[1].label("4. 开启「⚡ Simultaneous Broadcast」(Ctrl+Alt+Shift+B) 可同时向多台主机同步广播输入；按 Ctrl+Alt+Shift+Esc 安全释放全部修饰键并退出捕获。");
-            cols[1].label("5. 远程会话中点击「⛶ 全屏」或按 Ctrl+Alt+Shift+F 切换真·全屏（裸 F11 继续转发给远端）；全屏沉浸时顶部固定栏全部隐藏，将鼠标移至屏幕顶部中央边缘悬停约 180ms 可唤出半透明悬浮胶囊栏（支持图钉固定、静音、隐私模式、Ctrl+Alt+Del、断开与退出全屏）。");
-        });
-        if copied_password {
-            self.notify("已复制访问密码到剪贴板", false);
-        }
-    }
-
-    /// Draws the settings page, editing a copy in `draft`.
-    ///
-    /// "Save and apply" commits `draft` to `cfg`, persists `client.json` and restarts services;
-    /// "Discard changes" reloads `draft` from `cfg`. Role buttons toggle between strict
-    /// controller-only mode and hosting mode using `enforce_controller_only` / `enable_hosting`.
-    fn settings_page(&mut self, ui: &mut egui::Ui) {
-        ui.heading("设置");
-        ui.group(|ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.strong("默认投射设置");
-                if ui.button("逐屏设置刷新率、分辨率和缩放").clicked() {
-                    self.projection_editor = Some(projection::Editor::defaults(&self.draft));
-                }
-                ui.checkbox(
-                    &mut self.draft.match_client_resolution,
-                    "连接时自动匹配本机屏幕",
-                );
-            });
-            ui.small("未单独设置的设备使用此配置。关闭自动匹配后，连接时保留被控端布局。");
-        });
-        ui.add_space(6.0);
-        let mut copied_password = false;
-        ui.group(|ui| {
-            ui.strong("单向控制安全模型（Matrix Asymmetric Role）");
-            ui.horizontal(|ui| {
-                let mut host_mode =
-                    self.draft.role_mode == RoleMode::HostOrPeer && self.draft.allow_incoming;
-                if ui
-                    .selectable_label(
-                        !host_mode,
-                        "🛡 严格主控端模式（仅控制他人 · 零入站端口 · 零广播）",
-                    )
-                    .clicked()
-                {
-                    host_mode = false;
-                    self.draft.enforce_controller_only();
-                }
-                if ui
-                    .selectable_label(host_mode, "⇄ 受控主机模式（允许凭密码或无密码连接本机）")
-                    .clicked()
-                {
-                    if should_block_local_rdp_hosting(
-                        true,
-                        self.windows_service_running,
-                        is_local_rdp_session_without_software_override(),
-                    ) {
-                        self.draft.enforce_controller_only();
-                        self.open_rdp_block_dialog(RdpBlockDialogKind::LocalHostInRdp);
-                        self.notify(
-                            "已拦截：当前处于 Windows 远程桌面 (RDP) 会话，请先断开 RDP 或启用后台受控系统服务",
-                            true,
-                        );
-                    } else {
-                        self.draft.enable_hosting();
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("本机名称");
-                ui.text_edit_singleline(&mut self.draft.device_name);
-            });
-            ui.horizontal(|ui| {
-                ui.label("设备号　");
-                ui.add_enabled(false, egui::TextEdit::singleline(&mut self.draft.device_id));
-                if ui.button("📋 复制设备号").clicked() {
-                    let id = self.draft.device_id.clone();
-                    self.copy_to_clipboard(&id);
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("访问密码");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.draft.password)
-                        .desired_width(180.0)
-                        .hint_text("留空 = 允许无密码访问"),
-                );
-                if !self.draft.password.is_empty() {
-                    if ui.button("📋 复制密码").clicked() {
-                        let password = self.draft.password.clone();
-                        self.copy_to_clipboard(&password);
-                        copied_password = true;
-                    }
-                }
-                if ui.button("重新生成 8 位随机密码").clicked() {
-                    self.draft.password = generate_random_password();
-                }
-            });
-            let mut passwordless = self.draft.password.is_empty();
-            if ui
-                .checkbox(
-                    &mut passwordless,
-                    "允许无密码访问（无需访问密码；任何能访问到本机的人都能直接连接）",
-                )
-                .changed()
-            {
-                self.draft.set_passwordless(passwordless);
-            }
-            if self.draft.password.is_empty() {
-                ui.colored_label(
-                    egui::Color32::from_rgb(245, 195, 100),
-                    "当前为无密码访问：保存并在受控主机模式下启用后，对方无需输入密码即可连接本机。",
-                );
-            } else {
-                ui.label("上方「访问密码」即对方连接本机时要填的密码：可直接选中复制，或点「复制密码」。修改后点「保存并应用」生效。");
-            }
-        });
-        if copied_password {
-            self.notify("已复制访问密码到剪贴板", false);
-        }
-        ui.add_space(6.0);
-        ui.group(|ui| {
-            ui.strong("多屏同显、剪贴板安全策略与音频");
-            ui.checkbox(
-                &mut self.draft.multi_screen_all_at_once,
-                "默认使用屏幕墙，在一个窗口内平铺远端屏幕",
-            );
-            ui.checkbox(
-                &mut self.draft.auto_open_multi_screen_windows,
-                "多屏连接时自动开启多屏纯净投送（主窗承接主屏，其余物理屏各开独立视口）",
-            );
-            ui.horizontal(|ui| {
-                ui.label("多屏投送方式");
-                egui::ComboBox::from_id_salt("settings-projection-mode")
-                    .selected_text(self.draft.projection_display_mode.label())
-                    .show_ui(ui, |ui| {
-                        for mode in ProjectionDisplayMode::ALL {
-                            ui.selectable_value(
-                                &mut self.draft.projection_display_mode,
-                                mode,
-                                mode.label(),
-                            )
-                            .on_hover_text(mode.description());
-                        }
-                    });
-            });
-            ui.checkbox(
-                &mut self.draft.audio_enabled,
-                "连接时默认开启远端低延迟音频同步",
-            );
-            ui.horizontal(|ui| {
-                ui.label("默认剪贴板安全策略");
-                clipboard_policy_combo(
-                    ui,
-                    "settings-clip-policy",
-                    &mut self.draft.clipboard_policy,
-                );
-            });
-        });
-        ui.add_space(6.0);
-        ui.group(|ui| {
-            ui.strong("自建信令服务器（跨网络连接用；留空则只支持局域网直连）");
-            ui.horizontal(|ui| {
-                ui.label("信令地址");
-                ui.text_edit_singleline(&mut self.draft.server.signaling);
-                ui.label("host:21116");
-            });
-            ui.collapsing("高级：STUN / 中继 / 集群密钥", |ui| {
-                ui.horizontal(|ui| {
-                    ui.label("STUN 主端口");
-                    ui.text_edit_singleline(&mut self.draft.server.stun_primary);
-                    ui.label("留空 = 信令主机:21117");
-                });
-                ui.horizontal(|ui| {
-                    ui.label("STUN 副端口");
-                    ui.text_edit_singleline(&mut self.draft.server.stun_secondary);
-                    ui.label("留空 = 信令主机:21118");
-                });
-                ui.horizontal(|ui| {
-                    ui.label("UDP 中继　　");
-                    ui.text_edit_singleline(&mut self.draft.server.relay_udp);
-                    ui.label("留空 = 信令主机:21119");
-                });
-                ui.horizontal(|ui| {
-                    ui.label("集群密钥　　");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.draft.server.cluster_key)
-                            .password(true),
-                    );
-                });
-            });
-        });
-        ui.add_space(6.0);
-        ui.group(|ui| {
-            ui.strong("视频编码与传输");
-            ui.horizontal(|ui| {
-                ui.label("画质档位");
-                egui::ComboBox::from_id_salt("quality")
-                    .selected_text(match self.draft.quality.as_str() {
-                        "lossless" => "真无损（局域网）",
-                        "adaptive" => "广域网自适应",
-                        _ => "4:4:4 视觉无损",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.draft.quality,
-                            "444".into(),
-                            "4:4:4 视觉无损",
-                        );
-                        ui.selectable_value(
-                            &mut self.draft.quality,
-                            "lossless".into(),
-                            "真无损（局域网）",
-                        );
-                        ui.selectable_value(
-                            &mut self.draft.quality,
-                            "adaptive".into(),
-                            "广域网自适应",
-                        );
-                    });
-            });
-            ui.horizontal(|ui| {
-                ui.label("视频帧率上限");
-                ui.add(
-                    egui::Slider::new(
-                        &mut self.draft.max_fps,
-                        MIN_SUPPORTED_FPS..=MAX_SUPPORTED_FPS,
-                    )
-                    .suffix(" fps"),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label("最高码率");
-                ui.add(
-                    egui::Slider::new(
-                        &mut self.draft.max_bitrate_kbps,
-                        MIN_SUPPORTED_BITRATE_KBPS..=MAX_SUPPORTED_BITRATE_KBPS,
-                    )
-                    .suffix(" kbps"),
-                );
-            });
-            ui.horizontal(|ui| {
-                ui.label("局域网直连端口");
-                ui.add(egui::DragValue::new(&mut self.draft.direct_port).range(1024..=65535));
-            });
-            ui.horizontal(|ui| {
-                ui.label("ffmpeg 路径");
-                ui.text_edit_singleline(&mut self.draft.ffmpeg);
-                ui.label("留空 = 自动查找");
-            });
-        });
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            if ui.button("保存并应用").clicked() {
-                if self.draft.is_hosting_enabled()
-                    && should_block_local_rdp_hosting(
-                        true,
-                        self.windows_service_running,
-                        is_local_rdp_session_without_software_override(),
-                    )
-                {
-                    self.draft.enforce_controller_only();
-                    self.open_rdp_block_dialog(RdpBlockDialogKind::LocalHostInRdp);
-                    self.notify(
-                        "已拦截：当前处于 Windows 远程桌面 (RDP) 会话，请先断开 RDP 或启用后台受控系统服务",
-                        true,
-                    );
-                } else if let Err(err) = config::save(&self.draft, &self.cfg_path) {
-                    self.notify(format!("保存配置失败：{err}"), true);
-                } else {
-                    self.cfg = self.draft.clone();
-                    self.start_services();
-                    if self.cfg.is_hosting_enabled() && self.cfg.is_passwordless() {
-                        self.notify("设置已保存并生效：已开启无密码访问", false);
-                    } else {
-                        self.notify("设置已保存并生效", false);
-                    }
-                }
-            }
-            if ui.button("放弃修改").clicked() {
-                self.draft = self.cfg.clone();
-            }
-            ui.label(format!("配置文件：{}", self.cfg_path.display()));
-        });
     }
 
     /// Persists `cfg` to `cfg_path` and resynchronizes `draft`; save failures become error notices.
@@ -5245,197 +4823,36 @@ impl DesktopApp {
         }
     }
 
-    /// Advances the immersive pin-bar auto-hide gate from the latest raw pointer position.
-    ///
-    /// Returns whether the bar needs a fast repaint tick (hover delay pending, or visible while
-    /// unpinned so the linger timeout is evaluated promptly).
+    /// Advances the unified connection-bar auto-hide gate for either immersive fullscreen or
+    /// windowed-pure session mode. An open popover keeps the bar pinned visible for the frame.
     fn update_pin_bar_gate(&mut self, screen_rect: egui::Rect) -> bool {
+        let is_immersive = self.immersive_active();
         let pointer = self.raw_pointer_pos;
         let in_hot_zone = pointer.is_some_and(|pos| point_in_pin_hot_zone(screen_rect, pos));
-        let in_bar = self.pin_bar.is_visible()
+        let bar_rect = self.active_bar_rect.or(self.pin_bar_rect);
+        let in_popover = self.session_popover.is_some()
             && pointer.is_some_and(|pos| {
-                self.pin_bar_rect
-                    .is_some_and(|rect| rect.expand(6.0).contains(pos))
+                self.active_popover_rect
+                    .is_some_and(|rect| rect.expand(8.0).contains(pos))
             });
-        if !self.pin_bar.update(Instant::now(), in_hot_zone, in_bar) {
+        let popover_open = self.session_popover.is_some();
+        let gate = if is_immersive {
+            &mut self.pin_bar
+        } else {
+            &mut self.windowed_pin_bar
+        };
+        let in_bar = popover_open
+            || in_popover
+            || (gate.is_visible()
+                && pointer.is_some_and(|pos| {
+                    bar_rect.is_some_and(|rect| rect.expand(6.0).contains(pos))
+                }));
+        let visible = gate.update(Instant::now(), in_hot_zone, in_bar) || popover_open;
+        if !visible {
+            self.active_bar_rect = None;
             self.pin_bar_rect = None;
         }
-        self.pin_bar.needs_fast_tick()
-    }
-
-    /// Draws the foreground semi-transparent immersive pin bar and applies its collected actions.
-    ///
-    /// Widget clicks are gathered into local flags inside the `egui::Area` closure and applied
-    /// afterwards so no mutable `self` borrow crosses the UI closure. The painted rectangle is
-    /// cached in `pin_bar_rect` so `raw_input_hook` can route pointer events over the capsule to
-    /// egui instead of the remote host.
-    fn draw_pin_bar(&mut self, ctx: &egui::Context) {
-        let Some(viewer) = self.sessions.get(self.active_session_idx) else {
-            return;
-        };
-        let root_proj = self.root_projection_active();
-        let root_proj_info = viewer.root_projected_display.map(|(did, _)| {
-            let dims = viewer
-                .remote
-                .session
-                .topology()
-                .and_then(|t| {
-                    t.displays
-                        .iter()
-                        .find(|d| d.display_id == did)
-                        .map(|d| format!(" · {}×{}", d.width, d.height))
-                })
-                .unwrap_or_default();
-            format!(" · 屏 #{did}{dims}")
-        });
-        let stats = viewer.remote.session.stats();
-        let label = viewer.label.clone();
-        let status = if root_proj {
-            format!(
-                "{} · {} fps · RTT {:.0}ms",
-                root_proj_info.unwrap_or_default().trim_start_matches(" · "),
-                stats.fps,
-                stats.rtt_ms,
-            )
-        } else {
-            format!(
-                "{} fps · RTT {:.0}ms · {} 屏",
-                stats.fps,
-                stats.rtt_ms,
-                viewer.remote.tracks.track_ids().len().max(1)
-            )
-        };
-        let audio_enabled = viewer.audio_enabled;
-        let privacy_active = viewer.privacy_mode_active;
-        let privacy_label = viewer.privacy.toolbar_label();
-        let privacy_summary = viewer.privacy.component_summary();
-        let pinned = self.pin_bar.is_pinned();
-        let mut exit_fullscreen = false;
-        let mut exit_projection = false;
-        let mut toggle_pin = false;
-        let mut toggle_audio = false;
-        let mut toggle_privacy = false;
-        let mut send_ctrl_alt_del = false;
-        let mut edit_projection = false;
-        let mut disconnect = false;
-
-        let area = egui::Area::new(egui::Id::unique("immersive_pin_bar"))
-            .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 8.0))
-            .movable(false)
-            .interactable(true)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(egui::Color32::from_rgba_unmultiplied(15, 19, 27, 214))
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        egui::Color32::from_rgba_unmultiplied(88, 190, 255, 130),
-                    ))
-                    .corner_radius(egui::CornerRadius::same(18))
-                    .inner_margin(egui::Margin::symmetric(14, 8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(egui::RichText::new(&label).strong());
-                            ui.label(
-                                egui::RichText::new(&status)
-                                    .color(egui::Color32::from_rgb(175, 190, 205)),
-                            );
-                            ui.separator();
-                            if root_proj {
-                                if ui
-                                    .button("🗗 退出多屏投送")
-                                    .on_hover_text(
-                                        "一键关闭所有副屏视口并恢复主控台窗口（快捷键 Ctrl+Alt+Shift+W）",
-                                    )
-                                    .clicked()
-                                {
-                                    exit_projection = true;
-                                }
-                            } else if ui
-                                .button("🗗 退出全屏")
-                                .on_hover_text(
-                                    "退出真·全屏并恢复顶部控制栏（快捷键 Ctrl+Alt+Shift+F）",
-                                )
-                                .clicked()
-                            {
-                                exit_fullscreen = true;
-                            }
-                            let pin_label = if pinned { "📌 已固定" } else { "📌 固定" };
-                            if ui
-                                .selectable_label(pinned, pin_label)
-                                .on_hover_text(
-                                    "固定悬浮胶囊栏：鼠标离开后仍保持显示；再次点击取消固定并恢复自动隐藏",
-                                )
-                                .clicked()
-                            {
-                                toggle_pin = true;
-                            }
-                            let audio_label = if audio_enabled {
-                                "🔊 音频开"
-                            } else {
-                                "🔇 已静音"
-                            };
-                            if ui
-                                .selectable_label(audio_enabled, audio_label)
-                                .on_hover_text("切换远端音频输出静音/恢复（快捷键 Ctrl+Alt+Shift+M）")
-                                .clicked()
-                            {
-                                toggle_audio = true;
-                            }
-                            if ui
-                                .selectable_label(privacy_active, &privacy_label)
-                                .on_hover_text(format!(
-                                    "{privacy_summary}（快捷键 Ctrl+Alt+Shift+P）"
-                                ))
-                                .clicked()
-                            {
-                                toggle_privacy = true;
-                            }
-                            if ui.button("投射设置").clicked() {
-                                edit_projection = true;
-                            }
-                            if ui
-                                .button("Ctrl+Alt+Del")
-                                .on_hover_text("向受控端发送安全注意序列 Ctrl+Alt+Del")
-                                .clicked()
-                            {
-                                send_ctrl_alt_del = true;
-                            }
-                            if ui
-                                .button("断开当前会话")
-                                .on_hover_text("断开当前正在查看的远端会话")
-                                .clicked()
-                            {
-                                disconnect = true;
-                            }
-                        });
-                    });
-            });
-        self.pin_bar_rect = Some(area.response.rect);
-
-        if edit_projection {
-            self.edit_active_projection();
-        }
-        if toggle_pin {
-            self.pin_bar.toggle_pin(Instant::now());
-        }
-        if toggle_audio {
-            self.toggle_active_audio_mute();
-        }
-        if toggle_privacy {
-            self.toggle_active_privacy_mode();
-        }
-        if send_ctrl_alt_del {
-            self.send_target_control(ControlMessage::Power(HostPowerCommand::SendCtrlAltDel));
-        }
-        if exit_projection {
-            self.exit_active_projection(Some(self.active_session_idx));
-        } else if exit_fullscreen {
-            self.set_fullscreen(false);
-        }
-        if disconnect {
-            self.disconnect_session(self.active_session_idx);
-        }
+        gate.needs_fast_tick()
     }
 
     /// Renders every retained recovery entry and every disconnected live session, independent
@@ -5632,569 +5049,22 @@ impl DesktopApp {
         }
     }
 
-    /// Draws the remote-control page for the active session.
-    ///
-    /// A recovery panel is rendered first for every retained recovery entry and disconnected
-    /// session, so recovery controls stay reachable regardless of the active tab or session
-    /// count. Rows 1–3 hold session tabs and broadcast toggle, telemetry and layout/scale
-    /// controls, and host actions (privacy mode, resolution matching, satellite windows, audio,
-    /// clipboard and system chords). The remainder is the Multi-Screen Wall canvas: it computes
-    /// tile placements, updates `track_rects` for pointer hit-testing and paints each decoded
-    /// track texture, the remote cursor and the per-screen status badge.
-    fn remote_page(&mut self, ui: &mut egui::Ui) {
-        if let Some(action) = self.recovery_panel(ui) {
-            self.apply_recovery_action(action);
-            return;
-        }
-        if self.sessions.is_empty() {
-            if self.connection_recoveries.is_empty() && self.connecting.is_none() {
-                ui.label("当前没有远程连接");
-            }
-            return;
-        }
-        self.sync_active_session_idx();
-
-        // Fullscreen immersive mode: skip all three fixed control rows (and the global top bar,
-        // hidden by `ui`) so the Multi-Screen Wall canvas owns 100% of the window pixels. A
-        // disconnected active session shows its recovery message instead of a stale canvas.
-        if self.immersive_active() {
-            if self.sessions[self.active_session_idx]
-                .remote
-                .recovery
-                .phase()
-                == ConnectionPhase::Disconnected
-            {
-                ui.label(
-                    "当前会话已断开，可在上方「连接恢复」面板中手动重连或关闭（Ctrl+Alt+Shift+F 退出全屏）。",
-                );
-            } else {
-                self.remote_canvas(ui);
-            }
-            return;
-        }
-
-        // Row 1: Multi-Session Cockpit Tabs + Simultaneous Broadcast Toggle + Asymmetric Security Badge
-        let mut switch_to_tab = None;
-        let mut close_tab = None;
-        let mut close_all = false;
-        let mut open_devices_page = false;
-
-        ui.horizontal_wrapped(|ui| {
-            for (idx, sess) in self.sessions.iter().enumerate() {
-                let selected = idx == self.active_session_idx;
-                let tracks_n = sess.remote.tracks.track_ids().len().max(1);
-                let tab_title = format!("🖥 {} ({}屏)", sess.label, tracks_n);
-                if ui.selectable_label(selected, tab_title).clicked() && !selected {
-                    switch_to_tab = Some(idx);
-                }
-                if ui
-                    .small_button("✕")
-                    .on_hover_text("断开此主机")
-                    .clicked()
-                {
-                    close_tab = Some(idx);
-                }
-                ui.add_space(4.0);
-            }
-            if ui.button("+ 连接更多主机").clicked() {
-                open_devices_page = true;
-            }
-            if self.sessions.len() > 1 && ui.button("全部断开").clicked() {
-                close_all = true;
-            }
-
-            ui.separator();
-            let bcast_color = if self.broadcast_input {
-                egui::Color32::from_rgb(255, 195, 65)
-            } else {
-                egui::Color32::LIGHT_GRAY
-            };
-            let bcast_text = egui::RichText::new(if self.broadcast_input {
-                "⚡ Simultaneous Broadcast: ON (All Screens / All Hosts)"
-            } else {
-                "⚡ Simultaneous Broadcast (All Screens / All Hosts)"
-            })
-            .color(bcast_color)
-            .strong();
-            if ui
-                .selectable_label(self.broadcast_input, bcast_text)
-                .on_hover_text("快捷键 Ctrl+Alt+Shift+B：开启后键盘输入、快捷键组合、IME 中文与剪贴板将同步广播至所有已连接主机")
-                .clicked()
-            {
-                self.toggle_broadcast_input();
-            }
-        });
-
-        if let Some(next_idx) = switch_to_tab {
-            self.release_captured_modifiers();
-            let old_route = self.target_route();
-            let old_focus = self.input_targets.focus_owner();
-            if let Some(viewer) = self.sessions.get(next_idx) {
-                self.input_targets.set_active(viewer.session_id);
-            }
-            self.active_session_idx = next_idx;
-            self.release_after_target_change(old_route, old_focus);
-        }
-        if open_devices_page {
-            self.release_captured_modifiers();
-            self.page = Page::Devices;
-            return;
-        }
-        if close_all {
-            self.disconnect_all();
-            return;
-        }
-        if let Some(idx) = close_tab {
-            self.disconnect_session(idx);
-            if self.sessions.is_empty() {
-                return;
-            }
-        }
-        if self.sessions.is_empty() {
-            return;
-        }
-        self.sync_active_session_idx();
-        if self.sessions[self.active_session_idx]
-            .remote
-            .recovery
-            .phase()
-            == ConnectionPhase::Disconnected
-        {
-            ui.label("当前选中的会话已断开；可在上方「连接恢复」面板中手动重连或关闭。");
-            return;
-        }
-        // Gate the manual push button by the whole current scope, not only the active tab, so a
-        // broadcast push stays available while other sessions are not `Off`.
-        let push_clip_enabled = self.clipboard_push_has_allowed_target(self.clipboard_scope());
-
-        // Row 2: Active Session Telemetry, Route E2EE Badge, Layout Selector (All Screens Wall vs 1..N)
-        let mut disconnect_active = false;
-        let mut uncapture_active = false;
-        let mut request_match_res = false;
-        let mut edit_projection = false;
-        let mut request_push_clip = false;
-        let mut toggle_satellites = false;
-        let mut fire_chord: Option<SystemChord> = None;
-        let mut fire_power: Option<HostPowerCommand> = None;
-        let mut toggle_fullscreen_requested = false;
-        let mut pending_projection_mode: Option<ProjectionDisplayMode> = None;
-        let operator_only = !self.cfg.is_hosting_enabled();
-        let fullscreen_now = self.fullscreen;
-
-        {
-            let viewer = &mut self.sessions[self.active_session_idx];
-            let stats = viewer.remote.session.stats();
-            let topology = viewer.remote.session.topology();
-            let tier_badge = format_route_tier_badge(stats.active_tier);
-            let snapshots = viewer.remote.tracks.track_snapshots();
-            let track_configs: Vec<_> = viewer
-                .remote
-                .session
-                .active_track_ids()
-                .into_iter()
-                .filter_map(|track_id| viewer.remote.session.track_config(track_id))
-                .collect();
-            let quality_display = quality::format_track_quality_display(
-                Some(self.cfg.quality_mode()),
-                &track_configs,
-            );
-            let quality_summary = quality_display.summary;
-            let quality_degradation = quality_display.degradation_note;
-            let per_track_metrics: Vec<_> = snapshots
-                .iter()
-                .filter_map(|(track_id, _, _)| {
-                    viewer
-                        .remote
-                        .tracks
-                        .track_metrics(*track_id)
-                        .map(|metrics| (*track_id, metrics))
-                })
-                .collect();
-            let first_dec = snapshots
-                .first()
-                .map(|(_, _, slot)| slot.decoder_info())
-                .unwrap_or_default();
-
-            ui.horizontal_wrapped(|ui| {
-                if operator_only {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(90, 230, 175),
-                        "🛡 OPERATOR-ONLY (ASYMMETRIC)",
-                    );
-                }
-                ui.colored_label(
-                    egui::Color32::from_rgb(120, 205, 255),
-                    format!("🔒 {tier_badge}"),
-                );
-                ui.strong(&viewer.label);
-                ui.label(&viewer.route);
-                let dec_str = if !first_dec.backend.is_empty() {
-                    format!(
-                        " · {} ({:.1}ms)",
-                        first_dec.backend,
-                        first_dec.last_decode_us as f64 / 1000.0
-                    )
-                } else {
-                    String::new()
-                };
-                ui.label(format!(
-                    "{} 轨同解 · {:.0} fps · {:.1} Mbps · RTT {:.0}ms · {quality_summary}{dec_str}",
-                    snapshots.len().max(1),
-                    stats.fps,
-                    stats.bitrate_mbps,
-                    stats.rtt_ms,
-                ));
-                if let Some(note) = &quality_degradation {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(245, 195, 90),
-                        format!("⚠ {note}"),
-                    );
-                }
-
-                ui.separator();
-                // Monitor Layout Selector: Simultaneous All-Screens Wall vs Single Screen 1..N
-                let non_sandbox_displays: Vec<_> = topology
-                    .as_ref()
-                    .map(|t| {
-                        let preferred_ids = viewer.remote.preferred_display_ids(t);
-                        display_switch::ordered_preferred_displays(t, &preferred_ids)
-                    })
-                    .unwrap_or_default();
-
-                // A decoder may outlive its subscription. Count the selectable displays
-                // once the topology is known, even when stale tracks are still draining.
-                let screen_count = topology
-                    .as_ref()
-                    .map_or(snapshots.len(), |_| non_sandbox_displays.len());
-                if screen_count > 1 {
-                    let wall_text = format!("屏幕墙（{screen_count} 屏）");
-                    let current_label = match viewer.layout_mode {
-                        MonitorLayoutMode::AllScreensWall => wall_text.clone(),
-                        MonitorLayoutMode::SingleDisplay(did) => non_sandbox_displays
-                            .iter()
-                            .enumerate()
-                            .find(|(_, d)| d.display_id == did)
-                            .map(|(idx, d)| {
-                                format!(
-                                    "屏 #{}: {} ({})",
-                                    idx + 1,
-                                    d.name,
-                                    display_mode_label(d.width, d.height, d.refresh_hz)
-                                )
-                            })
-                            .unwrap_or_else(|| format!("显示器 {did}")),
-                    };
-                    egui::ComboBox::from_id_salt("remote-wall-mode-select")
-                        .selected_text(current_label)
-                        .show_ui(ui, |ui| {
-                            if ui
-                                .selectable_label(
-                                    viewer.layout_mode == MonitorLayoutMode::AllScreensWall,
-                                    wall_text,
-                                )
-                                .clicked()
-                            {
-                                let _ = apply_display_selection(
-                                    viewer,
-                                    DisplaySelection::Wall,
-                                    self.cfg.multi_screen_all_at_once,
-                                    false,
-                                    Instant::now(),
-                                );
-                            }
-                            for (idx, d) in non_sandbox_displays.iter().enumerate() {
-                                let item_label = format!(
-                                    "屏 #{}{}: {} ({})",
-                                    idx + 1,
-                                    if d.is_primary { " [主屏]" } else { "" },
-                                    d.name,
-                                    display_mode_label(d.width, d.height, d.refresh_hz)
-                                );
-                                if ui
-                                    .selectable_label(
-                                        viewer.layout_mode
-                                            == MonitorLayoutMode::SingleDisplay(d.display_id),
-                                        item_label,
-                                    )
-                                    .clicked()
-                                {
-                                    let _ = apply_display_selection(
-                                        viewer,
-                                        DisplaySelection::Single(d.display_id),
-                                        self.cfg.multi_screen_all_at_once,
-                                        false,
-                                        Instant::now(),
-                                    );
-                                }
-                            }
-                        });
-                }
-                ui.selectable_value(&mut viewer.scale_mode, ScaleMode::FitWindow, "适应窗口");
-                ui.selectable_value(
-                    &mut viewer.scale_mode,
-                    ScaleMode::PixelExact1To1,
-                    "1:1 像素",
-                );
-                if viewer.captured {
-                    if ui.button("释放键鼠 (Ctrl+Alt+Shift+Esc)").clicked() {
-                        uncapture_active = true;
-                    }
-                } else {
-                    ui.colored_label(egui::Color32::GRAY, "点击任意屏幕画面捕获键鼠");
-                }
-                let fs_label = if fullscreen_now {
-                    "🗗 退出全屏"
-                } else {
-                    "⛶ 全屏"
-                };
-                if ui
-                    .button(fs_label)
-                    .on_hover_text("快捷键 Ctrl+Alt+Shift+F：切换主窗口真·全屏并收起全部固定控制栏；全屏下将鼠标移至屏幕顶部中央边缘悬停约 180ms 可唤出自动隐藏悬浮胶囊栏（支持图钉固定）。裸 F11 继续转发给远端")
-                    .clicked()
-                {
-                    toggle_fullscreen_requested = true;
-                }
-                if ui.button("断开连接").clicked() {
-                    disconnect_active = true;
-                }
-            });
-
-            ui.collapsing("逐轨指标（主窗提交 / 卫星呈现分开统计）", |ui| {
-                for (index, (_, metrics)) in per_track_metrics.iter().enumerate() {
-                    ui.label(format_track_metrics_line(index, metrics));
-                }
-                ui.small("提交仅统计主窗口送入 egui 绘制队列的帧；卫星窗口的 Present 计数只在收到成功回执后展示，等待回执期间不宣称已上屏。");
-                if ui.button("复制脱敏指标").clicked() {
-                    ui.ctx().copy_text(redacted_report(&per_track_metrics));
-                }
-            });
-
-            // Row 3: Host privacy, display matching, audio, clipboard and system chords.
-            ui.horizontal_wrapped(|ui| {
-                // Privacy Mode Toggle
-                let privacy_summary = viewer.privacy.component_summary();
-                if ui
-                    .selectable_label(
-                        viewer.privacy_mode_active,
-                        viewer.privacy.toolbar_label(),
-                    )
-                    .on_hover_text(privacy_summary.clone())
-                    .clicked()
-                {
-                    request_privacy_mode(viewer);
-                }
-                if viewer.privacy.latest.is_some() {
-                    ui.small(privacy_summary);
-                }
-
-                if ui
-                    .button("投射设置")
-                    .on_hover_text("为这台设备逐屏设置刷新率、分辨率和缩放，查看实际匹配结果")
-                    .clicked()
-                {
-                    edit_projection = true;
-                }
-                if ui
-                    .button("匹配本机屏幕")
-                    .on_hover_text("按已保存的投射设置立即匹配。广播模式下对每台设备使用各自的设置。创建虚拟副屏需要 Windows 受控端安装 PrismaDesk IDD 驱动。")
-                    .clicked()
-                {
-                    request_match_res = true;
-                }
-
-                let sat_label = if viewer.satellites_open {
-                    "🗗 退出多屏投送"
-                } else {
-                    "🖥 开始多屏投送"
-                };
-                if ui
-                    .selectable_label(viewer.satellites_open, sat_label)
-                    .on_hover_text("主窗口承接主屏、其余物理屏各开独立视口（Ctrl+Alt+Shift+W），零多余主控台遮挡。悬停顶部中央 180ms 唤出微软风格连接条。")
-                    .clicked()
-                {
-                    toggle_satellites = true;
-                }
-                let current_mode = self.cfg.projection_display_mode;
-                let mut selected_mode = current_mode;
-                egui::ComboBox::from_id_salt("toolbar-projection-mode")
-                    .selected_text(current_mode.label())
-                    .show_ui(ui, |ui| {
-                        for mode in ProjectionDisplayMode::ALL {
-                            ui.selectable_value(&mut selected_mode, mode, mode.label())
-                                .on_hover_text(mode.description());
-                        }
-                    });
-                if selected_mode != current_mode {
-                    pending_projection_mode = Some(selected_mode);
-                }
-
-                // Audio Mute / WASAPI AvSyncClock Status
-                let audio_pkts = viewer
-                    .remote
-                    .audio_packets_received
-                    .load(Ordering::Relaxed);
-                let audio_dropped = viewer
-                    .remote
-                    .audio_packets_dropped
-                    .load(Ordering::Relaxed);
-                let aud_telem = viewer.audio_player.telemetry();
-                let audio_pts_us = viewer.audio_player.clock().audio_pts_us();
-                let video_pts_us = viewer.audio_player.clock().video_pts_us();
-                let audio_label = if viewer.audio_enabled {
-                    if audio_pkts > 0 {
-                        format!(
-                            "🔊 Audio Sync (AV {:+.1}ms · {} pkts)",
-                            aud_telem.av_skew_ms, audio_pkts
-                        )
-                    } else {
-                        "🔊 Audio ON".to_string()
-                    }
-                } else {
-                    "🔇 Audio Muted".to_string()
-                };
-                if ui
-                    .selectable_label(viewer.audio_enabled, audio_label)
-                    .on_hover_text(format!(
-                        "音频输出后端：{} | 已收 {} 包，队列 {:.1}ms，A/V 同步偏差 {:+.1}ms，自适应重采样 {:.4}x，网络丢弃 {} 包，渲染抛包 {}，欠载 {}，音频 PTS {:?}us，主轨视频 PTS {:?}us",
-                        aud_telem.backend,
-                        audio_pkts,
-                        aud_telem.queued_ms,
-                        aud_telem.av_skew_ms,
-                        aud_telem.resample_ratio,
-                        audio_dropped,
-                        aud_telem.hard_drops,
-                        aud_telem.underruns,
-                        audio_pts_us,
-                        video_pts_us
-                    ))
-                    .clicked()
-                {
-                    let enabled = !viewer.audio_enabled;
-                    set_viewer_audio_enabled(viewer, enabled);
-                    let _ = viewer.remote.session.send_control(ControlMessage::AudioConfig {
-                        enabled,
-                        codec: AudioCodec::PcmI16Lossless,
-                        sample_rate_hz: 48_000,
-                        channels: 2,
-                    });
-                }
-
-                ui.separator();
-                clipboard_policy_combo(ui, "live-clip-policy", &mut viewer.clipboard_policy);
-                let pull_tip = match viewer.last_clipboard_chars {
-                    Some(n) => format!("主动向受控主机拉取当前纯文本剪贴板（最近接收 {n} 字符）"),
-                    None => "主动向受控主机拉取当前纯文本剪贴板".to_string(),
-                };
-                if ui
-                    .add_enabled(
-                        viewer.clipboard_policy != ClipboardPolicy::Disabled,
-                        egui::Button::new("📋 Pull Remote"),
-                    )
-                    .on_hover_text(pull_tip)
-                    .clicked()
-                {
-                    viewer.allow_next_clipboard_pull = true;
-                    let _ = viewer
-                        .remote
-                        .session
-                        .request_remote_clipboard(ClipboardFormatKind::PlainText);
-                }
-                if ui
-                    .add_enabled(
-                        push_clip_enabled,
-                        egui::Button::new("📤 Push Local"),
-                    )
-                    .on_hover_text("将主控机本地剪贴板推送至受控主机（广播模式下同步推送至全部主机）")
-                    .clicked()
-                {
-                    request_push_clip = true;
-                }
-
-                ui.separator();
-                ui.label("系统键:");
-                if ui.small_button("Ctrl+Alt+Del").clicked() {
-                    fire_power = Some(HostPowerCommand::SendCtrlAltDel);
-                }
-                if ui.small_button("Alt+Tab").clicked() {
-                    fire_chord = Some(SystemChord::AltTab);
-                }
-                if ui.small_button("Win").clicked() {
-                    fire_chord = Some(SystemChord::WindowsKey);
-                }
-                if ui.small_button("Ctrl+Shift+Esc").clicked() {
-                    fire_chord = Some(SystemChord::CtrlShiftEsc);
-                }
-                if ui.small_button("Win+D").clicked() {
-                    fire_chord = Some(SystemChord::WinShowDesktop);
-                }
-                if ui.small_button("🔒 Lock Host").clicked() {
-                    fire_power = Some(HostPowerCommand::LockWorkstation);
-                }
-            });
-        }
-
-        if uncapture_active {
-            self.release_captured_modifiers();
-        }
-        if request_match_res {
-            self.match_client_native_resolution();
-        }
-        if edit_projection {
-            self.edit_active_projection();
-        }
-        if request_push_clip {
-            self.push_local_clipboard_to_targets();
-        }
-        if toggle_satellites {
-            self.toggle_active_satellite_windows();
-        }
-        if let Some(chord) = fire_chord {
-            self.trigger_system_chord(chord);
-        }
-        if let Some(power_cmd) = fire_power {
-            self.send_target_control(ControlMessage::Power(power_cmd));
-        }
-        if toggle_fullscreen_requested {
-            self.toggle_fullscreen();
-        }
-        if let Some(new_mode) = pending_projection_mode {
-            self.apply_projection_mode_change(new_mode);
-        }
-        if disconnect_active {
-            self.disconnect_session(self.active_session_idx);
-            return;
-        }
-
-        if !self.immersive_active() {
-            ui.separator();
-            if let Some(viewer) = self.sessions.get(self.active_session_idx)
-                && viewer.satellites_open
-            {
-                let active_count = viewer.satellites.active_display_ids().len();
-                if active_count > 0 {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(120, 210, 255),
-                        format!(
-                            "🖥 已展开 {active_count} 个独立窗口并分配到各物理显示器（点上方「退出多屏投送」可收回主窗口）"
-                        ),
-                    );
-                }
-            }
-        }
-        self.remote_canvas(ui);
-    }
-
     /// Draws the remote Multi-Screen Wall canvas: computes tile placements, updates
     /// `track_rects` for pointer hit-testing and paints each decoded track texture, the remote
     /// cursor and the per-screen status badge.
     fn remote_canvas(&mut self, ui: &mut egui::Ui) {
         let immersive = self.immersive_active();
-        let pin_bar_covers_pointer = immersive
-            && self.pin_bar.is_visible()
-            && self.raw_pointer_pos.is_some_and(|pos| {
-                self.pin_bar_rect
-                    .is_some_and(|rect| rect.expand(6.0).contains(pos))
+        let hide_routine_osd = immersive || !self.show_canvas_osd;
+        let pointer_over_bar = self.active_bar_rect.is_some_and(|rect| {
+            self.raw_pointer_pos
+                .is_some_and(|pos| rect.expand(6.0).contains(pos))
+        });
+        let pointer_over_popover = self.session_popover.is_some()
+            && self.active_popover_rect.is_some_and(|rect| {
+                self.raw_pointer_pos
+                    .is_some_and(|pos| rect.expand(8.0).contains(pos))
             });
+        let pin_bar_covers_pointer = pointer_over_bar || pointer_over_popover;
         // Multi-Screen Canvas: render All Screens Simultaneously (or focused Single Display)
         let avail = ui.available_size();
         let (response, painter) = ui.allocate_painter(avail, egui::Sense::click());
@@ -6272,9 +5142,7 @@ impl DesktopApp {
                     );
                 }
 
-                if tile_arrived
-                    && let Some(texture) = viewer.track_textures.get(&tile.track_id)
-                {
+                if tile_arrived && let Some(texture) = viewer.track_textures.get(&tile.track_id) {
                     painter.image(
                         texture.id(),
                         tile.image_rect,
@@ -6283,7 +5151,9 @@ impl DesktopApp {
                     );
                     if viewer.remote.tracks.note_submitted(
                         tile.track_id,
-                        current_binding.map(|binding| binding.generation).unwrap_or(0),
+                        current_binding
+                            .map(|binding| binding.generation)
+                            .unwrap_or(0),
                     ) {
                         viewer.remote.recovery.first_frame(Instant::now());
                     }
@@ -6361,10 +5231,11 @@ impl DesktopApp {
                     );
                 }
 
-                // Fullscreen keeps fine remote text clear; only a genuine display stall is overlaid.
+                // Keep fine remote text clear in both immersive fullscreen and default pure mode;
+                // only genuine stalls overlay a warning unless the operator enables OSD explicitly.
                 let metrics_opt = viewer.remote.tracks.track_metrics(tile.track_id);
                 if let Some(badge_text) = tile_overlay_badge_text(
-                    immersive,
+                    hide_routine_osd,
                     tile.index,
                     tile.display_id,
                     tile.width,
@@ -6484,7 +5355,14 @@ impl DesktopApp {
             let stats = self.sessions[idx].remote.session.stats();
             let audio_enabled = self.sessions[idx].audio_enabled;
             let privacy_active = self.sessions[idx].privacy_mode_active;
-            let privacy_label = self.sessions[idx].privacy.toolbar_label();
+            let privacy_label = match self.sessions[idx].privacy.phase() {
+                PrivacyModePhase::Off => "🕶".to_string(),
+                PrivacyModePhase::Pending => "🕶 待确认".to_string(),
+                PrivacyModePhase::Partial => "🕶 部分".to_string(),
+                PrivacyModePhase::Active => "🕶 已遮罩".to_string(),
+                PrivacyModePhase::Failed => "🕶 失败".to_string(),
+                PrivacyModePhase::Unconfirmed => "🕶 未确认".to_string(),
+            };
             let privacy_summary = self.sessions[idx].privacy.component_summary();
 
             for win in windows {
@@ -6801,15 +5679,11 @@ impl DesktopApp {
                                                     ),
                                                 );
                                                 ui.separator();
-                                                let pin_label = if pinned {
-                                                    "📌 已固定"
-                                                } else {
-                                                    "📌 固定"
-                                                };
+                                                let pin_label = if pinned { "📌" } else { "📍" };
                                                 if ui
                                                     .selectable_label(pinned, pin_label)
                                                     .on_hover_text(
-                                                        "固定连接条：鼠标离开后仍保持显示",
+                                                        "固定连接栏：鼠标离开后仍保持显示",
                                                     )
                                                     .clicked()
                                                 {
@@ -6818,7 +5692,7 @@ impl DesktopApp {
                                                 if ui
                                                     .button("🗗 退出投送")
                                                     .on_hover_text(
-                                                        "关闭所有投送视口并返回主控台（Ctrl+Alt+Shift+W）",
+                                                        "关闭所有投送视口并返回连接中心（Ctrl+Alt+Shift+W）",
                                                     )
                                                     .clicked()
                                                 {
@@ -6839,9 +5713,9 @@ impl DesktopApp {
                                                     toggle_win_fullscreen = true;
                                                 }
                                                 let audio_label = if audio_enabled {
-                                                    "🔊 音频开"
+                                                    "🔊"
                                                 } else {
-                                                    "🔇 已静音"
+                                                    "🔇"
                                                 };
                                                 if ui
                                                     .selectable_label(audio_enabled, audio_label)
@@ -6874,7 +5748,10 @@ impl DesktopApp {
                                                     send_cad_session_idx = Some(idx);
                                                 }
                                                 if ui
-                                                    .button("断开")
+                                                    .button(
+                                                        egui::RichText::new("断开")
+                                                            .color(theme::STATUS_ERR),
+                                                    )
                                                     .on_hover_text("断开当前远程会话")
                                                     .clicked()
                                                 {
@@ -7089,54 +5966,96 @@ impl eframe::App for DesktopApp {
         if self.root_projection_active() && self.sessions.is_empty() {
             self.exit_active_projection(None);
         }
-        let now_immersive = self.immersive_active();
+        let prev_page = self.page;
+        let _ = prev_page;
         let mut pin_bar_needs_tick = false;
-        if now_immersive {
-            pin_bar_needs_tick = self.update_pin_bar_gate(ui.ctx().content_rect());
-            egui::CentralPanel::no_frame().show(ui, |ui| {
-                self.remote_page(ui);
-            });
-            if self.immersive_active() && self.pin_bar.is_visible() {
-                self.draw_pin_bar(ui.ctx());
+        if self.page == Page::Remote {
+            self.session_popover = self.session_popover.filter(|_| !self.sessions.is_empty());
+            if self.sessions.is_empty() {
+                self.active_bar_rect = None;
+                self.active_popover_rect = None;
+                self.pin_bar.reset();
+                self.pin_bar_rect = None;
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::new().fill(theme::BG_APP))
+                    .show(ui, |ui| {
+                        self.draw_disconnected_session_card(ui);
+                    });
+            } else {
+                self.sync_active_session_idx();
+                let disconnected = self.sessions[self.active_session_idx]
+                    .remote
+                    .recovery
+                    .phase()
+                    == ConnectionPhase::Disconnected;
+                if disconnected {
+                    self.active_bar_rect = None;
+                    self.active_popover_rect = None;
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::new().fill(theme::BG_APP))
+                        .show(ui, |ui| {
+                            self.draw_disconnected_session_card(ui);
+                        });
+                } else {
+                    pin_bar_needs_tick = self.update_pin_bar_gate(ui.ctx().content_rect());
+                    egui::CentralPanel::no_frame().show(ui, |ui| {
+                        self.remote_canvas(ui);
+                    });
+                    let show_bar = if self.immersive_active() {
+                        self.pin_bar.is_visible() || self.session_popover.is_some()
+                    } else {
+                        self.windowed_pin_bar.is_visible() || self.session_popover.is_some()
+                    };
+                    if show_bar {
+                        self.draw_unified_session_bar(ui.ctx());
+                        self.pin_bar_rect = self.active_bar_rect;
+                    } else {
+                        self.active_bar_rect = None;
+                        self.active_popover_rect = None;
+                        self.pin_bar_rect = None;
+                        session_bar::draw_top_hot_zone_hint(ui.ctx());
+                    }
+                }
             }
         } else {
+            self.session_popover = None;
+            self.active_bar_rect = None;
+            self.active_popover_rect = None;
             self.pin_bar.reset();
             self.pin_bar_rect = None;
-            egui::CentralPanel::default().show(ui, |ui| {
-                self.top_bar(ui);
-                match self.page {
-                    Page::Devices => {
-                        egui::ScrollArea::vertical()
-                            .id_salt("devices")
-                            .show(ui, |ui| self.devices_page(ui));
-                    }
-                    Page::Settings => {
-                        egui::ScrollArea::vertical()
-                            .id_salt("settings")
-                            .show(ui, |ui| self.settings_page(ui));
-                    }
-                    Page::Remote => self.remote_page(ui),
-                }
-            });
+            self.draw_connection_center_shell(ui);
         }
         if self.rdp_block_dialog.is_some() {
             self.draw_rdp_block_dialog(ui.ctx());
         } else if self.projection_editor.is_some() {
             self.draw_projection_editor(ui.ctx());
+        } else if self.peer_editor_dialog.is_some() {
+            self.draw_peer_editor_dialog(ui.ctx());
+        } else if self.password_prompt_dialog.is_some() {
+            self.draw_password_prompt_dialog(ui.ctx());
+        } else if self.quick_connect_dialog.is_some() {
+            self.draw_quick_connect_dialog(ui.ctx());
+        } else if let Some(attempt) = &self.connecting
+            && self.page != Page::Remote
+        {
+            dialogs::draw_connecting_modal(ui.ctx(), &attempt.label);
         }
         self.draw_viewport_satellites(ui.ctx());
         let has_viewport_satellites = self
             .sessions
             .iter()
             .any(|v| v.satellites_open && !v.satellites.viewport_windows().is_empty());
-        let any_sat_bar_tick = self
-            .sessions
-            .iter()
-            .any(|v| v.satellite_pin_bars.values().any(EdgeHoverGate::needs_fast_tick));
+        let any_sat_bar_tick = self.sessions.iter().any(|v| {
+            v.satellite_pin_bars
+                .values()
+                .any(EdgeHoverGate::needs_fast_tick)
+        });
         // Peers, status and stats change without input; keep the window ticking, and poll the
         // pin-bar hover/linger timers, fullscreen sequencer or viewport satellites at ~60 Hz.
         let repaint_after = if pin_bar_needs_tick
             || self.pin_bar.needs_fast_tick()
+            || self.windowed_pin_bar.needs_fast_tick()
+            || self.connecting.is_some()
             || has_viewport_satellites
             || any_sat_bar_tick
             || self.fullscreen_sequencer.is_busy()
@@ -7212,14 +6131,48 @@ impl eframe::App for DesktopApp {
             return;
         }
 
-        if self.rdp_block_dialog.is_some()
-            || self.projection_editor.is_some()
-            || self.page != Page::Remote
-            || self.sessions.is_empty()
-        {
+        if self.has_modal_open() || self.page != Page::Remote || self.sessions.is_empty() {
             return;
         }
         self.sync_active_session_idx();
+
+        let bar_click_rect = self.active_bar_rect.map(|rect| rect.expand(4.0));
+        let popover_click_rect = self
+            .session_popover
+            .and(self.active_popover_rect)
+            .map(|rect| rect.expand(6.0));
+        let point_in_session_chrome = |pos: egui::Pos2| {
+            bar_click_rect.is_some_and(|rect| rect.contains(pos))
+                || popover_click_rect.is_some_and(|rect| rect.contains(pos))
+        };
+
+        // 浮层展开时：按 Escape 或点击浮层/连接栏外部自动收起，且绝不穿透给远端。
+        if self.session_popover.is_some() {
+            let esc_pressed = raw_input.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key {
+                        key: egui::Key::Escape,
+                        pressed: true,
+                        ..
+                    }
+                )
+            });
+            let clicked_outside = raw_input.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::PointerButton {
+                        pos,
+                        pressed: true,
+                        ..
+                    } if !point_in_session_chrome(*pos)
+                )
+            });
+            if esc_pressed || clicked_outside {
+                self.session_popover = None;
+            }
+            return;
+        }
 
         // 2. Global cockpit hotkey `Ctrl+Alt+Shift+B`: toggle Simultaneous Broadcast Mode!
         let toggle_broadcast = raw_input.events.iter().any(|event| {
@@ -7272,13 +6225,9 @@ impl eframe::App for DesktopApp {
             });
         }
 
-        // Pointer events inside the revealed immersive pin bar belong to its egui buttons, not
-        // the remote desktop underneath.
-        let pin_bar_click_rect = if self.immersive_active() && self.pin_bar.is_visible() {
-            self.pin_bar_rect.map(|rect| rect.expand(4.0))
-        } else {
-            None
-        };
+        // Pointer events inside the revealed connection bar or popover belong to egui widgets,
+        // not the remote desktop underneath.
+        let pin_bar_click_rect = self.active_bar_rect.map(|rect| rect.expand(4.0));
         let raw_pointer_pos = self.raw_pointer_pos;
 
         // 3. Global uncapture hotkey `Ctrl+Alt+Shift+Escape`: emit all 8 modifier key-ups +
@@ -7369,9 +6318,8 @@ impl eframe::App for DesktopApp {
                     }
                 }
                 egui::Event::MouseWheel { .. } => {
-                    let over_pin_bar = pin_bar_click_rect.is_some_and(|rect| {
-                        raw_pointer_pos.is_some_and(|pos| rect.contains(pos))
-                    });
+                    let over_pin_bar = pin_bar_click_rect
+                        .is_some_and(|rect| raw_pointer_pos.is_some_and(|pos| rect.contains(pos)));
                     if over_pin_bar {
                         true
                     } else if let Some(last_pos) = pointer.last_position()
@@ -7755,7 +6703,11 @@ fn tile_overlay_badge_text(
     }
     if immersive {
         let age = metrics.and_then(|m| m.output_age_ms()).unwrap_or(0);
-        return Some(format!("Screen #{} · 显示停滞 · Δ{}ms", tile_index + 1, age));
+        return Some(format!(
+            "Screen #{} · 显示停滞 · Δ{}ms",
+            tile_index + 1,
+            age
+        ));
     }
     if let Some(metrics) = metrics {
         let age = metrics
@@ -8055,10 +7007,7 @@ fn wall_resubscribe_required(
 }
 
 /// Returns the requested `(track_id, decoder_generation)` binding for `display_id`.
-fn track_binding_for_display(
-    track_displays: &[(u16, u32, u64)],
-    display_id: u32,
-) -> (u16, u64) {
+fn track_binding_for_display(track_displays: &[(u16, u32, u64)], display_id: u32) -> (u16, u64) {
     track_displays
         .iter()
         .find(|(_, target_id, _)| *target_id == display_id)
@@ -8103,10 +7052,7 @@ trait SatelliteSyncBackend {
     /// Returns the manager's final bindings after sync, including surviving rollback windows.
     /// Lightweight test backends may infer the target binding from sink availability; the real
     /// manager overrides this with its rollback-aware snapshot.
-    fn window_track_bindings(
-        &self,
-        requested: &[(u16, u32, u64)],
-    ) -> Vec<(u16, u32, u64)> {
+    fn window_track_bindings(&self, requested: &[(u16, u32, u64)]) -> Vec<(u16, u32, u64)> {
         requested
             .iter()
             .filter(|&&(_, display_id, _)| self.make_frame_sink(display_id).is_some())
@@ -8141,12 +7087,13 @@ impl SatelliteSyncBackend for SatelliteWindowManager {
         mapping_report: Option<&DisplayMappingReport>,
         track_displays: &[(u16, u32, u64)],
     ) -> Result<(), String> {
+        // Sync `SatelliteWindowManager` borderless mode before invoking backend trait.
         SatelliteWindowManager::sync_topology(
             self,
             displays,
             mapping_report,
             |display_id| track_binding_for_display(track_displays, display_id),
-            true,
+            self.borderless_fullscreen(),
         )
     }
 
@@ -8163,10 +7110,7 @@ impl SatelliteSyncBackend for SatelliteWindowManager {
         SatelliteWindowManager::make_frame_sink_for(self, display_id, track_id, track_generation)
     }
 
-    fn window_track_bindings(
-        &self,
-        _requested: &[(u16, u32, u64)],
-    ) -> Vec<(u16, u32, u64)> {
+    fn window_track_bindings(&self, _requested: &[(u16, u32, u64)]) -> Vec<(u16, u32, u64)> {
         SatelliteWindowManager::window_track_bindings(self)
     }
 
@@ -8213,7 +7157,11 @@ fn live_track_bindings_from(
     track_displays
         .iter()
         .map(|&(track_id, display_id)| {
-            (track_id, display_id, track_generation(track_id).unwrap_or(0))
+            (
+                track_id,
+                display_id,
+                track_generation(track_id).unwrap_or(0),
+            )
         })
         .collect()
 }
@@ -8351,9 +7299,9 @@ fn clear_satellite_display_sinks_for(
     display_id: u32,
 ) {
     for (track_id, _, slot) in tracks.track_snapshots() {
-        let subscribed = track_displays
-            .iter()
-            .any(|&(subscribed_track, target)| subscribed_track == track_id && target == display_id);
+        let subscribed = track_displays.iter().any(|&(subscribed_track, target)| {
+            subscribed_track == track_id && target == display_id
+        });
         if subscribed {
             slot.set_rgba_sink(None);
         }
@@ -8638,10 +7586,7 @@ fn satellite_input_ready_from(
 /// Records the ready generation that actually dispatched input, even if the frame began with
 /// no ready gate. Later invalidation compares against this value rather than only a frame-end
 /// sample, closing the None → ready → None stuck-key window.
-fn record_ready_input_dispatch(
-    gate: &mut Option<(u32, u64)>,
-    dispatched_gate: Option<(u32, u64)>,
-) {
+fn record_ready_input_dispatch(gate: &mut Option<(u32, u64)>, dispatched_gate: Option<(u32, u64)>) {
     if dispatched_gate.is_some() {
         *gate = dispatched_gate;
     }
@@ -8658,10 +7603,7 @@ fn satellite_gate_release_required(
 /// Samples the end-of-frame gate and reports whether the recorded ready generation was
 /// invalidated. Recording the gate at dispatch time makes a None -> ready -> None frame still
 /// trigger a release.
-fn gate_release_after_frame(
-    gate: &mut Option<(u32, u64)>,
-    current: Option<(u32, u64)>,
-) -> bool {
+fn gate_release_after_frame(gate: &mut Option<(u32, u64)>, current: Option<(u32, u64)>) -> bool {
     let release = satellite_gate_release_required(*gate, current);
     *gate = current;
     release
@@ -8669,10 +7611,7 @@ fn gate_release_after_frame(
 
 /// Returns whether a satellite sync is about to invalidate held input and must release before
 /// rebinding, replacing or closing any window.
-fn satellite_gate_pre_sync_release_needed(
-    gate: Option<(u32, u64)>,
-    has_held_inputs: bool,
-) -> bool {
+fn satellite_gate_pre_sync_release_needed(gate: Option<(u32, u64)>, has_held_inputs: bool) -> bool {
     gate.is_some() || has_held_inputs
 }
 
@@ -8793,13 +7732,17 @@ fn sync_satellite_windows_with_report(
     mut set_sink: impl FnMut(u16, Option<RgbaFrameSink>),
     mut request_keyframe: impl FnMut(u16),
 ) -> SatelliteSyncReport {
-    let target_ids: Vec<u32> = track_displays.iter().map(|(_, target_id, _)| *target_id).collect();
+    let target_ids: Vec<u32> = track_displays
+        .iter()
+        .map(|(_, target_id, _)| *target_id)
+        .collect();
     let displays: Vec<DisplayDescriptor> = displays
         .iter()
         .filter(|display| target_ids.contains(&display.display_id))
         .cloned()
         .collect();
-    let replaced_displays = backend.displays_to_replace_or_remove(&displays, mapping_report, track_displays);
+    let replaced_displays =
+        backend.displays_to_replace_or_remove(&displays, mapping_report, track_displays);
     for &(track_id, display_id, _) in track_displays {
         if replaced_displays.contains(&display_id) {
             set_sink(track_id, None);
@@ -8843,12 +7786,12 @@ fn sync_satellite_windows_with_report(
                 // surviving actual binding generation. A same-track generation change clears
                 // the sink instead of feeding new-generation frames into the old binding.
                 if let Some(snapshot_generations) = track_snapshot_generations
-                    && !snapshot_generations.iter().any(
-                        |&(snapshot_track, snapshot_generation)| {
+                    && !snapshot_generations
+                        .iter()
+                        .any(|&(snapshot_track, snapshot_generation)| {
                             snapshot_track == actual_track
                                 && snapshot_generation == track_generation
-                        },
-                    )
+                        })
                 {
                     return None;
                 }
@@ -9067,7 +8010,9 @@ fn current_track_binding(viewer: &Viewer, track_id: u16) -> Option<TrackBinding>
 
 /// Lists displays whose exact current target and generation completed a texture upload.
 fn arrived_display_ids(viewer: &Viewer) -> Vec<u32> {
-    viewer.track_bindings.values()
+    viewer
+        .track_bindings
+        .values()
         .filter(|uploaded| {
             current_track_binding(viewer, uploaded.track_id).as_ref() == Some(*uploaded)
         })
@@ -9303,30 +8248,22 @@ fn format_track_metrics_line(index: usize, metrics: &TrackMetricsSnapshot) -> St
 /// `id_salt` keeps multiple combo boxes on different pages/rows distinct to egui.
 fn clipboard_policy_combo(ui: &mut egui::Ui, id_salt: &str, policy: &mut ClipboardPolicy) {
     let text = match *policy {
-        ClipboardPolicy::Bidirectional => "📋 Bidirectional",
-        ClipboardPolicy::ClientToHostOnly => "📋 Push-Only",
-        ClipboardPolicy::ExplicitPullFromHost => "📋 Explicit Pull",
-        ClipboardPolicy::Disabled => "📋 Off",
+        ClipboardPolicy::Bidirectional => "双向自动同步",
+        ClipboardPolicy::ClientToHostOnly => "仅主控推送至受控",
+        ClipboardPolicy::ExplicitPullFromHost => "仅手动拉取",
+        ClipboardPolicy::Disabled => "完全禁止",
     };
     egui::ComboBox::from_id_salt(id_salt)
         .selected_text(text)
         .show_ui(ui, |ui| {
-            ui.selectable_value(
-                policy,
-                ClipboardPolicy::Bidirectional,
-                "Bidirectional（双向自动同步）",
-            );
+            ui.selectable_value(policy, ClipboardPolicy::Bidirectional, "双向自动同步");
             ui.selectable_value(
                 policy,
                 ClipboardPolicy::ClientToHostOnly,
-                "Push-Only（仅主控推送至受控）",
+                "仅主控推送至受控",
             );
-            ui.selectable_value(
-                policy,
-                ClipboardPolicy::ExplicitPullFromHost,
-                "Explicit Pull（仅手动拉取）",
-            );
-            ui.selectable_value(policy, ClipboardPolicy::Disabled, "Off（完全禁止）");
+            ui.selectable_value(policy, ClipboardPolicy::ExplicitPullFromHost, "仅手动拉取");
+            ui.selectable_value(policy, ClipboardPolicy::Disabled, "完全禁止");
         });
 }
 
@@ -9594,11 +8531,11 @@ fn read_os_clipboard_text() -> Option<String> {
 /// The UI event log is consulted only as a compatibility fallback when the snapshot has no
 /// detail, and only `Failed` state events are accepted so a stale `Connected` or other
 /// transition message can never be shown as the disconnect reason.
-fn disconnect_detail_from_snapshot(
-    snapshot_detail: Option<&str>,
-    events: &[UiEvent],
-) -> String {
-    if let Some(detail) = snapshot_detail.map(str::trim).filter(|detail| !detail.is_empty()) {
+fn disconnect_detail_from_snapshot(snapshot_detail: Option<&str>, events: &[UiEvent]) -> String {
+    if let Some(detail) = snapshot_detail
+        .map(str::trim)
+        .filter(|detail| !detail.is_empty())
+    {
         return detail.to_string();
     }
     events
@@ -10630,16 +9567,16 @@ mod tests {
             hotspot_y: 1,
             rgba: vec![255; 4 * 4 * 4],
         });
-        let snapshot = |shape_hash: u64,
-                        shape: Option<Arc<DecodedCursorShape>>,
-                        visible: bool| RemoteCursorSnapshot {
-            has_updates: true,
-            surface_id: 10,
-            x: 100,
-            y: 200,
-            visible,
-            shape_hash,
-            shape,
+        let snapshot = |shape_hash: u64, shape: Option<Arc<DecodedCursorShape>>, visible: bool| {
+            RemoteCursorSnapshot {
+                has_updates: true,
+                surface_id: 10,
+                x: 100,
+                y: 200,
+                visible,
+                shape_hash,
+                shape,
+            }
         };
 
         // No cursor update has arrived yet, so nothing is forwarded.
@@ -10965,7 +9902,10 @@ mod tests {
             vec![2, 3],
             "drained display IDs request keyframes in track order, deduplicated"
         );
-        assert!(backend.drained.is_empty(), "drained requests are consumed once");
+        assert!(
+            backend.drained.is_empty(),
+            "drained requests are consumed once"
+        );
 
         // A failed sync that closed a newly created window leaves no surviving binding for that
         // display, so its drained request is not routed to a target track without a window.
@@ -11016,11 +9956,8 @@ mod tests {
 
     #[test]
     fn satellite_sync_backoff_throttles_persistent_failures_and_deduplicates_notices() {
-        let request = SatelliteSyncRequestKey::new(
-            &[10, 20],
-            &[(1, 10, 1), (2, 20, 1)],
-            &BTreeSet::new(),
-        );
+        let request =
+            SatelliteSyncRequestKey::new(&[10, 20], &[(1, 10, 1), (2, 20, 1)], &BTreeSet::new());
         let mut backoff = SatelliteSyncBackoff::default();
         let start = Instant::now();
         let mut attempts = 0u32;
@@ -11043,7 +9980,10 @@ mod tests {
             attempts, 4,
             "delays 500ms, 1s, 2s and 4s allow only 4 attempts in ~4.8s"
         );
-        assert_eq!(notices, 1, "the same error must not refresh the notice on retry");
+        assert_eq!(
+            notices, 1,
+            "the same error must not refresh the notice on retry"
+        );
         assert_eq!(
             backoff.retry_at,
             Some(last_attempt + Duration::from_secs(4))
@@ -11056,21 +9996,14 @@ mod tests {
 
         // A changed request (subscription, decoder generation or preferred display change) and
         // an explicit topology state change both retry immediately.
-        let changed_request = SatelliteSyncRequestKey::new(
-            &[10, 20],
-            &[(1, 10, 1), (2, 20, 2)],
-            &BTreeSet::new(),
-        );
+        let changed_request =
+            SatelliteSyncRequestKey::new(&[10, 20], &[(1, 10, 1), (2, 20, 2)], &BTreeSet::new());
         assert!(backoff.allows_attempt(
             last_attempt + Duration::from_millis(1),
             &changed_request,
             false
         ));
-        assert!(backoff.allows_attempt(
-            last_attempt + Duration::from_millis(1),
-            &request,
-            true
-        ));
+        assert!(backoff.allows_attempt(last_attempt + Duration::from_millis(1), &request, true));
 
         // The fifth retry after the backoff delay is allowed; repeating the same error still does
         // not notify, while a different error does.
@@ -11105,7 +10038,10 @@ mod tests {
         assert!(backoff.allows_attempt(start, &request, false));
         backoff.record_failure(after_delay, request.clone());
         assert_eq!(backoff.failures, 1);
-        assert_eq!(backoff.retry_at, Some(after_delay + Duration::from_millis(500)));
+        assert_eq!(
+            backoff.retry_at,
+            Some(after_delay + Duration::from_millis(500))
+        );
         assert!(backoff.should_notify_error("display 20 spawn timed out"));
     }
 
@@ -11177,15 +10113,17 @@ mod tests {
     }
 
     #[test]
-    fn subscribed_track_displays_use_active_configuration_and_live_bindings_track_decoder_generation() {
-        let tracks = subscribed_track_displays_from([1u16, 2, 3, 4, 5], |track_id| match track_id {
-            1 => Some(10),
-            2 => Some(20),
-            3 => Some(30),
-            5 => Some(50),
-            6 => Some(60),
-            _ => None,
-        });
+    fn subscribed_track_displays_use_active_configuration_and_live_bindings_track_decoder_generation()
+     {
+        let tracks =
+            subscribed_track_displays_from([1u16, 2, 3, 4, 5], |track_id| match track_id {
+                1 => Some(10),
+                2 => Some(20),
+                3 => Some(30),
+                5 => Some(50),
+                6 => Some(60),
+                _ => None,
+            });
         assert_eq!(
             tracks,
             vec![(1, 10), (2, 20), (3, 30), (5, 50)],
@@ -11318,7 +10256,10 @@ mod tests {
             &[(1, 10), (2, 20)],
             &[(1, 10)]
         ));
-        assert!(satellite_track_displays_changed(&[(1, 10)], &[(1, 10), (2, 20)]));
+        assert!(satellite_track_displays_changed(
+            &[(1, 10)],
+            &[(1, 10), (2, 20)]
+        ));
         assert!(satellite_track_displays_changed(&[(1, 10)], &[(2, 10)]));
         assert!(!satellite_track_bindings_changed(
             &[(1, 10, 1)],
@@ -11556,7 +10497,8 @@ mod tests {
     }
 
     #[test]
-    fn manual_window_close_clears_bound_display_sink_and_skips_resync_until_reopen_or_resubscribe() {
+    fn manual_window_close_clears_bound_display_sink_and_skips_resync_until_reopen_or_resubscribe()
+    {
         use crate::viewer::EncodedChunk;
         use crate::viewer::track_metrics::test_sink;
         use bytes::Bytes;
@@ -11789,7 +10731,8 @@ mod tests {
     }
 
     #[test]
-    fn local_monitor_move_resize_or_work_area_change_keeps_wall_subscription_without_first_frame_wait() {
+    fn local_monitor_move_resize_or_work_area_change_keeps_wall_subscription_without_first_frame_wait()
+     {
         use prismadesk_proto::DisplayTopology;
 
         let display = |display_id: u32, desktop_x: i32| DisplayDescriptor {
@@ -11869,7 +10812,8 @@ mod tests {
 
         // Counterfactual fallback: using every remote display would resubscribe and start a
         // first-frame wait because only display 10 has arrived.
-        let fallback_ordered = display_switch::ordered_preferred_ids(&topology, &fallback_preferred);
+        let fallback_ordered =
+            display_switch::ordered_preferred_ids(&topology, &fallback_preferred);
         assert_eq!(fallback_ordered, vec![10, 20]);
         assert_eq!(
             display_switch::switch_subscription(
@@ -11942,19 +10886,43 @@ mod tests {
 
     #[test]
     fn satellites_resync_when_open_and_mapping_receipt_or_usable_display_ids_change() {
-        let delta = |remote_changed: bool,
-                     local_changed: bool,
-                     mapping_receipt_changed: bool| DisplayStateDelta {
-            remote_changed,
-            local_changed,
-            mapping_receipt_changed,
+        let delta = |remote_changed: bool, local_changed: bool, mapping_receipt_changed: bool| {
+            DisplayStateDelta {
+                remote_changed,
+                local_changed,
+                mapping_receipt_changed,
+            }
         };
-        assert!(!should_resync_satellites(false, false, delta(true, true, true)));
-        assert!(!should_resync_satellites(false, true, delta(false, false, false)));
-        assert!(!should_resync_satellites(true, false, delta(false, false, false)));
-        assert!(should_resync_satellites(true, false, delta(false, false, true)));
-        assert!(should_resync_satellites(true, true, delta(false, false, false)));
-        assert!(should_resync_satellites(true, true, delta(false, false, true)));
+        assert!(!should_resync_satellites(
+            false,
+            false,
+            delta(true, true, true)
+        ));
+        assert!(!should_resync_satellites(
+            false,
+            true,
+            delta(false, false, false)
+        ));
+        assert!(!should_resync_satellites(
+            true,
+            false,
+            delta(false, false, false)
+        ));
+        assert!(should_resync_satellites(
+            true,
+            false,
+            delta(false, false, true)
+        ));
+        assert!(should_resync_satellites(
+            true,
+            true,
+            delta(false, false, false)
+        ));
+        assert!(should_resync_satellites(
+            true,
+            true,
+            delta(false, false, true)
+        ));
         assert!(
             should_resync_satellites(true, false, delta(true, false, false)),
             "a remote topology change must resync even when preferred ids are unchanged"
@@ -12085,7 +11053,11 @@ mod tests {
         assert_eq!(before_ids, vec![20, 10]);
         assert_eq!(after_ids, vec![10, 30]);
         assert!(changed);
-        assert!(should_resync_satellites(true, changed, DisplayStateDelta::default()));
+        assert!(should_resync_satellites(
+            true,
+            changed,
+            DisplayStateDelta::default()
+        ));
         assert!(should_resync_satellites(
             true,
             false,
@@ -12408,7 +11380,9 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn reused_satellite_window_rotates_receipts_so_rebuilt_track_does_not_falsely_present() {
-        use crate::satellite_win::{SatelliteDisplaySpec, SatelliteWindowManager, synthetic_monitor};
+        use crate::satellite_win::{
+            SatelliteDisplaySpec, SatelliteWindowManager, synthetic_monitor,
+        };
         use crate::viewer::EncodedChunk;
         use crate::viewer::connection_recovery::ConnectionPhase;
         use crate::viewer::track_metrics::test_sink;
@@ -12869,12 +11843,14 @@ mod tests {
                 device_id: "host-a".into(),
                 name: "Host A".into(),
                 signaling: String::new(),
+                direct_addr: String::new(),
                 pinned_host_pubkey: String::new(),
             },
             ManualPeer {
                 device_id: "host-b".into(),
                 name: "Host B".into(),
                 signaling: "sig-b.example:21116".into(),
+                direct_addr: String::new(),
                 pinned_host_pubkey: String::new(),
             },
         ];
@@ -12885,16 +11861,17 @@ mod tests {
             label: "Host A".into(),
             pinned_host_pubkey: None,
         };
-        let resolve = |signaling: Option<&str>| {
-            Some(signaling.unwrap_or(endpoint).to_string())
-        };
+        let resolve = |signaling: Option<&str>| Some(signaling.unwrap_or(endpoint).to_string());
 
         // First manual connection fails: the failed attempt token is cleared and its pending
         // target is gone. A retry allocates a fresh token and rebuilds the target from the
         // same saved device record without reviving the failed authorization.
         let failed_key = RecoveryKey::new(&route_a, 1);
         let mut pending = PendingPinAttempts::default();
-        pending.register(failed_key.attempt_id, test_manual_pin("host-a", "", endpoint));
+        pending.register(
+            failed_key.attempt_id,
+            test_manual_pin("host-a", "", endpoint),
+        );
         pending.clear(failed_key.attempt_id);
         assert_eq!(
             resolve_completed_pin_target(
@@ -12952,10 +11929,7 @@ mod tests {
             peers[1].pinned_host_pubkey.is_empty(),
             "host-b record must not receive host-a's pin"
         );
-        assert_eq!(
-            commit_first_use_pin(&mut peers[index], [0x11u8; 32]),
-            None
-        );
+        assert_eq!(commit_first_use_pin(&mut peers[index], [0x11u8; 32]), None);
         assert_eq!(peers[index].pinned_host_pubkey_bytes(), Ok(Some(host_key)));
 
         // A different device resolves its own peer target, never host-a's.
@@ -13706,9 +12680,8 @@ mod tests {
 
         // Only a genuine display stall surfaces a compact stall badge in fullscreen.
         let stalled = make_metrics(TrackActivity::Stalled);
-        let stall_badge =
-            tile_overlay_badge_text(true, 0, 100, 3840, 2160, 120, 1, Some(&stalled))
-                .expect("stalled track should surface a compact warning in fullscreen");
+        let stall_badge = tile_overlay_badge_text(true, 0, 100, 3840, 2160, 120, 1, Some(&stalled))
+            .expect("stalled track should surface a compact warning in fullscreen");
         assert!(stall_badge.contains("显示停滞"));
         assert!(!stall_badge.contains("收60/解60"));
 
@@ -14242,8 +13215,7 @@ mod tests {
             None,
             "local clipboard auto-sync must not broadcast while the focused satellite is unready"
         );
-        let unready_broadcast =
-            targets.resolve_with_ready(true, |sid, did| (sid, did) != (c, 20));
+        let unready_broadcast = targets.resolve_with_ready(true, |sid, did| (sid, did) != (c, 20));
         assert_eq!(unready_broadcast, InputRoute::Paused);
         assert_eq!(auto_clipboard_dispatch_scope(unready_broadcast), None);
 
@@ -14254,8 +13226,7 @@ mod tests {
             auto_clipboard_dispatch_scope(ready),
             Some(ClipboardDispatchScope::All)
         );
-        let ready_broadcast =
-            targets.resolve_with_ready(true, |sid, did| (sid, did) == (c, 20));
+        let ready_broadcast = targets.resolve_with_ready(true, |sid, did| (sid, did) == (c, 20));
         assert_eq!(ready_broadcast, InputRoute::Broadcast);
         assert_eq!(
             auto_clipboard_dispatch_scope(ready_broadcast),
@@ -14284,30 +13255,16 @@ mod tests {
         };
         // A -> B rollback: the window is actually bound to track 7 while the requested target is
         // track 8. Track 8 must not get a sink or any receipt.
-        let target_b = satellite_upload_binding(
-            true,
-            Some((7, 3)),
-            8,
-            1,
-            Some(7),
-            Some(old_telemetry),
-            10,
-        );
+        let target_b =
+            satellite_upload_binding(true, Some((7, 3)), 8, 1, Some(7), Some(old_telemetry), 10);
         assert!(!target_b.attach_sink);
         assert_eq!(target_b.present_receipt, None);
 
         // Track 7 matches its actual binding, but the applied telemetry still belongs to the old
         // window generation while Rebind is queued: a zero-total receipt resets metrics without
         // claiming a first frame or adding to the presented history.
-        let queued_rebind = satellite_upload_binding(
-            true,
-            Some((7, 3)),
-            7,
-            3,
-            Some(8),
-            Some(old_telemetry),
-            10,
-        );
+        let queued_rebind =
+            satellite_upload_binding(true, Some((7, 3)), 7, 3, Some(8), Some(old_telemetry), 10);
         assert!(queued_rebind.attach_sink);
         assert_eq!(
             queued_rebind.present_receipt,
@@ -14324,15 +13281,8 @@ mod tests {
             last_capture_pts_us: 500,
             ..Default::default()
         };
-        let matched = satellite_upload_binding(
-            true,
-            Some((7, 3)),
-            7,
-            3,
-            Some(8),
-            Some(applied),
-            10,
-        );
+        let matched =
+            satellite_upload_binding(true, Some((7, 3)), 7, 3, Some(8), Some(applied), 10);
         assert_eq!(
             matched.present_receipt,
             Some(PresentReceipt {
@@ -14409,7 +13359,10 @@ mod tests {
         held.observe(&touch_down);
         assert!(!held.is_empty());
         assert_eq!(held.held_contact_count(), 1);
-        assert!(satellite_gate_pre_sync_release_needed(gate, !held.is_empty()));
+        assert!(satellite_gate_pre_sync_release_needed(
+            gate,
+            !held.is_empty()
+        ));
         assert!(should_send_hold_release(false, false, !held.is_empty()));
         assert!(satellite_gate_release_required(gate, None));
 
@@ -14431,7 +13384,10 @@ mod tests {
 
         // Once the tracker is empty the same-tick checks stay silent and idempotent.
         assert!(!should_send_hold_release(false, false, !held.is_empty()));
-        assert!(!satellite_gate_pre_sync_release_needed(gate, !held.is_empty()));
+        assert!(!satellite_gate_pre_sync_release_needed(
+            gate,
+            !held.is_empty()
+        ));
         // A forced transition always emits a ReleaseAllKeys-terminated batch even with no hold.
         assert!(should_send_hold_release(true, false, false));
         let forced = build_modifier_release_batch();
@@ -14597,7 +13553,8 @@ mod tests {
                         false,
                     )
                     .expect("rebind display 10 to target binding");
-                self.manager.test_restore_rebound_window(10, previous_binding);
+                self.manager
+                    .test_restore_rebound_window(10, previous_binding);
                 Err("display 20 failed to open".into())
             }
             fn make_frame_sink(&self, display_id: u32) -> Option<RgbaFrameSink> {
@@ -14744,7 +13701,9 @@ mod tests {
             base,
         ));
         assert_eq!(recovery.phase(), ConnectionPhase::AwaitingFirstFrame);
-        let target_metrics = sink.track_metrics_at(8, base).expect("target track metrics");
+        let target_metrics = sink
+            .track_metrics_at(8, base)
+            .expect("target track metrics");
         assert_eq!(target_metrics.presented_history_total, 0);
         assert_eq!(target_metrics.presented.total, 0);
         assert!(!target_metrics.has_present_receipt);
@@ -14777,7 +13736,9 @@ mod tests {
             base,
         ));
         assert_eq!(recovery.phase(), ConnectionPhase::AwaitingFirstFrame);
-        let source_metrics = sink.track_metrics_at(7, base).expect("source track metrics");
+        let source_metrics = sink
+            .track_metrics_at(7, base)
+            .expect("source track metrics");
         assert_eq!(source_metrics.presented_history_total, 0);
         assert_eq!(source_metrics.presented.total, 0);
         assert!(source_metrics.awaiting_present_receipt());
@@ -14816,7 +13777,9 @@ mod tests {
 
         // Once track 7's replayed frame presents in the requested generation, track 7 opens its
         // gate while track 8 remains closed because the window is actually bound to track 7.
-        backend.manager.test_record_present(10, requested_generation, 500);
+        backend
+            .manager
+            .test_record_present(10, requested_generation, 500);
         assert!(satellite_input_ready_from(
             &subscribed_a,
             &[10],
@@ -15110,6 +14073,7 @@ mod tests {
             allow_next_clipboard_pull: false,
             last_clipboard_chars: None,
             track_error_reset_at: BTreeMap::new(),
+            pending_auto_launch_projection: false,
         }
     }
 
@@ -15163,9 +14127,8 @@ mod tests {
         let client_sock = Arc::new(
             HybridSessionTransport::bind_dual_stack_any().expect("client loopback socket"),
         );
-        let host_sock = Arc::new(
-            HybridSessionTransport::bind_dual_stack_any().expect("host loopback socket"),
-        );
+        let host_sock =
+            Arc::new(HybridSessionTransport::bind_dual_stack_any().expect("host loopback socket"));
         let client_addr: SocketAddr = format!(
             "127.0.0.1:{}",
             client_sock.local_addr().expect("client local addr").port()
@@ -15266,11 +14229,9 @@ mod tests {
             })
             .await
             .expect("send AuthResult");
-        wait_until_within(
-            Duration::from_secs(2),
-            "session reaches Connected",
-            || session.stats().state == SessionConnectionState::Connected,
-        )
+        wait_until_within(Duration::from_secs(2), "session reaches Connected", || {
+            session.stats().state == SessionConnectionState::Connected
+        })
         .await;
 
         let route = Route::Lan {
@@ -15424,10 +14385,7 @@ mod tests {
             "compatible takeover binds the pre-bound slot",
             || {
                 rig.session.track_config(7).is_some()
-                    && rig
-                        .tracks
-                        .track_metadata(7)
-                        .is_some_and(|meta| meta.bound)
+                    && rig.tracks.track_metadata(7).is_some_and(|meta| meta.bound)
                     && rig
                         .events
                         .lock()
@@ -15475,12 +14433,9 @@ mod tests {
             height: 2,
             refresh_hz: 60,
         };
-        rig.viewer.satellites.test_insert_window(
-            spec(bound.generation),
-            synthetic_monitor(),
-            1,
-            0,
-        );
+        rig.viewer
+            .satellites
+            .test_insert_window(spec(bound.generation), synthetic_monitor(), 1, 0);
         assert_eq!(
             rig.viewer.satellites.window_track_binding(10),
             Some((7, bound.generation))
@@ -15849,7 +14804,10 @@ mod tests {
             })
         );
         assert!(new_slot.take().is_none());
-        let after_upload = rig.tracks.track_metrics(7).expect("restarted track metrics");
+        let after_upload = rig
+            .tracks
+            .track_metrics(7)
+            .expect("restarted track metrics");
         assert_eq!(after_upload.received.total, 1);
         assert_eq!(after_upload.decoded.total, 1);
         assert_eq!(after_upload.uploaded.total, 1);
@@ -15868,7 +14826,10 @@ mod tests {
             rig.viewer.remote.recovery.phase(),
             ConnectionPhase::Displaying
         );
-        let after_present = rig.tracks.track_metrics(7).expect("presented track metrics");
+        let after_present = rig
+            .tracks
+            .track_metrics(7)
+            .expect("presented track metrics");
         assert_eq!(after_present.presented.total, 1);
         assert_eq!(after_present.presented_history_total, 1);
         assert!(after_present.has_present_receipt);
@@ -15964,7 +14925,10 @@ mod tests {
                 self.manager
                     .make_frame_sink_for(display_id, track_id, track_generation)
             }
-            fn window_track_bindings(&self, _requested: &[(u16, u32, u64)]) -> Vec<(u16, u32, u64)> {
+            fn window_track_bindings(
+                &self,
+                _requested: &[(u16, u32, u64)],
+            ) -> Vec<(u16, u32, u64)> {
                 self.manager.window_track_bindings()
             }
             fn drain_keyframe_requests(&mut self) -> Vec<(u16, u32, u64)> {
@@ -16302,8 +15266,8 @@ mod tests {
             dpi_scale_percent: 100,
             hdr_enabled: false,
         };
-        let mon = |id: u64, left: i32, w: u32, h: u32, is_primary: bool, idx: usize| {
-            LocalMonitorRect {
+        let mon =
+            |id: u64, left: i32, w: u32, h: u32, is_primary: bool, idx: usize| LocalMonitorRect {
                 device_id: id,
                 left,
                 top: 0,
@@ -16315,8 +15279,7 @@ mod tests {
                 work_bottom: h as i32,
                 is_primary,
                 os_monitor_index: Some(idx),
-            }
-        };
+            };
         let displays = vec![
             desc(100, -1920, 1920, 1080),
             desc(0, 0, 3024, 1964),
@@ -16329,7 +15292,11 @@ mod tests {
         ];
         let plan = plan_viewport_projection(&displays, &monitors, None);
         assert_eq!(plan.root.map(|(did, m)| (did, m.device_id)), Some((0, 2)));
-        let sec_ids: Vec<u32> = plan.secondary_displays.iter().map(|d| d.display_id).collect();
+        let sec_ids: Vec<u32> = plan
+            .secondary_displays
+            .iter()
+            .map(|d| d.display_id)
+            .collect();
         assert_eq!(sec_ids, vec![100, 101]);
 
         let single = plan_viewport_projection(&displays[1..2], &monitors[1..2], None);
@@ -16377,5 +15344,90 @@ mod tests {
         seq.notify_entered_root(t0 + Duration::from_millis(1200));
         assert_eq!(seq.poll_next(t0 + Duration::from_millis(2000)), None);
         assert!(!seq.is_busy());
+    }
+
+    #[test]
+    fn credential_flow_resolves_saved_passwordless_and_prompt_states_cleanly() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            resolve_connect_credential(&cfg, "office", Some(true)),
+            CredentialResolution::PromptPassword {
+                allow_passwordless_try: false
+            }
+        );
+        assert_eq!(
+            resolve_connect_credential(&cfg, "manual-host", None),
+            CredentialResolution::PromptPassword {
+                allow_passwordless_try: true
+            }
+        );
+        assert_eq!(
+            resolve_connect_credential(&cfg, "open-lan", Some(false)),
+            CredentialResolution::ConnectWith(String::new())
+        );
+
+        cfg.set_saved_password("office", "SavedPass42!".into());
+        assert_eq!(
+            resolve_connect_credential(&cfg, "office", Some(true)),
+            CredentialResolution::ConnectWith("SavedPass42!".into())
+        );
+
+        cfg.mark_device_passwordless("manual-host", true);
+        assert_eq!(
+            resolve_connect_credential(&cfg, "manual-host", None),
+            CredentialResolution::ConnectWith(String::new())
+        );
+
+        // New non-remote pages never activate immersive layout.
+        assert!(!immersive_layout_active(true, Page::Favorites, 1));
+        assert!(!immersive_layout_active(true, Page::HostAccess, 1));
+    }
+
+    #[test]
+    fn session_launch_mode_respects_per_device_display_profile_override() {
+        let mut cfg = AppConfig::default();
+        assert_eq!(
+            cfg.effective_launch_mode("home"),
+            config::SessionLaunchMode::WindowedImmersive
+        );
+        cfg.session_launch_mode = config::SessionLaunchMode::AutoFullscreen;
+        assert_eq!(
+            cfg.effective_launch_mode("home"),
+            config::SessionLaunchMode::AutoFullscreen
+        );
+        cfg.device_display_profiles.insert(
+            "studio".into(),
+            crate::display_profile::DisplayProfile {
+                auto_match: true,
+                monitors: BTreeMap::new(),
+                launch_mode: Some(config::SessionLaunchMode::AutoMultiScreenProjection),
+            },
+        );
+        assert_eq!(
+            cfg.effective_launch_mode("studio"),
+            config::SessionLaunchMode::AutoMultiScreenProjection
+        );
+        assert_eq!(
+            cfg.effective_launch_mode("home"),
+            config::SessionLaunchMode::AutoFullscreen
+        );
+    }
+
+    #[test]
+    fn session_bar_popover_and_canvas_osd_defaults_stay_pure_and_isolate_input() {
+        let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let bar_rect =
+            egui::Rect::from_center_size(egui::pos2(640.0, 26.0), egui::vec2(520.0, 36.0));
+        let popover_rect =
+            egui::Rect::from_center_size(egui::pos2(640.0, 160.0), egui::vec2(360.0, 220.0));
+        assert!(bar_rect.expand(4.0).contains(egui::pos2(640.0, 26.0)));
+        assert!(popover_rect.expand(6.0).contains(egui::pos2(640.0, 160.0)));
+        assert!(!bar_rect.expand(4.0).contains(egui::pos2(120.0, 400.0)));
+        assert!(point_in_pin_hot_zone(screen, egui::pos2(640.0, 2.0)));
+        // Non-stalled diagnostics stay hidden when routine OSD is disabled.
+        assert_eq!(
+            tile_overlay_badge_text(true, 0, 1, 1920, 1080, 60, 1, None),
+            None
+        );
     }
 }

@@ -1,7 +1,7 @@
 //! The same per-monitor editor is used before connecting and on a live desktop.
 
 use super::{DesktopApp, SessionId, ViewerSession, config};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, SessionLaunchMode};
 use crate::display_profile::{DisplayProfile, MonitorMode};
 use crate::local_displays::{LocalDisplay, enumerate_local_displays};
 use prismadesk_client_core::SessionConnectionState;
@@ -30,19 +30,26 @@ enum Action {
 
 impl Editor {
     pub(super) fn defaults(cfg: &AppConfig) -> Self {
+        let mut profile = cfg.default_display_profile();
+        profile.launch_mode = Some(cfg.session_launch_mode);
         Self {
             device: None,
             session: None,
             title: "默认投射设置".into(),
             inherit: false,
-            profile: cfg.default_display_profile(),
+            profile,
             screens: enumerate_local_displays(),
             submitted: None,
             error: None,
         }
     }
 
-    fn device(cfg: &AppConfig, key: &str, label: &str, session: Option<SessionId>) -> Self {
+    pub(super) fn device(
+        cfg: &AppConfig,
+        key: &str,
+        label: &str,
+        session: Option<SessionId>,
+    ) -> Self {
         let name = if label.trim().is_empty() { key } else { label };
         Self {
             device: Some(key.to_owned()),
@@ -65,6 +72,9 @@ impl Editor {
         } else {
             cfg.match_client_resolution = self.profile.auto_match;
             cfg.display_modes = self.profile.monitors.clone();
+            if let Some(mode) = self.profile.launch_mode {
+                cfg.session_launch_mode = mode;
+            }
         }
     }
 
@@ -93,6 +103,28 @@ impl Editor {
         if !self.profile.auto_match {
             ui.small("连接时保留远端布局。可在会话中手动匹配，立即应用以下参数。");
         }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("连接后启动视图");
+            let selected = self
+                .profile
+                .launch_mode
+                .map_or("跟随全局默认", SessionLaunchMode::label);
+            egui::ComboBox::from_id_salt("projection-launch-mode")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    if self.device.is_some() {
+                        ui.selectable_value(&mut self.profile.launch_mode, None, "跟随全局默认");
+                    }
+                    for mode in SessionLaunchMode::ALL {
+                        ui.selectable_value(
+                            &mut self.profile.launch_mode,
+                            Some(mode),
+                            mode.label(),
+                        )
+                        .on_hover_text(mode.description());
+                    }
+                });
+        });
         ui.horizontal_wrapped(|ui| {
             ui.strong("被控端显示参数");
             if ui.small_button("重新检测").clicked() {
@@ -388,17 +420,6 @@ fn receipt_text(entry: &DisplayMappingEntry, fps: Option<u16>) -> String {
 }
 
 impl DesktopApp {
-    pub(super) fn device_projection_button(&mut self, ui: &mut egui::Ui, key: &str, label: &str) {
-        let title = if self.cfg.device_display_profiles.contains_key(key) {
-            "投射设置 · 自定义"
-        } else {
-            "投射设置"
-        };
-        if ui.button(title).clicked() {
-            self.projection_editor = Some(Editor::device(&self.cfg, key, label, None));
-        }
-    }
-
     pub(super) fn edit_active_projection(&mut self) {
         let Some(viewer) = self.sessions.get(self.active_session_idx) else {
             return;

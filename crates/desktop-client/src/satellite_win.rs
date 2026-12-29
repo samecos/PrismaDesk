@@ -434,7 +434,12 @@ pub struct SwapChainTelemetry {
 /// The frame is centered and letterboxed/pillarboxed within the client area; all values are in
 /// client pixels as `f32`. Returns the full client rectangle when the window and frame sizes match
 /// exactly, and clamps zero dimensions to 1 to avoid degenerate div-by-zero math.
-pub fn compute_aspect_viewport(win_w: u32, win_h: u32, frame_w: u32, frame_h: u32) -> (f32, f32, f32, f32) {
+pub fn compute_aspect_viewport(
+    win_w: u32,
+    win_h: u32,
+    frame_w: u32,
+    frame_h: u32,
+) -> (f32, f32, f32, f32) {
     let ww = win_w.max(1) as f32;
     let wh = win_h.max(1) as f32;
     let fw = frame_w.max(1) as f32;
@@ -520,7 +525,6 @@ mod imp {
     use windows::Win32::Foundation::{
         HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
     };
-    use windows::core::BOOL;
     use windows::Win32::Graphics::Direct3D::Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile};
     use windows::Win32::Graphics::Direct3D::{
         D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP, D3D_FEATURE_LEVEL_11_0,
@@ -566,19 +570,20 @@ mod imp {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         AdjustWindowRectEx, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateIconIndirect,
-        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW,
-        GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, HCURSOR,
-        HICON, HTCLIENT, ICONINFO, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
-        PostMessageW, RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED,
-        SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetWindowLongPtrW,
-        SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-        WINDOWPLACEMENT, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_IME_CHAR,
-        WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
-        WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL,
-        WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
-        WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
-        WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, DispatchMessageW, GWL_STYLE,
+        GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowPlacement, HCURSOR, HICON,
+        HTCLIENT, ICONINFO, IDC_ARROW, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+        RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+        SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetWindowLongPtrW, SetWindowPlacement,
+        SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOWPLACEMENT, WM_APP,
+        WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_IME_CHAR, WM_IME_COMPOSITION,
+        WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+        WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+        WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
+    use windows::core::BOOL;
     use windows::core::{Interface, PCSTR, PCWSTR};
 
     /// Posted to a satellite HWND after a frame or command is queued in the mailbox.
@@ -591,9 +596,23 @@ mod imp {
 
     /// NUL-terminated UTF-16 name of the shared satellite window class.
     const SATELLITE_CLASS_NAME: &[u16] = &[
-        b'P' as u16, b'r' as u16, b'i' as u16, b's' as u16, b'm' as u16, b'a' as u16,
-        b'D' as u16, b'e' as u16, b's' as u16, b'k' as u16, b'S' as u16, b'a' as u16,
-        b't' as u16, b'W' as u16, b'n' as u16, b'd' as u16, 0,
+        b'P' as u16,
+        b'r' as u16,
+        b'i' as u16,
+        b's' as u16,
+        b'm' as u16,
+        b'a' as u16,
+        b'D' as u16,
+        b'e' as u16,
+        b's' as u16,
+        b'k' as u16,
+        b'S' as u16,
+        b'a' as u16,
+        b't' as u16,
+        b'W' as u16,
+        b'n' as u16,
+        b'd' as u16,
+        0,
     ];
 
     /// HLSL source for the fallback aspect-preserving blit (fullscreen triangle + texture sample).
@@ -1112,7 +1131,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             .threads
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        threads.iter().any(|retired| retired.display_id == display_id)
+        threads
+            .iter()
+            .any(|retired| retired.display_id == display_id)
     }
 
     /// Returns how many timed-out window threads currently await background reaping.
@@ -1138,7 +1159,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         threads.len() < MAX_UNREAPED_WINDOW_THREADS
-            && !threads.iter().any(|retired| retired.display_id == display_id)
+            && !threads
+                .iter()
+                .any(|retired| retired.display_id == display_id)
     }
 
     /// Cancellation guard for one in-progress window-thread startup.
@@ -1294,12 +1317,16 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 }
                 Ok(Err(err)) => return Err(err),
                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                    return Err("satellite window startup timeout: timed out waiting for window"
-                        .to_string());
+                    return Err(
+                        "satellite window startup timeout: timed out waiting for window"
+                            .to_string(),
+                    );
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("satellite window startup failed: window thread exited without reporting"
-                        .to_string());
+                    return Err(
+                        "satellite window startup failed: window thread exited without reporting"
+                            .to_string(),
+                    );
                 }
             };
             let join = guard.disarm();
@@ -1689,7 +1716,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 }
             }
             let device = device_opt.ok_or(last_err)?;
-            let context = context_opt.ok_or_else(|| "missing D3D11 immediate context".to_string())?;
+            let context =
+                context_opt.ok_or_else(|| "missing D3D11 immediate context".to_string())?;
 
             let dxgi_dev: IDXGIDevice = device
                 .cast()
@@ -1743,10 +1771,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
             // SAFETY: `device` and `hwnd` are live and owned by the window thread, and the
             // descriptor is fully initialized on the stack.
-            let swapchain = unsafe {
-                factory2.CreateSwapChainForHwnd(&device, hwnd, &sc_desc, None, None)
-            }
-            .map_err(|e| format!("CreateSwapChainForHwnd(FLIP_DISCARD) failed: {e}"))?;
+            let swapchain =
+                unsafe { factory2.CreateSwapChainForHwnd(&device, hwnd, &sc_desc, None, None) }
+                    .map_err(|e| format!("CreateSwapChainForHwnd(FLIP_DISCARD) failed: {e}"))?;
 
             // SAFETY: Both handles belong to this thread; suppressing the automatic Alt+Enter
             // fullscreen lets our own borderless fullscreen state stay authoritative.
@@ -1959,8 +1986,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     self.rebuild_rtv()?;
                 }
                 let rtv = self.rtv.as_ref().unwrap().clone();
-                let (vx, vy, vw, vh) =
-                    compute_aspect_viewport(self.sc_width, self.sc_height, w, h);
+                let (vx, vy, vw, vh) = compute_aspect_viewport(self.sc_width, self.sc_height, w, h);
                 let vp = [D3D11_VIEWPORT {
                     TopLeftX: vx,
                     TopLeftY: vy,
@@ -2167,7 +2193,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 };
                 // SAFETY: `rc` is a live stack `RECT` initialized with the desired client size.
                 unsafe {
-                    let _ = AdjustWindowRectEx(&mut rc, WS_OVERLAPPEDWINDOW, false, WS_EX_APPWINDOW);
+                    let _ =
+                        AdjustWindowRectEx(&mut rc, WS_OVERLAPPEDWINDOW, false, WS_EX_APPWINDOW);
                 }
                 let ow = (rc.right - rc.left).max(320);
                 let oh = (rc.bottom - rc.top).max(200);
@@ -2246,19 +2273,20 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             wnd_state.recompute_viewport();
         }
 
-        let mut presenter = match D3d11FlipPresenter::new(hwnd, wnd_state.client_w, wnd_state.client_h) {
-            Ok(p) => p,
-            Err(e) => {
-                // SAFETY: `hwnd` is live on this thread; clearing `GWLP_USERDATA` before
-                // `DestroyWindow` prevents any later message from dereferencing `wnd_state`.
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-                    let _ = DestroyWindow(hwnd);
+        let mut presenter =
+            match D3d11FlipPresenter::new(hwnd, wnd_state.client_w, wnd_state.client_h) {
+                Ok(p) => p,
+                Err(e) => {
+                    // SAFETY: `hwnd` is live on this thread; clearing `GWLP_USERDATA` before
+                    // `DestroyWindow` prevents any later message from dereferencing `wnd_state`.
+                    unsafe {
+                        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                        let _ = DestroyWindow(hwnd);
+                    }
+                    let _ = ready_tx.send(Err(e));
+                    return;
                 }
-                let _ = ready_tx.send(Err(e));
-                return;
-            }
-        };
+            };
 
         mailbox
             .telem
@@ -2451,8 +2479,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     // `GWL_STYLE` uses signed `isize` storage; truncating the low 32 bits to
                     // clear/replace style flags is the standard Win32 pattern.
                     let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-                    let fs_style =
-                        (style & !(WS_OVERLAPPEDWINDOW.0)) | WS_POPUP.0 | WS_VISIBLE.0;
+                    let fs_style = (style & !(WS_OVERLAPPEDWINDOW.0)) | WS_POPUP.0 | WS_VISIBLE.0;
                     SetWindowLongPtrW(hwnd, GWL_STYLE, fs_style as isize);
                     // `SWP_FRAMECHANGED` makes Windows recalculate the client area for the new
                     // style; coordinates are the monitor rectangle in virtual-screen pixels.
@@ -2539,8 +2566,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             };
             let mut bits: *mut c_void = ptr::null_mut();
             let hbm_color =
-                CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-                    .ok()?;
+                CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
             if hbm_color.0.is_null() || bits.is_null() {
                 return None;
             }
@@ -3138,9 +3164,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 .values()
                 .map(|retained| retained.rgba.capacity())
                 .sum();
-            while self.replay_frames.len() > MAX_REPLAY_FRAMES
-                || total_bytes > MAX_REPLAY_BYTES
-            {
+            while self.replay_frames.len() > MAX_REPLAY_FRAMES || total_bytes > MAX_REPLAY_BYTES {
                 let Some(&evicted_id) = self
                     .replay_frames
                     .keys()
@@ -3205,13 +3229,9 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             capture_pts_us: u64,
         ) {
             if let Some(worker) = self.windows.get(&display_id) {
-                worker.mailbox.record_present(
-                    frame_generation,
-                    1920,
-                    1080,
-                    capture_pts_us,
-                    false,
-                );
+                worker
+                    .mailbox
+                    .record_present(frame_generation, 1920, 1080, capture_pts_us, false);
             }
         }
 
@@ -3428,12 +3448,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 return;
             };
             if worker.track_binding() != previous_binding {
-                self.rebind_window(
-                    display_id,
-                    &worker,
-                    previous_binding.0,
-                    previous_binding.1,
-                );
+                self.rebind_window(display_id, &worker, previous_binding.0, previous_binding.1);
             }
         }
 
@@ -3635,14 +3650,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 .windows
                 .get(&display_id)
                 .ok_or_else(|| format!("satellite window #{display_id} not open"))?;
-            worker.present_rgba_sync(
-                width,
-                height,
-                rgba,
-                capture_pts_us,
-                wait_for_present,
-                None,
-            )
+            worker.present_rgba_sync(width, height, rgba, capture_pts_us, wait_for_present, None)
         }
 
         /// Returns a frame sink that asynchronously presents frames to `display_id`'s worker.
@@ -4170,14 +4178,7 @@ pub fn plan_satellite_monitors(
     };
     let geometry: Vec<(i32, i32, u32, u32)> = monitors
         .iter()
-        .map(|monitor| {
-            (
-                monitor.left,
-                monitor.top,
-                monitor.width(),
-                monitor.height(),
-            )
-        })
+        .map(|monitor| (monitor.left, monitor.top, monitor.width(), monitor.height()))
         .collect();
     crate::ui::display_switch::satellite_monitor_slots(displays, &geometry, mapping_report)
         .into_iter()
@@ -4385,12 +4386,9 @@ pub(crate) mod viewport_backend {
         }
 
         fn can_reuse_window(&self, display_id: u32, monitor: LocalMonitorRect) -> bool {
-            self.inner
-                .windows
-                .get(&display_id)
-                .is_some_and(|entry| {
-                    should_reuse_window(entry.closed, entry.monitor.placement(), monitor.placement())
-                })
+            self.inner.windows.get(&display_id).is_some_and(|entry| {
+                should_reuse_window(entry.closed, entry.monitor.placement(), monitor.placement())
+            })
         }
     }
 
@@ -4768,8 +4766,7 @@ pub(crate) mod viewport_backend {
             entry.telemetry.frame_height = frame_h;
             entry.telemetry.direct_copy_1to1 = window_w == frame_w && window_h == frame_h;
             entry.telemetry.fullscreen = entry.fullscreen;
-            entry.telemetry.frames_presented =
-                entry.telemetry.frames_presented.saturating_add(1);
+            entry.telemetry.frames_presented = entry.telemetry.frames_presented.saturating_add(1);
             if capture_pts_us > 0 {
                 entry.telemetry.last_capture_pts_us = capture_pts_us;
             }
@@ -4849,6 +4846,8 @@ pub struct SatelliteWindowManager {
     /// Cross-platform egui multi-viewport satellite backend (used on macOS / non-Windows).
     #[cfg(not(windows))]
     inner: viewport_backend::ViewportInnerManager,
+    /// 创建或同步新卫星窗口时是否默认进入无边框全屏。
+    borderless_fullscreen: bool,
 }
 
 impl SatelliteWindowManager {
@@ -4862,6 +4861,28 @@ impl SatelliteWindowManager {
             inner: imp::InnerManager::new(input_tx),
             #[cfg(not(windows))]
             inner: viewport_backend::ViewportInnerManager::new(input_tx),
+            borderless_fullscreen: true,
+        }
+    }
+
+    /// 返回新创建/同步卫星窗口时使用的无边框全屏默认值。
+    pub fn borderless_fullscreen(&self) -> bool {
+        self.borderless_fullscreen
+    }
+
+    /// 设置新创建/同步卫星窗口时是否默认进入无边框全屏。
+    pub fn set_borderless_fullscreen(&mut self, borderless: bool) {
+        self.borderless_fullscreen = borderless;
+    }
+
+    /// 批量将全部活动卫星窗口切换为指定全屏或窗口化状态。
+    pub fn apply_fullscreen_to_all(&mut self, fullscreen: bool) {
+        let ids = self.active_display_ids();
+        for display_id in ids {
+            let current = self.telemetry(display_id).is_some_and(|t| t.fullscreen);
+            if current != fullscreen {
+                self.toggle_fullscreen_mut(display_id);
+            }
         }
     }
 
@@ -4937,13 +4958,15 @@ impl SatelliteWindowManager {
     /// Returns whether `display_id`'s mailbox can present `frame_generation` in tests.
     #[cfg(all(test, windows))]
     pub(crate) fn test_frame_can_present(&self, display_id: u32, frame_generation: u64) -> bool {
-        self.inner.test_frame_can_present(display_id, frame_generation)
+        self.inner
+            .test_frame_can_present(display_id, frame_generation)
     }
 
     /// Applies queued rebinds and returns whether `frame_generation` may present in tests.
     #[cfg(all(test, windows))]
     pub(crate) fn test_frame_may_present(&self, display_id: u32, frame_generation: u64) -> bool {
-        self.inner.test_frame_may_present(display_id, frame_generation)
+        self.inner
+            .test_frame_may_present(display_id, frame_generation)
     }
 
     /// Applies queued generation commands for a headless test window.
@@ -5320,7 +5343,8 @@ impl SatelliteWindowManager {
         }
         #[cfg(not(windows))]
         {
-            self.inner.set_window_fullscreen_state(display_id, fullscreen);
+            self.inner
+                .set_window_fullscreen_state(display_id, fullscreen);
         }
     }
 
@@ -5503,7 +5527,8 @@ mod tests {
                 {
                     self.windows.retain(|(id, _)| *id != display.display_id);
                     self.next_generation += 1;
-                    self.windows.push((display.display_id, self.next_generation));
+                    self.windows
+                        .push((display.display_id, self.next_generation));
                     return Ok(WindowUpdate::Created);
                 }
                 Ok(WindowUpdate::Reused)
@@ -5565,8 +5590,7 @@ mod tests {
             fail_on: Some(20),
             closed: Vec::new(),
         };
-        let err =
-            sync_topology_windows(&mut backend, &displays[..2], &requested[..2]).unwrap_err();
+        let err = sync_topology_windows(&mut backend, &displays[..2], &requested[..2]).unwrap_err();
         assert_eq!(err, "display 20 failed");
         assert!(backend.windows.is_empty());
         assert_eq!(backend.closed, vec![10]);
@@ -5601,10 +5625,8 @@ mod tests {
                 if self.fail_on == Some(display.display_id) {
                     return Err(format!("display {} failed", display.display_id));
                 }
-                if let Some(&(_, previous_binding)) = self
-                    .rebind
-                    .iter()
-                    .find(|(id, _)| *id == display.display_id)
+                if let Some(&(_, previous_binding)) =
+                    self.rebind.iter().find(|(id, _)| *id == display.display_id)
                 {
                     self.next_generation += 1;
                     let generation = self.next_generation;
@@ -5621,7 +5643,8 @@ mod tests {
                 }
                 if !self.windows.iter().any(|(id, _)| *id == display.display_id) {
                     self.next_generation += 1;
-                    self.windows.push((display.display_id, self.next_generation));
+                    self.windows
+                        .push((display.display_id, self.next_generation));
                     return Ok(WindowUpdate::Created);
                 }
                 Ok(WindowUpdate::Reused)
@@ -5716,10 +5739,8 @@ mod tests {
                 if self.fail_on == Some(display.display_id) {
                     return Err(format!("display {} failed", display.display_id));
                 }
-                if let Some(&(_, previous_binding)) = self
-                    .rebind
-                    .iter()
-                    .find(|(id, _)| *id == display.display_id)
+                if let Some(&(_, previous_binding)) =
+                    self.rebind.iter().find(|(id, _)| *id == display.display_id)
                 {
                     self.rebound_calls.push(display.display_id);
                     self.next_generation += 1;
@@ -5858,7 +5879,10 @@ mod tests {
         };
         let join = guard.disarm();
         drop(guard);
-        assert!(!stop.load(Ordering::Acquire), "disarmed guard must not cancel a live window");
+        assert!(
+            !stop.load(Ordering::Acquire),
+            "disarmed guard must not cancel a live window"
+        );
         stop.store(true, Ordering::Release);
         join.join().expect("thread exits after explicit stop");
     }
@@ -5906,9 +5930,15 @@ mod tests {
         );
         assert!(pending_before, "stuck thread must be handed to the reaper");
         assert!(unreaped_before >= 1, "reaper must track the stuck thread");
-        assert!(!can_spawn_before, "same display cannot respawn while pending");
+        assert!(
+            !can_spawn_before,
+            "same display cannot respawn while pending"
+        );
         assert!(!pending_after, "reaper joins the thread once it exits");
-        assert!(can_spawn_after, "display can respawn after the thread is reaped");
+        assert!(
+            can_spawn_after,
+            "display can respawn after the thread is reaped"
+        );
     }
 
     #[test]
@@ -5965,15 +5995,14 @@ mod tests {
 
     #[test]
     fn existing_satellite_window_is_reused_only_while_alive_on_the_same_monitor_placement() {
-        let placement = |device_id: u64, left: i32, top: i32, width: u32, height: u32| {
-            MonitorPlacement {
+        let placement =
+            |device_id: u64, left: i32, top: i32, width: u32, height: u32| MonitorPlacement {
                 device_id,
                 left,
                 top,
                 width,
                 height,
-            }
-        };
+            };
         let primary = placement(1, 0, 0, 1920, 1080);
         let secondary = placement(2, 1920, 0, 2560, 1440);
         assert!(should_reuse_window(false, primary, primary));
@@ -5996,9 +6025,7 @@ mod tests {
 
     #[test]
     fn plan_satellite_monitors_binds_report_geometry_to_monitor_identity_and_falls_back() {
-        use prismadesk_proto::{
-            ClientMonitorSpec, DisplayMappingEntry, DisplayMappingStatus,
-        };
+        use prismadesk_proto::{ClientMonitorSpec, DisplayMappingEntry, DisplayMappingStatus};
 
         let descriptor = |display_id: u32| DisplayDescriptor {
             display_id,
@@ -6038,8 +6065,8 @@ mod tests {
         );
         // A report binds each applied display to the monitor with matching geometry while
         // preserving the matched monitor identity (device id) for later reuse checks.
-        let spec = |display_index: u32, desktop_x: i32, width: u32, height: u32| {
-            ClientMonitorSpec {
+        let spec =
+            |display_index: u32, desktop_x: i32, width: u32, height: u32| ClientMonitorSpec {
                 display_index,
                 desktop_x,
                 desktop_y: 0,
@@ -6048,8 +6075,7 @@ mod tests {
                 refresh_hz: 60,
                 dpi_scale_percent: 100,
                 is_primary: display_index == 0,
-            }
-        };
+            };
         let report = DisplayMappingReport {
             request_id: 17,
             entries: vec![
@@ -6190,13 +6216,9 @@ mod tests {
 
         // A reused window whose track id or decoder generation changed is treated as replaced.
         let existing = vec![(10, m0.placement(), false, (1u16, 7u64))];
-        assert!(windows_invalidated_by_sync(
-            &existing,
-            &displays[..1],
-            &[m0],
-            |_| (1, 7)
-        )
-        .is_empty());
+        assert!(
+            windows_invalidated_by_sync(&existing, &displays[..1], &[m0], |_| (1, 7)).is_empty()
+        );
         assert_eq!(
             windows_invalidated_by_sync(&existing, &displays[..1], &[m0], |_| (2, 7)),
             vec![10],
@@ -6495,7 +6517,9 @@ mod tests {
             Some(rebound_generation),
             "the requested generation closes the input gate before the window thread applies Rebind"
         );
-        let applied = mgr.telemetry(10).expect("telemetry before rebind is applied");
+        let applied = mgr
+            .telemetry(10)
+            .expect("telemetry before rebind is applied");
         assert_eq!(
             (applied.generation, applied.frames_presented),
             (1, 1),
@@ -6505,10 +6529,7 @@ mod tests {
         // The new sink may enqueue while Rebind is queued; the command must not clear this frame.
         let new_sink = mgr.make_frame_sink(10).expect("new sink");
         new_sink(view(2));
-        assert_eq!(
-            mgr.test_latest_frame(10),
-            Some((rebound_generation, 2, 5))
-        );
+        assert_eq!(mgr.test_latest_frame(10), Some((rebound_generation, 2, 5)));
         old_sink(view(1));
         assert_eq!(mgr.test_latest_frame(10), Some((rebound_generation, 2, 5)));
 
@@ -6524,10 +6545,7 @@ mod tests {
         assert_eq!(rotated.generation, rebound_generation);
         assert_eq!(rotated.frames_presented, 0);
         assert_eq!(rotated.last_capture_pts_us, 0);
-        assert_eq!(
-            mgr.test_latest_frame(10),
-            Some((rebound_generation, 2, 5))
-        );
+        assert_eq!(mgr.test_latest_frame(10), Some((rebound_generation, 2, 5)));
         assert!(!mgr.test_frame_can_present(10, 1));
         assert!(mgr.test_frame_may_present(10, rebound_generation));
     }
@@ -6838,7 +6856,8 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn live_satellite_window_creates_flip_discard_swapchain_presents_4k_frame_and_tears_down_cleanly() {
+    fn live_satellite_window_creates_flip_discard_swapchain_presents_4k_frame_and_tears_down_cleanly()
+     {
         let (tx, _rx) = mpsc::channel();
         let mut mgr = SatelliteWindowManager::new(tx);
         // Keep test window hidden/non-intrusive while still creating a real Win32 HWND + real
@@ -6846,7 +6865,11 @@ mod tests {
         mgr.set_show_windows(false);
 
         let monitors = SatelliteWindowManager::enumerate_local_monitors();
-        println!("enumerated {} local physical monitor(s): {:?}", monitors.len(), monitors);
+        println!(
+            "enumerated {} local physical monitor(s): {:?}",
+            monitors.len(),
+            monitors
+        );
 
         let spec = SatelliteDisplaySpec {
             display_id: 2,
@@ -6996,7 +7019,10 @@ mod tests {
             3024,
             0,
         );
-        assert_eq!((center.left, center.top, center.width(), center.height()), (0, 0, 3024, 1964));
+        assert_eq!(
+            (center.left, center.top, center.width(), center.height()),
+            (0, 0, 3024, 1964)
+        );
         assert_eq!(center.os_monitor_index, Some(0));
         assert_eq!(right.left, 3024);
         assert_eq!(right.os_monitor_index, Some(2));
@@ -7069,9 +7095,18 @@ mod tests {
             ],
         };
         let planned = plan_satellite_monitors(&displays, &monitors, Some(&report));
-        assert_eq!(planned[0].device_id, 3, "display 100 maps to right 4K monitor");
-        assert_eq!(planned[1].device_id, 2, "display 101 maps to left negative monitor");
-        assert_eq!(planned[2].device_id, 1, "display 0 maps to center Retina monitor");
+        assert_eq!(
+            planned[0].device_id, 3,
+            "display 100 maps to right 4K monitor"
+        );
+        assert_eq!(
+            planned[1].device_id, 2,
+            "display 101 maps to left negative monitor"
+        );
+        assert_eq!(
+            planned[2].device_id, 1,
+            "display 0 maps to center Retina monitor"
+        );
     }
 
     #[test]
@@ -7151,7 +7186,9 @@ mod tests {
         mgr.toggle_fullscreen(0);
         assert_eq!(
             mgr.take_pending_fullscreen_action(0),
-            Some(viewport_backend::ViewportFullscreenAction::EnterOnMonitor(Some(0)))
+            Some(viewport_backend::ViewportFullscreenAction::EnterOnMonitor(
+                Some(0)
+            ))
         );
         assert_eq!(mgr.take_pending_fullscreen_action(0), None);
         assert!(mgr.telemetry(0).unwrap().fullscreen);
