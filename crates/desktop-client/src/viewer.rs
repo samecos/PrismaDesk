@@ -47,6 +47,8 @@ use crate::config::AppConfig;
 use crate::decode::{
     DecodeGate, Decoder, FrameSlot, KeyframeCallback, decode_capabilities_for_host,
 };
+use crate::display_profile::DisplayProfile;
+use crate::local_displays::{LocalDisplay, enumerate_local_displays};
 use crate::satellite_win::LocalMonitorRect;
 use crate::ui::display_switch::DisplaySubscription;
 
@@ -56,41 +58,14 @@ const AUTH_WAIT: Duration = Duration::from_secs(10);
 /// per-display report was requested (the legacy command path).
 static NEXT_DISPLAY_MAPPING_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Enumerates every real local monitor and submits the complete target topology to one host.
-///
-/// Returns `(request_id, display_count)`. When the host supports display reconciliation
-/// (`session.supports_display_reconciliation()`), sends `ReconcileClientDisplays` with a fresh
-/// request ID and returns it. Older hosts receive the legacy `MatchClientDisplays` command and
-/// `request_id` is `0` because no per-display report will follow. Both commands set
-/// `restore_on_disconnect`.
-///
-/// # Errors
-/// Returns a message when local display enumeration fails or the command cannot be sent.
-pub fn reconcile_local_displays(session: &ClientSession) -> Result<(u64, usize), String> {
-    let displays = crate::local_displays::enumerate_local_displays()?
-        .into_iter()
-        .map(|display| ClientMonitorSpec {
-            display_index: display.display_index,
-            desktop_x: display.desktop_x,
-            desktop_y: display.desktop_y,
-            width: display.width,
-            height: display.height,
-            refresh_hz: display.refresh_hz,
-            dpi_scale_percent: display.dpi_scale_percent,
-            is_primary: display.is_primary,
-        })
-        .collect::<Vec<_>>();
-    let count = displays.len();
-    if session.supports_display_reconciliation() {
-        let request_id = NEXT_DISPLAY_MAPPING_REQUEST_ID.fetch_add(1, Ordering::Relaxed);
-        session
-            .send_virtual_display(VirtualDisplayCommand::ReconcileClientDisplays {
-                request_id,
-                displays,
-                restore_on_disconnect: true,
-            })
-            .map_err(|err| err.to_string())?;
-        Ok((request_id, count))
+/// Both protocol generations must receive the same complete set of requested modes.
+fn display_command(request_id: u64, displays: Vec<ClientMonitorSpec>) -> VirtualDisplayCommand {
+    if request_id != 0 {
+        VirtualDisplayCommand::ReconcileClientDisplays {
+            request_id,
+            displays,
+            restore_on_disconnect: true,
+        }
     } else {
         // Older hosts cannot decode the new variant. Preserve every monitor's mode, but use the
         // legacy command and acknowledge that it has no per-display result report or layout fields.
@@ -104,13 +79,10 @@ pub fn reconcile_local_displays(session: &ClientSession) -> Result<(u64, usize),
                 dpi_scale_percent: display.dpi_scale_percent,
             })
             .collect();
-        session
-            .send_virtual_display(VirtualDisplayCommand::MatchClientDisplays {
-                specs,
-                restore_on_disconnect: true,
-            })
-            .map_err(|err| err.to_string())?;
-        Ok((0, count))
+        VirtualDisplayCommand::MatchClientDisplays {
+            specs,
+            restore_on_disconnect: true,
+        }
     }
 }
 
@@ -972,6 +944,21 @@ pub fn route_for(cfg: &AppConfig, target: &str) -> Result<Route, String> {
 }
 
 impl Route {
+    /// Discovered and saved peers share their device ID. A raw LAN address has no known ID.
+    pub fn display_profile_key(&self) -> String {
+        match self {
+            Route::Lan {
+                host_device_id,
+                addr,
+                ..
+            } if host_device_id == "lan-host" => {
+                format!("lan:{addr}")
+            }
+            Route::Lan { host_device_id, .. } => host_device_id.clone(),
+            Route::Cluster { device_id, .. } => device_id.clone(),
+        }
+    }
+
     /// Returns a short human-readable route label (Chinese) for display in the UI.
     ///
     /// LAN routes show the peer address; cluster routes show the signaling endpoint and device id.
@@ -1115,6 +1102,9 @@ struct DisplayStateTracker {
     last_report_request_id: Option<u64>,
     /// Display state snapshot the most recent mapping report receipt is valid for.
     bound_report: Option<MappingReportBinding>,
+    /// The host sees the requested resolution, but satellite windows need the original rectangles.
+    pending_layout: Option<(u64, Vec<LocalDisplay>)>,
+    bound_layout: Vec<LocalDisplay>,
 }
 
 impl DisplayStateTracker {
@@ -1148,7 +1138,16 @@ impl DisplayStateTracker {
         let mut mapping_receipt_changed = false;
         if let Some(report) = report
             && self.last_report_request_id != Some(report.request_id)
+            && self
+                .pending_layout
+                .as_ref()
+                .is_none_or(|(id, _)| *id == report.request_id)
         {
+            self.bound_layout = self
+                .pending_layout
+                .take()
+                .map(|(_, layout)| layout)
+                .unwrap_or_default();
             self.last_report_request_id = Some(report.request_id);
             self.bound_report = Some(MappingReportBinding {
                 request_id: report.request_id,
@@ -1175,6 +1174,23 @@ impl DisplayStateTracker {
                 && binding.remote_fingerprint == self.remote_fingerprint
                 && binding.local_fingerprint == self.local_fingerprint
         })
+    }
+
+    /// Adjust a private copy for window placement. Preserve the original report for the UI.
+    fn for_satellites(&self, mut report: DisplayMappingReport) -> Option<DisplayMappingReport> {
+        if !self.report_is_valid(report.request_id) {
+            return None;
+        }
+        for entry in &mut report.entries {
+            if let Some(local) = self.bound_layout.get(entry.display_index as usize) {
+                let rect = &mut entry.requested;
+                rect.desktop_x = local.desktop_x;
+                rect.desktop_y = local.desktop_y;
+                rect.width = local.width;
+                rect.height = local.height;
+            }
+        }
+        Some(report)
     }
 }
 
@@ -1273,6 +1289,43 @@ fn local_monitors_fingerprint(monitors: &[LocalMonitorRect]) -> Option<u64> {
 }
 
 impl ViewerSession {
+    pub fn display_profile_key(&self) -> String {
+        self.retry_request.route.display_profile_key()
+    }
+
+    /// Return the exact local snapshot submitted, so an open editor follows hotplug changes.
+    /// A zero request ID indicates a legacy host without receipts.
+    pub fn reconcile_local_displays(
+        &self,
+        profile: &DisplayProfile,
+    ) -> Result<(u64, Vec<LocalDisplay>), String> {
+        let local = enumerate_local_displays()?;
+        let id = if self.session.supports_display_reconciliation() {
+            NEXT_DISPLAY_MAPPING_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+        } else {
+            0
+        };
+        self.session
+            .send_virtual_display(display_command(id, profile.specs(&local)))
+            .map_err(|err| err.to_string())?;
+        if id != 0 {
+            self.display_state.lock().pending_layout = Some((id, local.clone()));
+        }
+        Ok((id, local))
+    }
+
+    pub fn satellite_mapping_report(&self) -> Option<DisplayMappingReport> {
+        let report = self.session.display_mapping_report()?;
+        self.display_state.lock().for_satellites(report)
+    }
+
+    /// Match receipts to the outputs visible in the editor, even after a change in numbering.
+    pub fn projection_report(&self, screens: &[LocalDisplay]) -> Option<DisplayMappingReport> {
+        let report = self.active_display_mapping_report()?;
+        let tracker = self.display_state.lock();
+        (tracker.bound_layout == screens).then_some(report)
+    }
+
     /// Clones the last route for a reconnect; a successful retry creates a fresh session.
     pub fn retry_request(&self) -> ConnectRequest {
         self.retry_request.clone()
@@ -1461,12 +1514,12 @@ pub fn capabilities(max_fps: u16, has_ffmpeg: bool) -> ClientCodecCapabilitiesSp
 /// user-facing error. On success it attaches the keyframe requester, applies
 /// `cfg.clipboard_policy`, sends an initial 48kHz stereo lossless PCM `AudioConfig`, and then
 /// selects the primary display (when `multi_screen_all_at_once` is off), reconciles local displays
-/// (when `match_client_resolution` is on), or requests all displays.
+/// (when the device's effective profile enables automatic matching), or requests all displays.
 ///
 /// # Errors
 /// Returns a user-facing message when the session cannot be established, authentication is
 /// rejected, the wait times out, or local display enumeration fails while
-/// `match_client_resolution` is enabled.
+/// automatic display matching is enabled.
 pub async fn connect(
     cfg: &AppConfig,
     identity: &DeviceIdentity,
@@ -1675,8 +1728,9 @@ pub(crate) async fn connect_with_recovery(
 
     // Submit topology before any legacy all-output request. Once reconciliation is enabled the
     // host owns the selected subset; a following SwitchViewMode(all) would otherwise undo it.
-    if cfg.match_client_resolution {
-        if let Err(err) = reconcile_local_displays(&viewer_session.session) {
+    let profile = cfg.display_profile(&viewer_session.display_profile_key());
+    if profile.auto_match {
+        if let Err(err) = viewer_session.reconcile_local_displays(&profile) {
             viewer_session.session.disconnect();
             return Err(format!("无法枚举并提交本机真实显示器拓扑：{err}"));
         }
@@ -1860,6 +1914,114 @@ mod tests {
     use prismadesk_proto::{
         AudioCaptureScope, AudioCodec, ClientMonitorSpec, DisplayDescriptor, DisplayMappingEntry,
     };
+
+    #[test]
+    fn display_profile_key_shares_known_device_ids_and_separates_raw_lan_addresses() {
+        let mut cfg = AppConfig::default();
+        cfg.server.signaling = "127.0.0.1:21116".into();
+        let known = Route::Lan {
+            addr: "127.0.0.1:21121".parse().unwrap(),
+            host_device_id: "office".into(),
+            host_pubkey_x25519: None,
+        };
+        let cluster = route_for(&cfg, "office").unwrap();
+        assert_eq!(known.display_profile_key(), "office");
+        assert_eq!(cluster.display_profile_key(), known.display_profile_key());
+        for addr in ["lan:127.0.0.1:21121", "lan:127.0.0.1:21122"] {
+            assert_eq!(route_for(&cfg, addr).unwrap().display_profile_key(), addr);
+        }
+    }
+
+    fn custom_display_request() -> (Vec<LocalDisplay>, Vec<ClientMonitorSpec>) {
+        let primary = LocalDisplay {
+            device_key: "main".into(),
+            display_index: 0,
+            desktop_x: 0,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            is_primary: true,
+        };
+        let left = LocalDisplay {
+            device_key: "left".into(),
+            display_index: 1,
+            desktop_x: -1920,
+            is_primary: false,
+            ..primary.clone()
+        };
+        let local = vec![primary, left];
+        let mut profile = DisplayProfile::default();
+        profile.monitors.insert(
+            "left".into(),
+            crate::display_profile::MonitorMode {
+                refresh_hz: Some(144),
+                resolution: Some([2560, 1440]),
+                dpi_scale_percent: Some(125),
+            },
+        );
+        let specs = profile.specs(&local);
+        (local, specs)
+    }
+
+    #[test]
+    fn display_command_preserves_each_mode_and_restores_on_both_protocols() {
+        let (_, displays) = custom_display_request();
+        let legacy = display_command(0, displays.clone());
+        assert_eq!(
+            display_command(7, displays.clone()),
+            VirtualDisplayCommand::ReconcileClientDisplays {
+                request_id: 7,
+                displays,
+                restore_on_disconnect: true,
+            }
+        );
+        let VirtualDisplayCommand::MatchClientDisplays {
+            specs,
+            restore_on_disconnect: true,
+        } = legacy
+        else {
+            panic!("expected a legacy request with automatic restoration");
+        };
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].refresh_hz, 60);
+        assert_eq!(
+            specs[1],
+            prismadesk_proto::ClientDisplaySpec {
+                display_index: 1,
+                width: 2560,
+                height: 1440,
+                refresh_hz: 144,
+                dpi_scale_percent: 125,
+            }
+        );
+    }
+
+    #[test]
+    fn pending_display_request_ignores_old_receipts_and_restores_only_satellite_geometry() {
+        let (local, specs) = custom_display_request();
+        let mut tracker = DisplayStateTracker {
+            pending_layout: Some((8, local)),
+            ..Default::default()
+        };
+        let stale = DisplayMappingReport::failed(7, &specs, "late reply");
+        let delta = tracker.observe(None, &[], Some(&stale));
+        assert!(!delta.mapping_receipt_changed);
+        assert!(tracker.for_satellites(stale).is_none());
+
+        let mut report = DisplayMappingReport::failed(8, &specs, "mode unavailable");
+        report.entries.reverse();
+        let delta = tracker.observe(None, &[], Some(&report));
+        assert!(delta.mapping_receipt_changed);
+        let projected = tracker.for_satellites(report.clone()).unwrap();
+        let left = &projected.entries[0].requested;
+        assert_eq!((left.desktop_x, left.desktop_y), (-1920, 0));
+        assert_eq!((left.width, left.height), (1920, 1080));
+        assert_eq!((left.refresh_hz, left.dpi_scale_percent), (144, 125));
+        assert_eq!(report.entries[0].requested, specs[1]);
+        assert_eq!(report.entries[0].requested.desktop_x, -2560);
+    }
 
     #[test]
     fn mapping_report_selects_only_successful_unique_outputs_in_client_order() {

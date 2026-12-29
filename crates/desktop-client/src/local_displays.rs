@@ -18,6 +18,8 @@
 /// `display_index` is contiguous from zero in primary-first spatial order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalDisplay {
+    /// Local OS output identity for saved modes. Never sent to the host.
+    pub device_key: String,
     /// Zero-based contiguous index assigned after primary-first spatial ordering.
     pub display_index: u32,
     /// Left edge in desktop virtual-screen pixel coordinates; may be negative.
@@ -533,6 +535,7 @@ mod imp {
         // origins for displays above or left of the primary display.
         let position = unsafe { mode.Anonymous1.Anonymous2.dmPosition };
         Ok(LocalDisplay {
+            device_key: device_name,
             display_index: 0,
             desktop_x: position.x,
             desktop_y: position.y,
@@ -679,16 +682,19 @@ mod imp {
         let displays = queried
             .into_iter()
             .zip(pixel_positions)
-            .map(|((bounds, refresh_hz, dpi_scale_percent), (desktop_x, desktop_y))| LocalDisplay {
-                display_index: 0,
-                desktop_x,
-                desktop_y,
-                width: bounds.pixel_width,
-                height: bounds.pixel_height,
-                refresh_hz,
-                dpi_scale_percent,
-                is_primary: bounds.is_primary,
-            })
+            .map(
+                |((bounds, refresh_hz, dpi_scale_percent), (desktop_x, desktop_y))| LocalDisplay {
+                    device_key: format!("cg-{}", bounds.display_id),
+                    display_index: 0,
+                    desktop_x,
+                    desktop_y,
+                    width: bounds.pixel_width,
+                    height: bounds.pixel_height,
+                    refresh_hz,
+                    dpi_scale_percent,
+                    is_primary: bounds.is_primary,
+                },
+            )
             .collect::<Vec<_>>();
         normalize_displays(displays)
     }
@@ -838,6 +844,7 @@ mod tests {
         is_primary: bool,
     ) -> LocalDisplay {
         LocalDisplay {
+            device_key: format!("test-{display_index}"),
             display_index,
             desktop_x,
             desktop_y,

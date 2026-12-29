@@ -37,6 +37,8 @@ mod config;
 mod decode;
 /// Passive/active UDP broadcast LAN discovery on port 21120.
 mod discovery;
+/// Per-monitor modes requested by the controller during display matching.
+mod display_profile;
 /// Embedded host agent used when the desktop client is opted into hosting.
 mod host;
 /// Low-level keyboard hook and operator chord handling.

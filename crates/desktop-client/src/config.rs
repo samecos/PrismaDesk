@@ -45,7 +45,10 @@
 //! the secret or ciphertext. Non-Windows targets have no DPAPI and keep the existing plaintext
 //! JSON format in both directions; a `dpapi:v1:` value is not interpreted there.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
+
+use crate::display_profile::{DisplayProfile, MonitorMode};
 
 use prismadesk_net::DeviceIdentity;
 use prismadesk_proto::{
@@ -346,6 +349,10 @@ pub struct AppConfig {
     pub audio_enabled: bool,
     /// Ask the host to match the local monitor layout on connection. Otherwise keep its layout.
     pub match_client_resolution: bool,
+    /// Default overrides keyed by local OS output, independent of its position in the layout.
+    pub display_modes: BTreeMap<String, MonitorMode>,
+    /// A device without an entry inherits both the default modes and automatic matching policy.
+    pub device_display_profiles: BTreeMap<String, DisplayProfile>,
     /// Stream and render all remote monitors simultaneously in the Multi-Screen Wall by default.
     pub multi_screen_all_at_once: bool,
     /// Automatically open per-monitor satellite windows when both local and remote sides have
@@ -391,6 +398,8 @@ impl Default for AppConfig {
             clipboard_policy: ClipboardPolicy::Bidirectional,
             audio_enabled: true,
             match_client_resolution: false,
+            display_modes: BTreeMap::new(),
+            device_display_profiles: BTreeMap::new(),
             multi_screen_all_at_once: true,
             auto_open_multi_screen_windows: true,
             projection_display_mode: ProjectionDisplayMode::default(),
@@ -404,6 +413,21 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Keep the original automatic matching setting compatible with existing installations.
+    pub fn default_display_profile(&self) -> DisplayProfile {
+        DisplayProfile {
+            auto_match: self.match_client_resolution,
+            monitors: self.display_modes.clone(),
+        }
+    }
+
+    pub fn display_profile(&self, device: &str) -> DisplayProfile {
+        self.device_display_profiles
+            .get(device)
+            .cloned()
+            .unwrap_or_else(|| self.default_display_profile())
+    }
+
     /// Returns the device identity derived from `identity_secret`.
     ///
     /// Falls back to a freshly generated ephemeral [`DeviceIdentity`] when `identity_secret`
@@ -560,6 +584,12 @@ pub fn load_or_create_at(override_path: Option<&std::path::Path>) -> (AppConfig,
                     cfg.identity_secret = hex_encode(&rand::random::<[u8; 32]>());
                 }
                 cfg.max_fps = cfg.max_fps.clamp(MIN_SUPPORTED_FPS, MAX_SUPPORTED_FPS);
+                let mut defaults = cfg.default_display_profile();
+                defaults.normalize();
+                cfg.display_modes = defaults.monitors;
+                for profile in cfg.device_display_profiles.values_mut() {
+                    profile.normalize();
+                }
                 cfg.max_bitrate_kbps = cfg
                     .max_bitrate_kbps
                     .clamp(MIN_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_BITRATE_KBPS);
@@ -1594,6 +1624,64 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn display_profile_inherits_legacy_matching_until_overridden_for_one_device() {
+        let mut cfg: AppConfig =
+            serde_json::from_str(r#"{"match_client_resolution":true}"#).unwrap();
+        let mut defaults = DisplayProfile {
+            auto_match: true,
+            ..Default::default()
+        };
+        assert_eq!(cfg.display_profile("office"), defaults);
+        cfg.device_display_profiles
+            .insert("office".into(), DisplayProfile::default());
+        cfg.display_modes
+            .entry("panel".into())
+            .or_default()
+            .refresh_hz = Some(144);
+        defaults.monitors = cfg.display_modes.clone();
+        assert_eq!(cfg.display_profile("home"), defaults);
+        assert_eq!(cfg.display_profile("office"), DisplayProfile::default());
+        cfg.device_display_profiles.remove("office");
+        assert_eq!(cfg.display_profile("office"), defaults);
+    }
+
+    #[test]
+    fn display_profiles_roundtrip_and_drop_invalid_overrides_on_load() {
+        let dir = unique_temp_config_dir("display-profiles");
+        let path = dir.join("client.json");
+        let mut cfg = AppConfig::default();
+        let mut mode = MonitorMode {
+            resolution: Some([2560, 1440]),
+            refresh_hz: Some(120),
+            dpi_scale_percent: Some(150),
+        };
+        cfg.display_modes.insert("panel".into(), mode);
+        cfg.display_modes
+            .insert("empty".into(), MonitorMode::default());
+        mode.refresh_hz = Some(75);
+        mode.dpi_scale_percent = Some(50);
+        cfg.device_display_profiles.insert(
+            "office".into(),
+            DisplayProfile {
+                auto_match: true,
+                monitors: BTreeMap::from([("panel".into(), mode)]),
+            },
+        );
+        save(&cfg, &path).unwrap();
+        let (loaded, _) = load_or_create_at(Some(&path));
+        std::fs::remove_dir_all(dir).unwrap();
+        cfg.display_modes.remove("empty");
+        assert_eq!(
+            loaded.default_display_profile(),
+            cfg.default_display_profile()
+        );
+        let office = loaded.display_profile("office");
+        assert!(office.auto_match);
+        mode.dpi_scale_percent = None;
+        assert_eq!(office.monitors["panel"], mode);
     }
 
     #[test]

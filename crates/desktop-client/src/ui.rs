@@ -28,6 +28,7 @@ use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod projection;
 mod quality;
 
 use parking_lot::Mutex;
@@ -1679,6 +1680,8 @@ pub struct DesktopApp {
     cfg_path: PathBuf,
     /// Editable copy shown on the settings page.
     draft: AppConfig,
+    /// Local-only projection controls, also accessible from the immersive toolbar.
+    projection_editor: Option<projection::Editor>,
     /// Local device identity (X25519 key pair) shared with the background connect task.
     identity: DeviceIdentity,
     /// Multi-threaded tokio runtime hosting the background connection worker.
@@ -1843,6 +1846,7 @@ impl DesktopApp {
 
         let mut app = Self {
             draft: cfg.clone(),
+            projection_editor: None,
             cfg,
             cfg_path,
             identity,
@@ -2830,6 +2834,9 @@ impl DesktopApp {
     /// and remote device controls) resolves through this route, so a focused satellite whose
     /// current binding has not presented a frame blocks new input even in broadcast mode.
     fn target_route(&self) -> InputRoute {
+        if self.projection_editor.is_some() {
+            return InputRoute::Paused;
+        }
         self.input_targets.resolve_with_ready(
             self.broadcast_input,
             |session, display_id| self.satellite_stream_ready(session, display_id),
@@ -3306,8 +3313,7 @@ impl DesktopApp {
         let _ = (old_route, old_focus);
     }
 
-    /// Sends this machine's display topology to the active session (or all sessions in
-    /// Broadcast Mode) via `viewer::reconcile_local_displays`.
+    /// Match the active session or, in broadcast mode, each host with its own saved profile.
     ///
     /// Reports submitted sessions, legacy-protocol sessions (zero request id returned) and any
     /// per-session failures as notices.
@@ -3315,24 +3321,22 @@ impl DesktopApp {
         let mut submitted = 0usize;
         let mut legacy = 0usize;
         let mut errors = Vec::new();
-        if self.broadcast_input {
-            for viewer in &self.sessions {
-                match viewer::reconcile_local_displays(&viewer.remote.session) {
-                    Ok((0, _)) => legacy += 1,
-                    Ok(_) => submitted += 1,
-                    Err(err) => errors.push(format!("{}：{err}", viewer.label)),
-                }
+        for (idx, viewer) in self.sessions.iter().enumerate() {
+            if !self.broadcast_input && idx != self.active_session_idx {
+                continue;
             }
-        } else if let Some(viewer) = self.sessions.get(self.active_session_idx) {
-            match viewer::reconcile_local_displays(&viewer.remote.session) {
-                Ok((0, _)) => legacy = 1,
-                Ok(_) => submitted = 1,
-                Err(err) => errors.push(err),
+            let profile = self
+                .cfg
+                .display_profile(&viewer.remote.display_profile_key());
+            match viewer.remote.reconcile_local_displays(&profile) {
+                Ok((0, _)) => legacy += 1,
+                Ok(_) => submitted += 1,
+                Err(err) => errors.push(format!("{}：{err}", viewer.label)),
             }
         }
         if submitted > 0 {
             self.notify(
-                format!("已向 {submitted} 个会话提交本机完整显示拓扑，等待逐屏回执"),
+                format!("已向 {submitted} 个会话提交投射设置，等待逐屏回执"),
                 false,
             );
         }
@@ -3644,6 +3648,9 @@ impl DesktopApp {
                     lifecycle,
                     event,
                 } => {
+                    if self.projection_editor.is_some() && !is_release_event(&event) {
+                        continue;
+                    }
                     let Ok(display_id) = u32::try_from(surface_id) else {
                         continue;
                     };
@@ -4544,7 +4551,7 @@ impl DesktopApp {
                         "无法连接（未开放直连、未配置服务器）".to_string()
                     };
                     ui.label(format!("{} · {}", peer.addr.ip(), route));
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         let enabled = !busy
                             && (peer.direct_addr().is_some()
                                 || peer.beacon.signaling.is_some()
@@ -4560,6 +4567,11 @@ impl DesktopApp {
                         {
                             self.connect_to_lan_peer(peer);
                         }
+                        self.device_projection_button(
+                            ui,
+                            &peer.beacon.device_id,
+                            &peer.beacon.device_name,
+                        );
                         if peer.beacon.has_password {
                             ui.colored_label(egui::Color32::GRAY, "需要密码");
                         }
@@ -4601,7 +4613,7 @@ impl DesktopApp {
                 self.cfg.manual_peers.iter().cloned().enumerate().collect();
             for (index, peer) in manual {
                 cols[0].group(|ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.strong(if peer.name.trim().is_empty() {
                             &peer.device_id
                         } else {
@@ -4619,6 +4631,7 @@ impl DesktopApp {
                         if ui.add_enabled(!busy, egui::Button::new("连接")).clicked() {
                             self.connect_to_manual_peer(index);
                         }
+                        self.device_projection_button(ui, &peer.device_id, &peer.name);
                         if ui.button("移除").clicked() {
                             self.cfg.manual_peers.remove(index);
                             self.save_config();
@@ -4809,7 +4822,7 @@ impl DesktopApp {
             cols[1].heading("操作说明");
             cols[1].label("1. 主控机默认处于「严格单向主控」模式，只控制远端受控机，绝不被反控。");
             cols[1].label("2. 受控机可在「设置」或通过 --enable-host 开启受控模式。");
-            cols[1].label("3. 远端屏幕更多时，可用「屏幕墙」或单独选屏。本机屏幕更多时，可点「匹配本机屏幕」请求扩展远端桌面。");
+            cols[1].label("3. 在「投射设置」中逐屏选择刷新率、分辨率和缩放。开启自动匹配，或在会话中点「匹配本机屏幕」应用。");
             cols[1].label("4. 开启「⚡ Simultaneous Broadcast」(Ctrl+Alt+Shift+B) 可同时向多台主机同步广播输入；按 Ctrl+Alt+Shift+Esc 安全释放全部修饰键并退出捕获。");
             cols[1].label("5. 远程会话中点击「⛶ 全屏」或按 Ctrl+Alt+Shift+F 切换真·全屏（裸 F11 继续转发给远端）；全屏沉浸时顶部固定栏全部隐藏，将鼠标移至屏幕顶部中央边缘悬停约 180ms 可唤出半透明悬浮胶囊栏（支持图钉固定、静音、隐私模式、Ctrl+Alt+Del、断开与退出全屏）。");
         });
@@ -4825,6 +4838,20 @@ impl DesktopApp {
     /// controller-only mode and hosting mode using `enforce_controller_only` / `enable_hosting`.
     fn settings_page(&mut self, ui: &mut egui::Ui) {
         ui.heading("设置");
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("默认投射设置");
+                if ui.button("逐屏设置刷新率、分辨率和缩放").clicked() {
+                    self.projection_editor = Some(projection::Editor::defaults(&self.draft));
+                }
+                ui.checkbox(
+                    &mut self.draft.match_client_resolution,
+                    "连接时自动匹配本机屏幕",
+                );
+            });
+            ui.small("未单独设置的设备使用此配置。关闭自动匹配后，连接时保留被控端布局。");
+        });
+        ui.add_space(6.0);
         let mut copied_password = false;
         ui.group(|ui| {
             ui.strong("单向控制安全模型（Matrix Asymmetric Role）");
@@ -4943,11 +4970,6 @@ impl DesktopApp {
                 &mut self.draft.audio_enabled,
                 "连接时默认开启远端低延迟音频同步",
             );
-            ui.checkbox(
-                &mut self.draft.match_client_resolution,
-                "连接时自动请求远端匹配本机屏幕",
-            )
-            .on_hover_text("按本机每块屏幕的分辨率、刷新率、缩放和位置请求调整远端桌面。关闭后默认保留远端布局。");
             ui.horizontal(|ui| {
                 ui.label("默认剪贴板安全策略");
                 clipboard_policy_combo(
@@ -4992,7 +5014,7 @@ impl DesktopApp {
         });
         ui.add_space(6.0);
         ui.group(|ui| {
-            ui.strong("超清高刷画面（逐屏分辨率与刷新率协商）");
+            ui.strong("视频编码与传输");
             ui.horizontal(|ui| {
                 ui.label("画质档位");
                 egui::ComboBox::from_id_salt("quality")
@@ -5020,7 +5042,7 @@ impl DesktopApp {
                     });
             });
             ui.horizontal(|ui| {
-                ui.label("最高帧率");
+                ui.label("视频帧率上限");
                 ui.add(
                     egui::Slider::new(
                         &mut self.draft.max_fps,
@@ -5065,9 +5087,10 @@ impl DesktopApp {
                         "已拦截：当前处于 Windows 远程桌面 (RDP) 会话，请先断开 RDP 或启用后台受控系统服务",
                         true,
                     );
+                } else if let Err(err) = config::save(&self.draft, &self.cfg_path) {
+                    self.notify(format!("保存配置失败：{err}"), true);
                 } else {
                     self.cfg = self.draft.clone();
-                    self.save_config();
                     self.start_services();
                     if self.cfg.is_hosting_enabled() && self.cfg.is_passwordless() {
                         self.notify("设置已保存并生效：已开启无密码访问", false);
@@ -5293,6 +5316,7 @@ impl DesktopApp {
         let mut toggle_audio = false;
         let mut toggle_privacy = false;
         let mut send_ctrl_alt_del = false;
+        let mut edit_projection = false;
         let mut disconnect = false;
 
         let area = egui::Area::new(egui::Id::unique("immersive_pin_bar"))
@@ -5367,6 +5391,9 @@ impl DesktopApp {
                             {
                                 toggle_privacy = true;
                             }
+                            if ui.button("投射设置").clicked() {
+                                edit_projection = true;
+                            }
                             if ui
                                 .button("Ctrl+Alt+Del")
                                 .on_hover_text("向受控端发送安全注意序列 Ctrl+Alt+Del")
@@ -5386,6 +5413,9 @@ impl DesktopApp {
             });
         self.pin_bar_rect = Some(area.response.rect);
 
+        if edit_projection {
+            self.edit_active_projection();
+        }
         if toggle_pin {
             self.pin_bar.toggle_pin(Instant::now());
         }
@@ -5741,6 +5771,7 @@ impl DesktopApp {
         let mut disconnect_active = false;
         let mut uncapture_active = false;
         let mut request_match_res = false;
+        let mut edit_projection = false;
         let mut request_push_clip = false;
         let mut toggle_satellites = false;
         let mut fire_chord: Option<SystemChord> = None;
@@ -5957,8 +5988,15 @@ impl DesktopApp {
                 }
 
                 if ui
+                    .button("投射设置")
+                    .on_hover_text("为这台设备逐屏设置刷新率、分辨率和缩放，查看实际匹配结果")
+                    .clicked()
+                {
+                    edit_projection = true;
+                }
+                if ui
                     .button("匹配本机屏幕")
-                    .on_hover_text("请求远端按本机各屏的分辨率、刷新率、缩放和位置调整桌面。创建虚拟副屏需要 Windows 受控端安装 PrismaDesk IDD 驱动。")
+                    .on_hover_text("按已保存的投射设置立即匹配。广播模式下对每台设备使用各自的设置。创建虚拟副屏需要 Windows 受控端安装 PrismaDesk IDD 驱动。")
                     .clicked()
                 {
                     request_match_res = true;
@@ -6100,6 +6138,9 @@ impl DesktopApp {
         }
         if request_match_res {
             self.match_client_native_resolution();
+        }
+        if edit_projection {
+            self.edit_active_projection();
         }
         if request_push_clip {
             self.push_local_clipboard_to_targets();
@@ -7064,14 +7105,24 @@ impl eframe::App for DesktopApp {
             egui::CentralPanel::default().show(ui, |ui| {
                 self.top_bar(ui);
                 match self.page {
-                    Page::Devices => self.devices_page(ui),
-                    Page::Settings => self.settings_page(ui),
+                    Page::Devices => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("devices")
+                            .show(ui, |ui| self.devices_page(ui));
+                    }
+                    Page::Settings => {
+                        egui::ScrollArea::vertical()
+                            .id_salt("settings")
+                            .show(ui, |ui| self.settings_page(ui));
+                    }
                     Page::Remote => self.remote_page(ui),
                 }
             });
         }
         if self.rdp_block_dialog.is_some() {
             self.draw_rdp_block_dialog(ui.ctx());
+        } else if self.projection_editor.is_some() {
+            self.draw_projection_editor(ui.ctx());
         }
         self.draw_viewport_satellites(ui.ctx());
         let has_viewport_satellites = self
@@ -7161,7 +7212,10 @@ impl eframe::App for DesktopApp {
             return;
         }
 
-        if self.rdp_block_dialog.is_some() || self.page != Page::Remote || self.sessions.is_empty()
+        if self.rdp_block_dialog.is_some()
+            || self.projection_editor.is_some()
+            || self.page != Page::Remote
+            || self.sessions.is_empty()
         {
             return;
         }
@@ -8892,7 +8946,7 @@ fn sync_satellite_windows_with_preferred(
         .map(<[u32]>::to_vec)
         .unwrap_or_else(|| viewer.remote.preferred_display_ids(&topo));
     let displays = display_switch::ordered_preferred_displays(&topo, &preferred_ids);
-    let mapping_report = viewer.remote.active_display_mapping_report();
+    let mapping_report = viewer.remote.satellite_mapping_report();
     let track_displays = subscribed_track_displays(viewer);
     prune_manually_closed_displays(
         &mut viewer.satellite_closed_displays,

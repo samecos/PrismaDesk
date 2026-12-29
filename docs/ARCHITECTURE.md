@@ -20,7 +20,9 @@
 
 桌面端默认关闭 `match_client_resolution`，**保留受控端布局**。操作端可以在一个窗口里平铺多块远端屏幕，或只显示选中的屏幕。画面按远端坐标排序。操作端将指针在画面内的位置转换为归一化坐标，把事件发往对应的远端 `display_id`。本机显示器编号与远端屏幕编号各自独立。
 
-用户点击**匹配本机屏幕**或开启连接时自动匹配后，[桌面端](../crates/desktop-client/src/viewer.rs)枚举本机活动屏幕。对声明 `DisplayReconcileV1` 的受控端，`ReconcileClientDisplays` 逐屏携带分辨率、刷新率、DPI、主屏标记和相对坐标。旧版协议 `MatchClientDisplays` 只传各屏模式，不包含布局和逐屏回报。
+默认投射设置使用 `match_client_resolution` 和 `display_modes`。操作端按设备号保存自定义配置 `device_display_profiles`，没有设备号的命令行直连按地址和端口区分。设备选择「使用默认设置」会删除单独配置。[逐屏参数](../crates/desktop-client/src/display_profile.rs)按本机的 Windows GDI 输出名称或 macOS 显示器 ID 保存。操作系统重新分配输出标识后，需重新核对设置。
+
+手动或自动匹配时，[桌面端](../crates/desktop-client/src/viewer.rs)重新枚举本机活动屏幕，逐屏应用所选参数并提交完整列表。只改刷新率或缩放时保留原坐标，改分辨率时按原有邻接关系重排。对声明 `DisplayReconcileV1` 的受控端，`ReconcileClientDisplays` 逐屏携带分辨率、刷新率、DPI、主屏标记和相对坐标。操作端按请求编号关联本机原始屏幕位置，确保自定义远端分辨率后仍能正确放置投送窗口。旧版协议 `MatchClientDisplays` 只传各屏模式，不包含布局和逐屏回报。
 
 [Windows 受控端](../crates/host-win/src/display_reconciler.rs)优先复用已有输出，必要时尝试调整模式或借助 [IDD 驱动](../drivers/prismadesk-idd/README.md)添加虚拟屏。物理屏不会因操作端屏幕较少而被移除。支持逐屏协商时，受控端用 `DisplayMappingReport` 报告每块屏幕的**实际映射结果**。布局或缩放未完全匹配时会标记为降级。操作端按可用映射选择画面，并区分屏幕刷新率和实际视频帧率。
 
