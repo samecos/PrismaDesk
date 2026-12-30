@@ -1575,12 +1575,18 @@ enum WorkerEvent {
     },
 }
 
-/// Modal dialog warning the operator to disconnect Windows Remote Desktop (RDP) first.
+/// Modal dialog guiding RDP-to-physical-console handoff authorization or reporting remote RDP
+/// capture rejections.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum RdpBlockDialogKind {
-    /// This machine is inside an active Windows RDP session without `PrismaDeskService` running.
-    LocalHostInRdp,
-    /// The remote host rejected the connection at entry because it is inside a Windows RDP session.
+    /// Hosting is active inside a local Windows RDP session, and the one-shot on-demand console
+    /// handoff helper (`PrismaDeskConsoleHandoff`) has not been authorized yet.
+    LocalHostNeedsHandoffAuth,
+    /// The operator attempted a loopback connection back to this very machine while controlling it
+    /// through an active Windows RDP window (which would kick their own RDP viewer offline).
+    SelfLoopbackInRdp,
+    /// The remote host rejected the connection at entry because it is inside a Windows RDP session
+    /// without console handoff authorized.
     RemoteHostInRdp {
         target_label: String,
         detail: String,
@@ -1592,13 +1598,30 @@ fn is_rdp_session_error(detail: &str) -> bool {
     detail.contains("远程桌面 (RDP)") || detail.contains("SM_REMOTESESSION")
 }
 
-/// Returns whether local in-process hosting must be blocked due to an active RDP session.
-fn should_block_local_rdp_hosting(
+/// Returns whether this machine already has passwordless RDP-to-physical-console handoff
+/// capability ready (either via the zero-daemon on-demand helper or `PrismaDeskService`).
+fn has_rdp_auto_handoff_capability(
+    rdp_handoff_ready: bool,
+    windows_service_running: bool,
+) -> bool {
+    rdp_handoff_ready || windows_service_running
+}
+
+/// Returns whether local in-process hosting in an active RDP session still needs one-time
+/// authorization for the on-demand console handoff helper.
+///
+/// Note: network standby (`HostAgent` + `Discovery`) is **never** blocked by this check; it only
+/// drives the one-time authorization prompt so an incoming authenticated connection can
+/// automatically disconnect RDP and switch to the physical GPU console.
+fn should_prompt_rdp_handoff_auth(
     hosting_enabled: bool,
+    rdp_handoff_ready: bool,
     windows_service_running: bool,
     local_rdp_active: bool,
 ) -> bool {
-    hosting_enabled && !windows_service_running && local_rdp_active
+    hosting_enabled
+        && !has_rdp_auto_handoff_capability(rdp_handoff_ready, windows_service_running)
+        && local_rdp_active
 }
 
 /// Returns whether `route` points back to this machine itself (loopback IP or own `device_id`).
@@ -1769,9 +1792,14 @@ pub struct DesktopApp {
     os_clipboard: prismadesk_host::clipboard_win::WinClipboardManager,
     /// True on Windows when `PrismaDeskService` (Session-0 unattended console host) is active.
     windows_service_running: bool,
+    /// True when the zero-daemon on-demand `PrismaDeskConsoleHandoff` helper is authorized.
+    rdp_handoff_ready: bool,
     /// Latest Windows service running state populated asynchronously off the UI thread.
     #[cfg(windows)]
     windows_service_running_atomic: Arc<AtomicBool>,
+    /// Latest on-demand console handoff readiness populated asynchronously off the UI thread.
+    #[cfg(windows)]
+    rdp_handoff_ready_atomic: Arc<AtomicBool>,
     /// Prevents overlapping background SCM status queries.
     #[cfg(windows)]
     service_poll_in_flight: Arc<AtomicBool>,
@@ -1961,8 +1989,11 @@ impl DesktopApp {
             #[cfg(windows)]
             os_clipboard: prismadesk_host::clipboard_win::WinClipboardManager::new(),
             windows_service_running: false,
+            rdp_handoff_ready: !cfg!(windows),
             #[cfg(windows)]
             windows_service_running_atomic: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            rdp_handoff_ready_atomic: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             service_poll_in_flight: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
@@ -2289,11 +2320,15 @@ impl DesktopApp {
                 crate::service_win::query_status() == crate::service_win::ServiceState::Running;
             self.windows_service_running_atomic
                 .store(self.windows_service_running, Ordering::Release);
+            self.rdp_handoff_ready = prismadesk_host::is_handoff_ready();
+            self.rdp_handoff_ready_atomic
+                .store(self.rdp_handoff_ready, Ordering::Release);
             self.last_service_poll = Some(Instant::now());
         }
         #[cfg(not(windows))]
         {
             self.windows_service_running = false;
+            self.rdp_handoff_ready = true;
         }
 
         let allow_incoming = self.cfg.is_hosting_enabled();
@@ -2348,34 +2383,45 @@ impl DesktopApp {
         self.ctx.request_repaint();
     }
 
-    /// Synchronizes the local RDP hosting guard status and raises the warning dialog once per
-    /// active RDP session while in-process hosting is enabled without `PrismaDeskService`.
+    /// Synchronizes the local RDP handoff authorization prompt without blocking network standby.
+    ///
+    /// When hosting is enabled inside an RDP session and the one-shot handoff helper has not yet
+    /// been authorized, raises a one-time non-blocking prompt so the user can grant on-demand
+    /// `tscon` permission. `HostAgent` and `Discovery` remain online in the meantime.
     fn sync_local_rdp_host_guard(&mut self) {
-        let local_rdp_blocked = should_block_local_rdp_hosting(
+        let needs_handoff_auth = should_prompt_rdp_handoff_auth(
             self.cfg.is_hosting_enabled(),
+            self.rdp_handoff_ready,
             self.windows_service_running,
             is_local_rdp_session_without_software_override(),
         );
-        if local_rdp_blocked {
-            {
-                let mut status = self.host_status.lock();
-                if status.last_error.is_none() {
-                    status.last_error = Some(
-                        "当前处于 Windows 远程桌面 (RDP) 会话，受控抓屏已拦截：请先断开 RDP 连接，或启用后台受控系统服务"
-                            .to_string(),
-                    );
-                }
-            }
+        if needs_handoff_auth {
             if !self.local_rdp_session_warned {
                 self.local_rdp_session_warned = true;
-                self.open_rdp_block_dialog(RdpBlockDialogKind::LocalHostInRdp);
+                self.open_rdp_block_dialog(RdpBlockDialogKind::LocalHostNeedsHandoffAuth);
             }
         } else {
             self.local_rdp_session_warned = false;
-            if self.rdp_block_dialog == Some(RdpBlockDialogKind::LocalHostInRdp) {
+            if self.rdp_block_dialog == Some(RdpBlockDialogKind::LocalHostNeedsHandoffAuth) {
                 self.rdp_block_dialog = None;
             }
         }
+    }
+
+    /// Runs the one-time UAC installation for the zero-daemon on-demand console handoff helper and
+    /// refreshes local readiness flags.
+    #[cfg(windows)]
+    pub(super) fn authorize_rdp_handoff_helper(&mut self) -> Result<(), String> {
+        prismadesk_host::install_handoff_helper("--install-rdp-handoff")?;
+        self.rdp_handoff_ready = prismadesk_host::is_handoff_ready();
+        self.rdp_handoff_ready_atomic
+            .store(self.rdp_handoff_ready, Ordering::Release);
+        if self.rdp_handoff_ready
+            && self.rdp_block_dialog == Some(RdpBlockDialogKind::LocalHostNeedsHandoffAuth)
+        {
+            self.rdp_block_dialog = None;
+        }
+        Ok(())
     }
 
     /// Replaces the visible notice banner with `text`; `is_error` selects the error styling.
@@ -2504,15 +2550,11 @@ impl DesktopApp {
             return false;
         }
         if route_targets_local_machine(&queued.request.route, &self.cfg.device_id)
-            && should_block_local_rdp_hosting(
-                true,
-                self.windows_service_running,
-                is_local_rdp_session_without_software_override(),
-            )
+            && is_local_rdp_session_without_software_override()
         {
-            self.open_rdp_block_dialog(RdpBlockDialogKind::LocalHostInRdp);
+            self.open_rdp_block_dialog(RdpBlockDialogKind::SelfLoopbackInRdp);
             self.notify(
-                "已拦截：本机正处于 Windows 远程桌面 (RDP) 会话，请先断开 RDP 后再连接",
+                "已拦截本机回环自连：当前正通过 RDP 操作本机，回环连入会自动断开当前 RDP 导致主控窗口一并失联，请从另一台设备发起连接",
                 true,
             );
             return false;
@@ -3936,17 +3978,22 @@ impl DesktopApp {
                 {
                     self.last_service_poll = Some(Instant::now());
                     let state_atomic = Arc::clone(&self.windows_service_running_atomic);
+                    let handoff_atomic = Arc::clone(&self.rdp_handoff_ready_atomic);
                     let in_flight = Arc::clone(&self.service_poll_in_flight);
                     let repaint_ctx = self.ctx.clone();
                     self.runtime.spawn_blocking(move || {
                         let running = crate::service_win::query_status()
                             == crate::service_win::ServiceState::Running;
+                        let handoff = prismadesk_host::is_handoff_ready();
                         state_atomic.store(running, Ordering::Release);
+                        handoff_atomic.store(handoff, Ordering::Release);
                         in_flight.store(false, Ordering::Release);
                         repaint_ctx.request_repaint();
                     });
                 }
                 let svc_now = self.windows_service_running_atomic.load(Ordering::Acquire);
+                let handoff_now = self.rdp_handoff_ready_atomic.load(Ordering::Acquire);
+                self.rdp_handoff_ready = handoff_now;
                 if svc_now != self.windows_service_running {
                     self.start_services();
                 }
@@ -4834,10 +4881,13 @@ impl DesktopApp {
             });
 
         let mut close_clicked = false;
-        let mut install_service_clicked = false;
-        let show_install_button = cfg!(windows)
-            && !self.windows_service_running
-            && matches!(kind, RdpBlockDialogKind::LocalHostInRdp);
+        let mut authorize_handoff_clicked = false;
+        let show_authorize_button = cfg!(windows)
+            && !has_rdp_auto_handoff_capability(
+                self.rdp_handoff_ready,
+                self.windows_service_running,
+            )
+            && matches!(kind, RdpBlockDialogKind::LocalHostNeedsHandoffAuth);
         egui::Area::new(egui::Id::unique("rdp_block_modal"))
             .order(egui::Order::Foreground)
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
@@ -4853,55 +4903,73 @@ impl DesktopApp {
                     .corner_radius(egui::CornerRadius::same(12))
                     .inner_margin(egui::Margin::same(20))
                     .show(ui, |ui| {
-                        ui.set_max_width(500.0);
+                        ui.set_max_width(520.0);
                         match &kind {
-                            RdpBlockDialogKind::LocalHostInRdp => {
+                            RdpBlockDialogKind::LocalHostNeedsHandoffAuth => {
                                 ui.heading(
                                     egui::RichText::new(
-                                        "⚠ 已拦截：请先断开 Windows 远程桌面 (RDP)",
+                                        "⚡ 待连接已开启：请授权「远端连入自动断开 RDP」",
                                     )
                                     .color(egui::Color32::from_rgb(255, 195, 110)),
                                 );
                                 ui.add_space(10.0);
                                 ui.label(
-                                    "当前本机处于 Windows 远程桌面 (RDP) 会话，微软间接显示驱动不支持物理显卡 DXGI 桌面复制抓屏，已直接拦截以避免远端连接黑屏。",
+                                    "本机当前处于 Windows 远程桌面 (RDP) 会话，网络待连接（信令与局域网监听）已正常启动。",
                                 );
                                 ui.add_space(8.0);
                                 ui.label(
-                                    "处理方式：\n1. 请先断开当前 RDP 连接，在物理控制台桌面运行受控端（也可运行 scripts\\disconnect-rdp-to-console.bat 切回物理控制台）；\n2. 或点击下方按钮启用 PrismaDesk 后台受控系统服务，实现免 RDP 与锁屏/UAC 直连。",
+                                    "为在远端 PrismaDesk 连入并通过密码验证时自动断开 RDP、无缝切回物理显卡 DXGI 硬件编码，需完成一次按需控制台切换助手授权（平时 0 后台进程、不锁主程序、绝不干扰正常使用 RDP）。",
                                 );
                                 ui.add_space(14.0);
                                 ui.horizontal(|ui| {
-                                    if show_install_button
+                                    if show_authorize_button
                                         && ui
-                                            .button("一键启用后台受控系统服务（免 RDP 直连）")
+                                            .button("一键授权自动断 RDP 切换（零后台常驻）")
                                             .clicked()
                                     {
-                                        install_service_clicked = true;
+                                        authorize_handoff_clicked = true;
                                     }
-                                    if ui.button("我知道了（先断开 RDP）").clicked() {
+                                    if ui.button("稍后授权").clicked() {
                                         close_clicked = true;
                                     }
                                 });
+                            }
+                            RdpBlockDialogKind::SelfLoopbackInRdp => {
+                                ui.heading(
+                                    egui::RichText::new(
+                                        "⚠ 已阻止在 RDP 窗口内回环连接本机自身",
+                                    )
+                                    .color(egui::Color32::from_rgb(255, 195, 110)),
+                                );
+                                ui.add_space(10.0);
+                                ui.label(
+                                    "本机待连接状态正常，但您当前正在通过 Windows 远程桌面 (RDP) 操作本机窗口：若在此窗口内回环连接本机自身，自动断开 RDP 时会将当前主控窗口一并踢下线。",
+                                );
+                                ui.add_space(8.0);
+                                ui.label("请直接从另一台主控设备向本机发起连接，届时将自动断开当前 RDP 并接管桌面。");
+                                ui.add_space(14.0);
+                                if ui.button("我知道了").clicked() {
+                                    close_clicked = true;
+                                }
                             }
                             RdpBlockDialogKind::RemoteHostInRdp {
                                 target_label,
                                 detail,
                             } => {
                                 ui.heading(
-                                    egui::RichText::new("⚠ 无法连接：请先断开远端电脑的 RDP 连接")
+                                    egui::RichText::new("⚠ 远端电脑尚未授权自动断开 RDP 切换")
                                         .color(egui::Color32::from_rgb(255, 195, 110)),
                                 );
                                 ui.add_space(10.0);
                                 ui.label(format!(
-                                    "连接「{target_label}」已在入口直接拦截：远端受控电脑当前正处于 Windows 远程桌面 (RDP) 会话，无法启用物理显卡抓屏。",
+                                    "「{target_label}」已通过连接鉴权，但远端电脑当前处于 Windows 远程桌面 (RDP) 会话且尚未启用按需控制台切换授权，无法自动断开 RDP 切回物理显卡。",
                                 ));
                                 ui.add_space(8.0);
                                 ui.label(
-                                    "请先断开远端电脑上的 RDP 连接后再重新连接，或在远端电脑启用 PrismaDesk 后台受控系统服务（--install-service）。",
+                                    "请在远端电脑的 PrismaDesk「本机访问」页点击一次「一键授权自动断 RDP 切换（零后台常驻）」，之后即可在 RDP 待连接状态下随时直连并自动断掉 RDP。",
                                 );
                                 ui.add_space(8.0);
-                                ui.collapsing("查看拦截详情", |ui| {
+                                ui.collapsing("查看返回详情", |ui| {
                                     ui.colored_label(
                                         egui::Color32::from_rgb(175, 185, 200),
                                         detail,
@@ -4916,16 +4984,15 @@ impl DesktopApp {
                     });
             });
 
-        if install_service_clicked {
+        if authorize_handoff_clicked {
             #[cfg(windows)]
             {
-                self.cfg.enable_hosting();
-                self.save_config();
-                match crate::service_win::install_and_start(&self.cfg_path) {
+                match self.authorize_rdp_handoff_helper() {
                     Ok(()) => {
-                        self.rdp_block_dialog = None;
-                        self.start_services();
-                        self.notify("后台系统服务已启用！开机锁屏与 UAC 界面均可直接连接", false);
+                        self.notify(
+                            "已完成自动断 RDP 切换授权（零后台常驻）！远端连入验密通过后将自动断开 RDP 切回物理显卡",
+                            false,
+                        );
                     }
                     Err(err) => self.notify(err, true),
                 }
@@ -15248,11 +15315,12 @@ mod tests {
     }
 
     #[test]
-    fn rdp_local_hosting_guard_respects_role_and_windows_service() {
-        assert!(should_block_local_rdp_hosting(true, false, true));
-        assert!(!should_block_local_rdp_hosting(false, false, true));
-        assert!(!should_block_local_rdp_hosting(true, true, true));
-        assert!(!should_block_local_rdp_hosting(true, false, false));
+    fn rdp_local_handoff_prompt_respects_role_on_demand_helper_and_service() {
+        assert!(should_prompt_rdp_handoff_auth(true, false, false, true));
+        assert!(!should_prompt_rdp_handoff_auth(false, false, false, true));
+        assert!(!should_prompt_rdp_handoff_auth(true, true, false, true));
+        assert!(!should_prompt_rdp_handoff_auth(true, false, true, true));
+        assert!(!should_prompt_rdp_handoff_auth(true, false, false, false));
     }
 
     #[test]

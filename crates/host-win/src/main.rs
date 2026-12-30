@@ -121,6 +121,21 @@ struct CliArgs {
     /// is never used by production sessions.
     #[arg(long, num_args = 0..=1, require_equals = true, default_missing_value = "true")]
     require_hardware_encoder: Option<bool>,
+
+    /// (Windows) Install the zero-daemon on-demand RDP-to-physical-console handoff helper.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    install_rdp_handoff: bool,
+
+    /// (Windows) Remove the on-demand RDP-to-physical-console handoff helper.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    uninstall_rdp_handoff: bool,
+
+    /// (Windows internal) One-shot SCM entry point for `PrismaDeskConsoleHandoff`.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    rdp_handoff_service: bool,
 }
 
 #[cfg(windows)]
@@ -192,6 +207,27 @@ async fn main() -> Result<()> {
         .init();
 
     let args = CliArgs::parse();
+
+    #[cfg(windows)]
+    {
+        if args.install_rdp_handoff {
+            prismadesk_host::install_handoff_helper("--install-rdp-handoff")
+                .map_err(anyhow::Error::msg)?;
+            println!("PrismaDeskConsoleHandoff installed (on-demand, zero background daemon).");
+            return Ok(());
+        }
+        if args.uninstall_rdp_handoff {
+            prismadesk_host::uninstall_handoff_helper("--uninstall-rdp-handoff")
+                .map_err(anyhow::Error::msg)?;
+            println!("PrismaDeskConsoleHandoff uninstalled.");
+            return Ok(());
+        }
+        if args.rdp_handoff_service {
+            prismadesk_host::run_oneshot_handoff_service_dispatcher()
+                .map_err(anyhow::Error::msg)?;
+            return Ok(());
+        }
+    }
 
     // Load the JSON config first when requested; only flags explicitly passed on the command line
     // override the file values below, while unset flags keep the file (or default) configuration.

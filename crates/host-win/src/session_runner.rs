@@ -3911,6 +3911,18 @@ impl HostSessionEngine {
             use crate::capture_dxgi_wgc::windows_dxgi::DxgiWgcCaptureBackend;
             use windows::core::Interface;
 
+            let mut did_console_handoff = false;
+            if crate::console_handoff::needs_console_handoff() {
+                match crate::console_handoff::handoff_current_session_to_console() {
+                    Ok(switched) => {
+                        did_console_handoff = switched;
+                    }
+                    Err(handoff_err) => {
+                        return Err(HostError::Capture(CaptureError::InitFailed(handoff_err)));
+                    }
+                }
+            }
+
             if let Some(guidance) =
                 rdp_platform_best_rejection(crate::capture_dxgi_wgc::is_remote_desktop_session())
             {
@@ -3919,13 +3931,44 @@ impl HostSessionEngine {
                 )));
             }
 
-            let dxgi = DxgiWgcCaptureBackend::new(0)?;
-            let topo = dxgi.enumerate_displays()?;
-            if topo.displays.is_empty() {
-                return Err(HostError::Encoder(EncoderError::InvalidConfig(
-                    "hardware NVENC encoder unavailable: DXGI reported no displays".into(),
-                )));
+            let max_attempts = if did_console_handoff { 12 } else { 1 };
+            let mut last_dxgi_err: Option<HostError> = None;
+            let mut acquired = None;
+            for attempt in 0..max_attempts {
+                match DxgiWgcCaptureBackend::new(0) {
+                    Ok(dxgi) => match dxgi.enumerate_displays() {
+                        Ok(topo) if !topo.displays.is_empty() => {
+                            acquired = Some((dxgi, topo));
+                            break;
+                        }
+                        Ok(_) => {
+                            last_dxgi_err = Some(HostError::Encoder(EncoderError::InvalidConfig(
+                                "hardware NVENC encoder unavailable: DXGI reported no displays"
+                                    .into(),
+                            )));
+                        }
+                        Err(err) => {
+                            last_dxgi_err = Some(HostError::Capture(err));
+                        }
+                    },
+                    Err(err) => {
+                        last_dxgi_err = Some(HostError::Capture(err));
+                    }
+                }
+                if attempt + 1 < max_attempts {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
             }
+            let (dxgi, topo) = match acquired {
+                Some(pair) => pair,
+                None => {
+                    return Err(last_dxgi_err.unwrap_or_else(|| {
+                        HostError::Encoder(EncoderError::InvalidConfig(
+                            "hardware NVENC encoder unavailable: DXGI reported no displays".into(),
+                        ))
+                    }));
+                }
+            };
             let gpu_name = topo
                 .displays
                 .first()
@@ -6126,6 +6169,13 @@ async fn deliver_engine_initialization_failure(
     error: &HostError,
 ) {
     let reason = format!("host capture/encode failed: {error}");
+    deliver_pre_egress_auth_rejection(transport, reason).await;
+}
+
+async fn deliver_pre_egress_auth_rejection(
+    transport: &HybridSessionTransport,
+    reason: String,
+) {
     let rejection = ControlMessage::AuthResult {
         accepted: false,
         reason,
@@ -7209,6 +7259,165 @@ async fn flush_egress_pumping_inbound(
     }
 }
 
+fn preverify_host_authenticate_before_engine(
+    config: &HostConfig,
+    session_id: u64,
+    auth_peer: AuthPeerSource,
+    device_id: &str,
+    password_proof_sha256: &[u8; 32],
+    requested_mode: &SessionViewMode,
+    now: Instant,
+) -> Result<(), String> {
+    let passwordless = config.effective_access_password().is_none();
+    let mut rate_limited: Option<Duration> = None;
+    let mut failure_outcome = AuthFailureOutcome::default();
+    let accepted = {
+        let mut throttle = PROCESS_AUTH_THROTTLE.lock();
+        if passwordless {
+            true
+        } else if let Some(remaining) = throttle.gate_remaining(auth_peer, now) {
+            rate_limited = Some(remaining);
+            false
+        } else {
+            let expected_pw = config
+                .effective_access_password()
+                .expect("passwordless hosts are handled above");
+            let salted = compute_salted_password_proof_sha256(expected_pw, session_id);
+            let unsalted = compute_password_proof_sha256(expected_pw);
+            let matches = if session_id == 0 {
+                constant_time_eq_32(password_proof_sha256, &salted)
+                    | constant_time_eq_32(password_proof_sha256, &unsalted)
+            } else {
+                constant_time_eq_32(password_proof_sha256, &salted)
+            };
+            if matches {
+                true
+            } else {
+                failure_outcome = throttle.record_failure(auth_peer, now);
+                false
+            }
+        }
+    };
+
+    if accepted && matches!(requested_mode, SessionViewMode::SeamlessApp { .. }) {
+        warn!(
+            peer = %device_id,
+            "client authentication rejected before engine init: seamless application capture is not implemented"
+        );
+        return Err(SEAMLESS_APP_UNSUPPORTED_REASON.to_string());
+    }
+    if accepted {
+        return Ok(());
+    }
+    if let Some(remaining) = rate_limited {
+        warn!(
+            peer = %device_id,
+            peer_source = ?auth_peer,
+            retry_after_secs = remaining.as_secs().max(1),
+            "client authentication rejected before engine init: throttled by source/global auth bucket"
+        );
+        Err(AUTH_LOCKED_REASON.to_string())
+    } else {
+        warn!(
+            peer = %device_id,
+            peer_source = ?auth_peer,
+            source_locked = failure_outcome.source_locked,
+            global_locked = failure_outcome.global_locked,
+            "client authentication rejected before engine init: invalid password proof"
+        );
+        Err("invalid access password".to_string())
+    }
+}
+
+async fn await_verified_authenticate_before_engine_init(
+    config: &HostConfig,
+    session_id: u64,
+    preempted: &AtomicBool,
+    transport: &HybridSessionTransport,
+) -> Option<InboundMediaEvent> {
+    let mut liveness = PeerLiveness::new(Instant::now());
+    loop {
+        if preempted.load(Ordering::Acquire) {
+            info!(
+                session_id,
+                "superseded by a newer remote session before authentication"
+            );
+            return None;
+        }
+        let wait = liveness
+            .silence_remaining(Instant::now())
+            .min(Duration::from_millis(200));
+        if liveness.silence_remaining(Instant::now()).is_zero() {
+            info!(
+                session_id,
+                "peer silent before authentication; ending session without engine initialization"
+            );
+            return None;
+        }
+        match tokio::time::timeout(wait, transport.recv_event()).await {
+            Ok(Ok(ev)) => {
+                let now = Instant::now();
+                liveness.on_inbound(now);
+                match ev {
+                    InboundMediaEvent::Control(ControlMessage::Ping { client_send_us }) => {
+                        let _ = transport
+                            .send_control(&ControlMessage::Pong {
+                                client_send_us,
+                                host_recv_us: now_us(),
+                            })
+                            .await;
+                    }
+                    InboundMediaEvent::Control(ControlMessage::Authenticate {
+                        ref device_id,
+                        ref password_proof_sha256,
+                        ref requested_mode,
+                    }) => {
+                        let auth_peer = auth_peer_source_from_path(transport.active_path());
+                        match preverify_host_authenticate_before_engine(
+                            config,
+                            session_id,
+                            auth_peer,
+                            device_id,
+                            password_proof_sha256,
+                            requested_mode,
+                            now,
+                        ) {
+                            Ok(()) => return Some(ev),
+                            Err(reason) => {
+                                deliver_pre_egress_auth_rejection(transport, reason).await;
+                                return None;
+                            }
+                        }
+                    }
+                    InboundMediaEvent::PathPromoted(new_path) => {
+                        info!(
+                            ?new_path,
+                            "hot-promoted session transport while awaiting Authenticate"
+                        );
+                    }
+                    _ => {
+                        debug!(
+                            session_id,
+                            "dropping pre-authentication event before engine initialization"
+                        );
+                    }
+                }
+            }
+            Ok(Err(err)) => {
+                if liveness.on_recv_error(Instant::now()) {
+                    info!(
+                        session_id,
+                        "peer socket is gone before authentication ({err}); ending session"
+                    );
+                    return None;
+                }
+                tokio::time::sleep(RECV_ERROR_BACKOFF).await;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
 /// Sends the terminal rejection on the reliable control FIFO and waits for the egress flush
 /// barrier to report that every queued reliable control message was acknowledged (bounded).
 async fn send_terminal_rejection_and_flush(
@@ -7262,19 +7471,62 @@ async fn run_peer_session(
         session_id,
     };
     // Ownership is claimed only after authentication so an unauthenticated peer cannot preempt
-    // a live session.
+    // a live session, wake monitors, or disconnect an active Windows RDP session.
     let mut ownership_claimed = false;
-    let initialized = HostSessionEngine::new_platform_best(config).and_then(|engine| {
-        // Production sessions never stream synthetic test payloads even when the legacy config
-        // flag is false: every active track must remain hardware-backed.
-        if engine.all_tracks_hardware() {
-            Ok(engine)
-        } else {
-            Err(HostError::Encoder(EncoderError::InvalidConfig(
-                "hardware NVENC encoder required but unavailable".into(),
-            )))
-        }
+    let Some(verified_auth_event) = await_verified_authenticate_before_engine_init(
+        &config,
+        session_id,
+        &preempted,
+        &transport,
+    )
+    .await
+    else {
+        return Ok(());
+    };
+
+    let mut replay_events = std::collections::VecDeque::<InboundMediaEvent>::new();
+    replay_events.push_back(verified_auth_event);
+
+    let mut init_task = tokio::task::spawn_blocking(move || {
+        HostSessionEngine::new_platform_best(config).and_then(|engine| {
+            // Production sessions never stream synthetic test payloads even when the legacy config
+            // flag is false: every active track must remain hardware-backed.
+            if engine.all_tracks_hardware() {
+                Ok(engine)
+            } else {
+                Err(HostError::Encoder(EncoderError::InvalidConfig(
+                    "hardware NVENC encoder required but unavailable".into(),
+                )))
+            }
+        })
     });
+
+    let initialized = loop {
+        tokio::select! {
+            biased;
+            res = &mut init_task => {
+                break res.unwrap_or_else(|join_err| {
+                    Err(HostError::Capture(CaptureError::InitFailed(format!(
+                        "engine init task panicked: {join_err}"
+                    ))))
+                });
+            }
+            ev = transport.recv_event() => {
+                match ev {
+                    Ok(InboundMediaEvent::Control(ControlMessage::Ping { client_send_us })) => {
+                        let _ = transport
+                            .send_control(&ControlMessage::Pong {
+                                client_send_us,
+                                host_recv_us: now_us(),
+                            })
+                            .await;
+                    }
+                    Ok(other) => replay_events.push_back(other),
+                    Err(_) => tokio::time::sleep(RECV_ERROR_BACKOFF).await,
+                }
+            }
+        }
+    };
     let mut initial_engine = match initialized {
         Ok(engine) => engine,
         Err(error) => {
@@ -7610,13 +7862,17 @@ async fn run_peer_session(
                 Topology(Option<Result<PhysicalTopologyObservation, CaptureError>>),
                 Timeout,
             }
-            let step = tokio::select! {
-                biased;
-                obs = physical_poll_rx.recv(), if physical_poll_queued => ControlStep::Topology(obs),
-                res = tokio::time::timeout(wait, transport.recv_event()) => match res {
-                    Ok(ev) => ControlStep::Inbound(ev),
-                    Err(_) => ControlStep::Timeout,
-                },
+            let step = if let Some(replayed) = replay_events.pop_front() {
+                ControlStep::Inbound(Ok(replayed))
+            } else {
+                tokio::select! {
+                    biased;
+                    obs = physical_poll_rx.recv(), if physical_poll_queued => ControlStep::Topology(obs),
+                    res = tokio::time::timeout(wait, transport.recv_event()) => match res {
+                        Ok(ev) => ControlStep::Inbound(ev),
+                        Err(_) => ControlStep::Timeout,
+                    },
+                }
             };
             match step {
                 ControlStep::Topology(Some(observation)) => {

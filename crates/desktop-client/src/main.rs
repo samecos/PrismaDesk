@@ -162,6 +162,21 @@ struct Args {
     #[cfg(windows)]
     #[arg(long, hide = true)]
     console_host: bool,
+
+    /// (Windows) Install the zero-daemon on-demand RDP-to-physical-console handoff helper.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    install_rdp_handoff: bool,
+
+    /// (Windows) Remove the on-demand RDP-to-physical-console handoff helper.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    uninstall_rdp_handoff: bool,
+
+    /// (Windows internal) One-shot SCM entry point for `PrismaDeskConsoleHandoff`.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    rdp_handoff_service: bool,
 }
 
 impl Args {
@@ -198,7 +213,7 @@ impl Args {
         let mut host_requested = self.enable_host || self.smoke_host.is_some();
         #[cfg(windows)]
         {
-            host_requested = host_requested || self.console_host || self.install_service;
+            host_requested = host_requested || self.install_service;
         }
         if host_requested {
             cfg.enable_hosting();
@@ -308,6 +323,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     #[cfg(windows)]
     {
+        if args.install_rdp_handoff {
+            prismadesk_host::install_handoff_helper("--install-rdp-handoff")?;
+            println!("PrismaDeskConsoleHandoff installed (on-demand, zero background daemon).");
+            return Ok(());
+        }
+        if args.uninstall_rdp_handoff {
+            prismadesk_host::uninstall_handoff_helper("--uninstall-rdp-handoff")?;
+            println!("PrismaDeskConsoleHandoff uninstalled.");
+            return Ok(());
+        }
+        if args.rdp_handoff_service {
+            prismadesk_host::run_oneshot_handoff_service_dispatcher()?;
+            return Ok(());
+        }
         if args.install_service {
             // Persist the effective configuration (including the CLI overrides) so the service
             // and the active-console host worker read the same settings.

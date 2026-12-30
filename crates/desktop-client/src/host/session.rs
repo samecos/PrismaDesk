@@ -1769,6 +1769,17 @@ async fn deliver_initialization_failure(
     detail: &str,
 ) -> String {
     let reason = host_failure_reason(detail);
+    deliver_pre_egress_rejection(transport, source, reason).await
+}
+
+/// Sends a rejected `AuthResult` with the exact `reason` string before the egress task has started,
+/// pumping inbound packets until the reliable control message is acknowledged or the bounded
+/// startup deadline expires.
+async fn deliver_pre_egress_rejection(
+    transport: &HybridSessionTransport,
+    source: &mut DatagramSource,
+    reason: String,
+) -> String {
     let rejection = ControlMessage::AuthResult {
         accepted: false,
         reason: reason.clone(),
@@ -1930,8 +1941,212 @@ pub async fn run(
     });
 }
 
+/// Evaluates an incoming `Authenticate` message *before* spawning the platform media backend or
+/// handing an active RDP session back to the physical console.
+///
+/// An unauthenticated probe or wrong password must never wake sleeping monitors or disconnect an
+/// active Windows RDP session. Only failure accounting is recorded here on rejection; when
+/// `Ok(())` is returned, the accepted `Authenticate` event is replayed through the standard
+/// `handle_event_with_fast_input` path once the backend is ready so `record_success`, display
+/// ownership, `AuthResult` and the session banner follow one single source of truth.
+fn preverify_authenticate_before_backend(
+    settings: &HostSettings,
+    session_id: u64,
+    auth_peer: AuthPeerSource,
+    throttle_handle: &Arc<Mutex<AuthThrottle>>,
+    device_id: &str,
+    password_proof_sha256: &[u8; 32],
+    requested_mode: &SessionViewMode,
+    now: Instant,
+) -> Result<(), String> {
+    let passwordless = settings
+        .password
+        .as_deref()
+        .is_none_or(|password| password.is_empty());
+    let (accepted, rate_limited, failure_outcome) = {
+        let mut throttle = throttle_handle.lock();
+        let mut rate_limited: Option<Duration> = None;
+        let mut failure_outcome = AuthFailureOutcome::default();
+        let accepted = if passwordless {
+            true
+        } else if let Some(remaining) = throttle.gate_remaining(auth_peer, now) {
+            rate_limited = Some(remaining);
+            false
+        } else if verify_password(
+            settings.password.as_deref(),
+            password_proof_sha256,
+            session_id,
+        ) {
+            true
+        } else {
+            failure_outcome = throttle.record_failure(auth_peer, now);
+            false
+        };
+        (accepted, rate_limited, failure_outcome)
+    };
+
+    if accepted && matches!(requested_mode, SessionViewMode::SeamlessApp { .. }) {
+        warn!(
+            session_id,
+            peer = %device_id,
+            "peer authentication rejected before backend init: seamless application capture is not implemented"
+        );
+        return Err(SEAMLESS_APP_UNSUPPORTED_REASON.to_string());
+    }
+    if accepted {
+        return Ok(());
+    }
+    if let Some(remaining) = rate_limited {
+        warn!(
+            session_id,
+            peer = %device_id,
+            peer_source = ?auth_peer,
+            retry_after_secs = remaining.as_secs().max(1),
+            "peer authentication rejected before backend init: throttled by source/global auth bucket"
+        );
+        Err(AUTH_LOCKED_REASON.to_string())
+    } else {
+        warn!(
+            session_id,
+            peer = %device_id,
+            peer_source = ?auth_peer,
+            source_locked = failure_outcome.source_locked,
+            global_locked = failure_outcome.global_locked,
+            "peer authentication rejected before backend init: invalid access password"
+        );
+        Err("invalid access password".to_string())
+    }
+}
+
+/// Waits for and validates the peer's initial `Authenticate` message before initializing the
+/// platform capture/encode backend (or disconnecting an active RDP session).
+async fn await_authenticated_entry(
+    params: &SessionParams,
+    settings: &HostSettings,
+    transport: &HybridSessionTransport,
+    source: &mut DatagramSource,
+    preempted: &AtomicBool,
+    started: Instant,
+    last_inbound: &mut Instant,
+) -> Result<InboundMediaEvent, String> {
+    let mut error_streak = 0u32;
+    let mut check = tokio::time::interval(STREAM_CHECK_INTERVAL);
+    check.tick().await;
+
+    loop {
+        if preempted.load(Ordering::Acquire) {
+            return Err("superseded by a newer remote session".to_string());
+        }
+        if started.elapsed() > AUTH_TIMEOUT {
+            return Err("peer never authenticated".to_string());
+        }
+        let auth_left = AUTH_TIMEOUT.saturating_sub(started.elapsed());
+        let silence_left = PEER_SILENCE_TIMEOUT.saturating_sub(last_inbound.elapsed());
+        let wait_limit = silence_left.min(auth_left);
+        let recv = recv_from_source(transport, source);
+
+        tokio::select! {
+            _ = check.tick() => {
+                if started.elapsed() > AUTH_TIMEOUT {
+                    return Err("peer never authenticated".to_string());
+                }
+                if preempted.load(Ordering::Acquire) {
+                    return Err("superseded by a newer remote session".to_string());
+                }
+            }
+            received = tokio::time::timeout(wait_limit, recv) => {
+                let received = match received {
+                    Ok(r) => r,
+                    Err(_) => {
+                        if started.elapsed() >= AUTH_TIMEOUT {
+                            return Err("peer never authenticated".to_string());
+                        }
+                        return Err("peer silent for 15 s".to_string());
+                    }
+                };
+                match received {
+                    Recv::Event(ev) => {
+                        let now = Instant::now();
+                        *last_inbound = now;
+                        error_streak = 0;
+                        match ev {
+                            InboundMediaEvent::Control(ControlMessage::Ping { client_send_us }) => {
+                                let _ = transport
+                                    .send_control(&ControlMessage::Pong {
+                                        client_send_us,
+                                        host_recv_us: now_us(),
+                                    })
+                                    .await;
+                            }
+                            InboundMediaEvent::Control(ControlMessage::Authenticate {
+                                ref device_id,
+                                ref password_proof_sha256,
+                                ref requested_mode,
+                            }) => {
+                                let auth_peer = auth_peer_source_from_path(transport.active_path());
+                                match preverify_authenticate_before_backend(
+                                    settings,
+                                    params.session_id,
+                                    auth_peer,
+                                    &PROCESS_AUTH_THROTTLE,
+                                    device_id,
+                                    password_proof_sha256,
+                                    requested_mode,
+                                    now,
+                                ) {
+                                    Ok(()) => return Ok(ev),
+                                    Err(reason) => {
+                                        let delivered = deliver_pre_egress_rejection(
+                                            transport,
+                                            source,
+                                            reason,
+                                        )
+                                        .await;
+                                        return Err(format!("authentication rejected: {delivered}"));
+                                    }
+                                }
+                            }
+                            InboundMediaEvent::PathPromoted(path) => {
+                                info!(
+                                    session_id = params.session_id,
+                                    tier = ?path.tier,
+                                    relayed = path.is_relayed,
+                                    remote = %path.remote_addr,
+                                    "transport path ready (awaiting Authenticate)"
+                                );
+                            }
+                            _ => {
+                                debug!(
+                                    session_id = params.session_id,
+                                    "dropping pre-authentication event before backend initialization"
+                                );
+                            }
+                        }
+                    }
+                    Recv::Idle => {}
+                    Recv::Closed => {
+                        return Err("direct-LAN listener closed the session".to_string());
+                    }
+                    Recv::Failed(err) => {
+                        error_streak += 1;
+                        debug!(session_id = params.session_id, "discarding inbound datagram: {err}");
+                        if error_streak > 200 {
+                            return Err(format!("transport error: {err}"));
+                        }
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// Sets up the media thread, egress task and control state, runs the receive loop until it
 /// fails, times out or is preempted, then shuts the media thread down and unregisters the session.
+///
+/// The platform media backend is initialized **only after** `Authenticate` passes password and
+/// rate-limit verification so unauthenticated probes never wake physical displays or disconnect an
+/// active Windows RDP session.
 ///
 /// Streaming starts only while the session is authenticated, has an active transport path, and
 /// either owns the physical displays (`STREAM_OWNER == session_id`) or no session owns them yet.
@@ -1951,6 +2166,21 @@ async fn run_inner(
     let session_guard = SessionGuard(params.session_id);
 
     let settings = Arc::clone(&params.settings);
+    let started = Instant::now();
+    let mut last_inbound = started;
+
+    // Gate backend creation and RDP-to-console handoff strictly behind a verified `Authenticate`.
+    let verified_auth_event = await_authenticated_entry(
+        params,
+        &settings,
+        transport,
+        source,
+        &preempted,
+        started,
+        &mut last_inbound,
+    )
+    .await?;
+
     let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
     // Control ordering and reliable events (including key releases) are never dropped. Video,
     // cursor and audio use separate loss-tolerant queues so a slow sender cannot grow memory.
@@ -2002,8 +2232,50 @@ async fn run_inner(
         }
     };
 
-    // The backend must exist before the peer can authenticate: its topology goes into AuthResult.
-    let info = match init_rx.await {
+    // Keep pumping inbound datagrams while `media_thread` performs optional RDP->console handoff
+    // (`tscon`) and initializes DXGI/NVENC so reliable-control ACKs, `Ping`/`Pong` and immediate
+    // post-auth `ClientCapabilities` messages are never dropped or stalled.
+    let mut init_rx = init_rx;
+    let mut buffered_post_auth_events = std::collections::VecDeque::<InboundMediaEvent>::new();
+    let init_outcome = loop {
+        let recv = recv_from_source(transport, source);
+        tokio::select! {
+            biased;
+            res = &mut init_rx => break res,
+            received = recv => {
+                match received {
+                    Recv::Event(ev) => {
+                        last_inbound = Instant::now();
+                        match ev {
+                            InboundMediaEvent::Control(ControlMessage::Ping { client_send_us }) => {
+                                let _ = transport
+                                    .send_control(&ControlMessage::Pong {
+                                        client_send_us,
+                                        host_recv_us: now_us(),
+                                    })
+                                    .await;
+                            }
+                            other => buffered_post_auth_events.push_back(other),
+                        }
+                    }
+                    Recv::Idle => {}
+                    Recv::Closed => {
+                        drop(media_tx);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = media_thread.join();
+                        })
+                        .await;
+                        return Err("direct-LAN listener closed the session".to_string());
+                    }
+                    Recv::Failed(_) => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                }
+            }
+        }
+    };
+
+    let info = match init_outcome {
         Ok(Ok(info)) => info,
         Ok(Err(detail)) => {
             let reason = deliver_initialization_failure(transport, source, &detail).await;
@@ -2121,8 +2393,6 @@ async fn run_inner(
         application_capture_rejected: false,
         audio_config: None,
     };
-    let started = Instant::now();
-    let mut last_inbound = Instant::now();
     let mut error_streak = 0u32;
     let mut check = tokio::time::interval(STREAM_CHECK_INTERVAL);
     check.tick().await;
@@ -2132,7 +2402,52 @@ async fn run_inner(
     // Anti-silent-control banner for this session, created only once authentication is accepted.
     let mut banner: Option<SessionBanner> = None;
 
-    let result: Result<(), SessionFailure> = loop {
+    // Replay the already-verified `Authenticate` and any events buffered while the backend (and
+    // optional RDP->console handoff) was starting.
+    let mut initial_replay = std::collections::VecDeque::with_capacity(
+        1 + buffered_post_auth_events.len(),
+    );
+    initial_replay.push_back(verified_auth_event);
+    initial_replay.extend(buffered_post_auth_events);
+
+    let mut replay_failure: Option<SessionFailure> = None;
+    while let Some(ev) = initial_replay.pop_front() {
+        let now = Instant::now();
+        state.auth_peer = auth_peer_source_from_path(transport.active_path());
+        match handle_event_with_fast_input(
+            params,
+            &settings,
+            &info,
+            &mut state,
+            ev,
+            &media_tx,
+            fast_input_tx.as_ref(),
+            &ctl_tx,
+            &retx_tx,
+            now,
+        )
+        .await
+        {
+            Ok(()) => {
+                if state.authenticated && banner.is_none() {
+                    let peer = state
+                        .peer_device_id
+                        .as_deref()
+                        .unwrap_or(params.peer_hint.as_str());
+                    banner = Some(SessionBanner::show(params.session_id, peer));
+                }
+            }
+            Err(failure) => {
+                replay_failure = Some(failure);
+                break;
+            }
+        }
+    }
+
+    let result: Result<(), SessionFailure> = if let Some(failure) = replay_failure {
+        Err(failure)
+    } else {
+        loop {
         if preempted.load(Ordering::Acquire) {
             break Err(SessionFailure::failed(
                 "superseded by a newer remote session",
@@ -2282,6 +2597,7 @@ async fn run_inner(
                 }
             }
         }
+    }
     };
 
     // Hide this session's banner as soon as the loop exits, before tearing down the media thread.
@@ -8407,8 +8723,20 @@ mod tests {
             })
         });
         let running = run(params, Arc::clone(&host_tx), source);
-        let receiving = tokio::time::timeout(Duration::from_secs(3), client_tx.recv_event());
-        let ((), received) = tokio::join!(running, receiving);
+        let client_drive = async {
+            client_tx
+                .send_control(&ControlMessage::Authenticate {
+                    device_id: "operator-peer".into(),
+                    password_proof_sha256: direct_lan_psk("Secret99", session_id),
+                    requested_mode: SessionViewMode::FullDesktop {
+                        active_display_ids: Vec::new(),
+                    },
+                })
+                .await
+                .expect("client sends valid Authenticate");
+            tokio::time::timeout(Duration::from_secs(3), client_tx.recv_event()).await
+        };
+        let ((), received) = tokio::join!(running, client_drive);
         if let Some(router) = router {
             router.abort();
         }
@@ -8437,6 +8765,64 @@ mod tests {
             event,
             HostEvent::SessionEnded { reason, .. }
                 if reason == "host capture/encode failed: simulated backend factory failure"
+        )));
+    }
+
+    #[tokio::test]
+    async fn wrong_password_rejects_without_invoking_backend_or_disconnecting_rdp() {
+        let session_id = 0xF06B_0099;
+        let (client_tx, host_tx) = loopback_transports(session_id);
+        let (events_tx, mut events_rx) = mpsc::unbounded_channel();
+        let (mut params, _) = test_params(session_id, "CorrectHorseBatteryStaple");
+        let backend_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend_calls_probe = Arc::clone(&backend_calls);
+        params.backend = Arc::new(move || {
+            backend_calls_probe.fetch_add(1, Ordering::SeqCst);
+            Err("backend must never be invoked on wrong password".into())
+        });
+        params.events = events_tx;
+
+        let running = run(params, Arc::clone(&host_tx), DatagramSource::Socket);
+        let client_drive = async {
+            client_tx
+                .send_control(&ControlMessage::Authenticate {
+                    device_id: "intruder-peer".into(),
+                    password_proof_sha256: direct_lan_psk("WrongPassword!", session_id),
+                    requested_mode: SessionViewMode::FullDesktop {
+                        active_display_ids: Vec::new(),
+                    },
+                })
+                .await
+                .expect("send wrong Authenticate");
+            tokio::time::timeout(Duration::from_secs(3), client_tx.recv_event()).await
+        };
+        let ((), received) = tokio::join!(running, client_drive);
+        let event = received
+            .expect("auth rejection within timeout")
+            .expect("client receives auth rejection");
+        match event {
+            InboundMediaEvent::Control(ControlMessage::AuthResult {
+                accepted,
+                reason,
+                topology,
+                ..
+            }) => {
+                assert!(!accepted);
+                assert_eq!(reason, "invalid access password");
+                assert!(topology.is_none());
+            }
+            other => panic!("expected rejected AuthResult, got {other:?}"),
+        }
+        assert_eq!(
+            backend_calls.load(Ordering::SeqCst),
+            0,
+            "wrong password must never initialize the backend or trigger RDP->console handoff"
+        );
+        let events: Vec<HostEvent> = std::iter::from_fn(|| events_rx.try_recv().ok()).collect();
+        assert!(events.iter().any(|event| matches!(
+            event,
+            HostEvent::SessionEnded { reason, .. }
+                if reason == "authentication rejected: invalid access password"
         )));
     }
 

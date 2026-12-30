@@ -11,8 +11,8 @@ use super::devices_model::{
 use super::dialogs::{PeerEditorDialog, QuickConnectDialog};
 use super::{
     DesktopApp, Page, RdpBlockDialogKind, clipboard_policy_combo, config,
-    is_local_rdp_session_without_software_override, is_rdp_session_error, projection,
-    should_block_local_rdp_hosting, theme,
+    has_rdp_auto_handoff_capability, is_local_rdp_session_without_software_override,
+    is_rdp_session_error, projection, should_prompt_rdp_handoff_auth, theme,
 };
 use crate::config::{
     MAX_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_FPS, MIN_SUPPORTED_BITRATE_KBPS, MIN_SUPPORTED_FPS,
@@ -559,22 +559,49 @@ impl DesktopApp {
                     "开放局域网直连或信令注册，凭本机访问密码（或显式免密）接收远程桌面连接。",
                 );
                 if host_resp.clicked() && !hosting_now {
-                    if should_block_local_rdp_hosting(
+                    self.cfg.enable_hosting();
+                    self.save_config();
+                    // Suppress the passive guard modal inside `start_services` when we are about
+                    // to trigger the one-time UAC helper install directly on this click.
+                    let need_one_time_auth = should_prompt_rdp_handoff_auth(
                         true,
+                        self.rdp_handoff_ready,
                         self.windows_service_running,
                         is_local_rdp_session_without_software_override(),
-                    ) {
-                        self.open_rdp_block_dialog(RdpBlockDialogKind::LocalHostInRdp);
+                    );
+                    if need_one_time_auth {
+                        self.local_rdp_session_warned = true;
+                    }
+                    self.start_services();
+                    #[cfg(windows)]
+                    if need_one_time_auth {
+                        match self.authorize_rdp_handoff_helper() {
+                            Ok(()) => {
+                                self.notify(
+                                    "已开启允许被控待连接并完成自动断 RDP 授权（零后台常驻）",
+                                    false,
+                                );
+                            }
+                            Err(err) => {
+                                self.open_rdp_block_dialog(
+                                    RdpBlockDialogKind::LocalHostNeedsHandoffAuth,
+                                );
+                                self.notify(
+                                    format!("待连接已开启，但自动断 RDP 切换尚未完成授权：{err}"),
+                                    true,
+                                );
+                            }
+                        }
+                    } else if is_local_rdp_session_without_software_override() {
                         self.notify(
-                            "已拦截：当前处于 Windows 远程桌面 (RDP) 会话，请先断开 RDP 或启用后台受控系统服务",
-                            true,
+                            "已开启允许被控待连接（当前处于 RDP，远端连入验密通过后将自动断开 RDP 切回物理显卡）",
+                            false,
                         );
                     } else {
-                        self.cfg.enable_hosting();
-                        self.save_config();
-                        self.start_services();
                         self.notify("已开启允许被控模式", false);
                     }
+                    #[cfg(not(windows))]
+                    self.notify("已开启允许被控模式", false);
                 }
             });
         });
@@ -699,12 +726,64 @@ impl DesktopApp {
             ui.add_space(12.0);
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.label(RichText::new("Windows 无人值守系统服务").size(15.0).strong());
+                ui.label(
+                    RichText::new("RDP 待连接自动切换与可选无人值守服务")
+                        .size(15.0)
+                        .strong(),
+                );
                 ui.add_space(4.0);
+                if self.rdp_handoff_ready {
+                    ui.colored_label(
+                        theme::STATUS_ONLINE,
+                        "● 自动断 RDP 切换助手已就绪（零后台常驻 · 平时不干扰正常 RDP，仅在远端验密连入时自动切回物理显卡）",
+                    );
+                    ui.add_space(4.0);
+                    if ui.small_button("撤销自动断 RDP 切换授权").clicked() {
+                        match prismadesk_host::uninstall_handoff_helper("--uninstall-rdp-handoff") {
+                            Ok(()) => {
+                                self.rdp_handoff_ready = prismadesk_host::is_handoff_ready();
+                                self.rdp_handoff_ready_atomic
+                                    .store(self.rdp_handoff_ready, std::sync::atomic::Ordering::Release);
+                                self.notify("已移除按需控制台切换助手", false);
+                            }
+                            Err(err) => self.notify(err, true),
+                        }
+                    }
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "推荐：仅需一次授权，即可在远程 RDP 会话中直接开启待连接，远端连入验密通过时自动断掉 RDP 切回物理显卡（平时 0 后台进程、不锁程序文件、不影响正常 RDP 使用）。",
+                        )
+                        .color(theme::TEXT_SECONDARY)
+                        .size(12.5),
+                    );
+                    ui.add_space(6.0);
+                    if theme::primary_button(ui, "一键授权自动断 RDP 切换（零后台常驻）", true)
+                        .clicked()
+                    {
+                        match self.authorize_rdp_handoff_helper() {
+                            Ok(()) => self.notify(
+                                "已完成自动断 RDP 切换授权！现在可在 RDP 中随时开启待连接",
+                                false,
+                            ),
+                            Err(err) => self.notify(err, true),
+                        }
+                    }
+                }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("可选：开机锁屏 / UAC 安全桌面常驻系统服务")
+                        .size(13.5)
+                        .strong(),
+                );
+                ui.add_space(2.0);
                 if self.windows_service_running {
                     ui.colored_label(
                         theme::STATUS_ONLINE,
-                        "● 系统服务正在运行（免 RDP · 支持开机锁屏、UAC 与物理显卡直连）",
+                        "● 系统服务正在运行（支持冷启动未登录锁屏界面与全屏 UAC 直连）",
                     );
                     ui.add_space(6.0);
                     if ui.button("停用并卸载后台系统服务").clicked() {
@@ -718,12 +797,12 @@ impl DesktopApp {
                     }
                 } else {
                     ui.label(
-                        RichText::new("安装为系统服务后，即使无人登录或处于锁屏/UAC 界面，也可直接连入物理控制台。")
+                        RichText::new("仅在需要冷启动无人登录开机锁屏直连或操作全屏 UAC 安全桌面时启用；日常桌面与 RDP 待连接无需开启此常驻服务。")
                             .color(theme::TEXT_SECONDARY)
-                            .size(12.5),
+                            .size(12.0),
                     );
                     ui.add_space(6.0);
-                    if theme::primary_button(ui, "启用后台受控系统服务", true).clicked() {
+                    if ui.button("启用开机锁屏无人值守系统服务").clicked() {
                         self.cfg.enable_hosting();
                         self.save_config();
                         match crate::service_win::install_and_start(&self.cfg_path) {
@@ -786,19 +865,25 @@ impl DesktopApp {
             if let Some(error) = &status.last_error {
                 ui.colored_label(theme::STATUS_ERR, error);
             }
-            if should_block_local_rdp_hosting(
-                hosting_now,
-                self.windows_service_running,
-                is_local_rdp_session_without_software_override(),
-            ) && !status
-                .last_error
-                .as_deref()
-                .is_some_and(is_rdp_session_error)
-            {
-                ui.colored_label(
-                    theme::STATUS_WARN,
-                    "⚠ 当前处于 Windows 远程桌面 (RDP) 会话，受控抓屏已拦截：请断开 RDP 或启用后台受控系统服务",
-                );
+            if hosting_now && is_local_rdp_session_without_software_override() {
+                if has_rdp_auto_handoff_capability(
+                    self.rdp_handoff_ready,
+                    self.windows_service_running,
+                ) {
+                    ui.colored_label(
+                        theme::STATUS_ONLINE,
+                        "● 当前处于 RDP 会话 · 待连接已就绪（远端连入并通过密码验证后将自动断开 RDP 切换至物理显卡）",
+                    );
+                } else if !status
+                    .last_error
+                    .as_deref()
+                    .is_some_and(is_rdp_session_error)
+                {
+                    ui.colored_label(
+                        theme::STATUS_WARN,
+                        "⚠ 当前处于 RDP 会话：待连接监听已启动，但尚未授权自动断 RDP 切换助手，请点击上方按钮完成一次性授权",
+                    );
+                }
             }
             if !status.sessions.is_empty() {
                 ui.add_space(6.0);
@@ -1084,20 +1169,27 @@ impl DesktopApp {
                         next.max_bitrate_kbps = self.draft.max_bitrate_kbps;
                         next.direct_port = self.draft.direct_port;
                         next.ffmpeg = self.draft.ffmpeg.clone();
-                        if next.role_mode == RoleMode::HostOrPeer
-                            && should_block_local_rdp_hosting(
-                                next.is_hosting_enabled(),
-                                self.windows_service_running,
-                                is_local_rdp_session_without_software_override(),
-                            )
-                        {
-                            self.open_rdp_block_dialog(RdpBlockDialogKind::LocalHostInRdp);
-                        } else if let Err(err) = config::save(&next, &self.cfg_path) {
+                        if let Err(err) = config::save(&next, &self.cfg_path) {
                             self.notify(format!("保存配置失败：{err}"), true);
                         } else {
+                            let need_handoff_prompt = next.role_mode == RoleMode::HostOrPeer
+                                && should_prompt_rdp_handoff_auth(
+                                    next.is_hosting_enabled(),
+                                    self.rdp_handoff_ready,
+                                    self.windows_service_running,
+                                    is_local_rdp_session_without_software_override(),
+                                );
                             self.cfg = next.clone();
                             self.draft = next;
+                            if need_handoff_prompt {
+                                self.local_rdp_session_warned = true;
+                            }
                             self.start_services();
+                            if need_handoff_prompt {
+                                self.open_rdp_block_dialog(
+                                    RdpBlockDialogKind::LocalHostNeedsHandoffAuth,
+                                );
+                            }
                             self.notify("设置已保存并生效", false);
                         }
                     }

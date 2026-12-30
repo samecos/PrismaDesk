@@ -209,6 +209,17 @@ impl WinBackend {
             .unwrap_or_default()
             .trim()
             .to_ascii_lowercase();
+        let mut did_console_handoff = false;
+        if mode != "software" && prismadesk_host::needs_console_handoff() {
+            match prismadesk_host::handoff_current_session_to_console() {
+                Ok(switched) => {
+                    did_console_handoff = switched;
+                }
+                Err(handoff_err) => {
+                    return Err(handoff_err);
+                }
+            }
+        }
         if let Some(guidance) = rdp_session_entry_rejection(
             &mode,
             prismadesk_host::capture_dxgi_wgc::is_remote_desktop_session(),
@@ -221,9 +232,11 @@ impl WinBackend {
         if !PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire) {
             wake_local_displays();
         }
+        let nvenc_attempts = if did_console_handoff { 12 } else { 3 };
         if mode != "mf"
             && mode != "software"
-            && let Some(hardware) = try_nvenc_path_with_wake_retry()
+            && let Some(hardware) =
+                try_nvenc_path_with_wake_retry(nvenc_attempts, did_console_handoff)
         {
             let (dxgi, gpu, device, mut topology) = hardware;
             topology.privacy_blank_screen = PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire);
@@ -273,7 +286,15 @@ impl WinBackend {
             SoftwareEncoder::Mf => "GDI + Media Foundation H.264",
             SoftwareEncoder::Ffmpeg => "GDI + FFmpeg x264",
         };
-        let gdi = GdiCapture::new(adapter_name)?;
+        let gdi = match GdiCapture::new(adapter_name) {
+            Ok(gdi) => gdi,
+            Err(err) if did_console_handoff => {
+                return Err(format!(
+                    "已自动断开 RDP 切回物理控制台，但本机物理显卡未检测到可用显示器输出（若主机未插物理显示器，请接入 HDMI 欺骗器或启用 PrismaDesk IDD 虚拟显示器驱动）：{err}"
+                ));
+            }
+            Err(err) => return Err(err),
+        };
         let mut topology = gdi.topology();
         topology.privacy_blank_screen = PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire);
         warn!(
@@ -397,21 +418,29 @@ fn wake_local_displays() {
     }
 }
 
-/// Tries the DXGI + NVENC path up to three times, sleeping 250 ms between attempts.
+/// Tries the DXGI + NVENC path up to `max_attempts` times, sleeping 250 ms between attempts.
 ///
-/// The retry gives a display adapter woken from standby time to bring up DXGI capture and an
-/// NVENC session; returns the first success, or `None` once all three attempts have failed.
-fn try_nvenc_path_with_wake_retry() -> Option<(
+/// The retry gives a display adapter woken from standby (or freshly handed off from an RDP
+/// session via `tscon /dest:console`) time to bring up WDDM outputs, DXGI capture and an NVENC
+/// session; returns the first success, or `None` once all attempts have failed.
+fn try_nvenc_path_with_wake_retry(
+    max_attempts: usize,
+    rewake_each_retry: bool,
+) -> Option<(
     DxgiWgcCaptureBackend,
     GpuCapabilityProfile,
     *mut c_void,
     DisplayTopology,
 )> {
-    for attempt in 0..3 {
+    let attempts = max_attempts.max(1);
+    for attempt in 0..attempts {
+        if attempt > 0 && rewake_each_retry && !PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire) {
+            wake_local_displays();
+        }
         if let Some(found) = try_nvenc_path() {
             return Some(found);
         }
-        if attempt < 2 {
+        if attempt + 1 < attempts {
             std::thread::sleep(Duration::from_millis(250));
         }
     }

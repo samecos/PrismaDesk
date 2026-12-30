@@ -46,6 +46,8 @@ pub mod capture_dxgi_wgc;
 /// Win32 clipboard synchronization with PlainText, HTML and PNG/CF_DIB codecs and echo
 /// suppression.
 pub mod clipboard_win;
+/// On-demand, zero-daemon RDP-to-physical-console handoff helper (`PrismaDeskConsoleHandoff`).
+pub mod console_handoff;
 /// Topmost click-through "remote control in progress" banner shown on the controlled desktop
 /// only while at least one authenticated remote-control session is active.
 pub mod control_banner;
@@ -79,6 +81,7 @@ pub mod virtual_display;
 pub use audio_wasapi::*;
 pub use capture_dxgi_wgc::*;
 pub use clipboard_win::*;
+pub use console_handoff::*;
 pub use control_banner::*;
 pub use display_reconciler::*;
 pub use encode_nvenc::*;

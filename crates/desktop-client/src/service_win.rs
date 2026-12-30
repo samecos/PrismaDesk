@@ -14,13 +14,15 @@
 //! - `run_service_dispatcher` is the `--service` entry point that hands control to the
 //!   Service Control Manager (SCM) through `StartServiceCtrlDispatcherW`.
 //!
-//! The service runs in Session 0 as `NT AUTHORITY\SYSTEM` and its supervisor loop automatically:
-//! 1. Reattaches a `WTSDisconnected` user session to the physical GPU console via
-//!    `tscon.exe <sid> /dest:console` when the physical console has no user attached.
+//! The service runs in Session 0 as `NT AUTHORITY\SYSTEM` and its supervisor loop:
+//! 1. Never runs background `tscon` polling when idle, so normal Windows RDP sessions,
+//!    transient RDP auto-reconnects, and physical lock-screen privacy are never disturbed.
 //! 2. Spawns and supervises `<exe> --console-host --config "<cfg>"` inside the active
-//!    physical console session (`WTSGetActiveConsoleSessionId()`) using `winlogon.exe`'s
-//!    duplicated `SYSTEM` primary token so DXGI Desktop Duplication and input injection
-//!    work across normal desktops, Lock/Login Screen (`WinSta0\Winlogon`), and UAC prompts.
+//!    user session (preferring an active RDP user session when the physical console sits at an
+//!    empty Winlogon screen, or the physical console session otherwise) using `winlogon.exe`'s
+//!    duplicated `SYSTEM` primary token. Only after an inbound PrismaDesk peer passes
+//!    `Authenticate` password verification does `WinBackend::new` hand an RDP session back to
+//!    the physical GPU console in-place.
 //!
 //! All Win32 APIs are declared in the `unsafe extern "system"` blocks below. Handles and
 //! WTS/environment allocations are wrapped in RAII guards so early error returns release them.
@@ -28,9 +30,7 @@
 use std::ffi::{OsStr, OsString, c_void};
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::ptr;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
@@ -190,8 +190,8 @@ const ERROR_SERVICE_MARKED_FOR_DELETE: DWORD = 1072;
 // WTS constants
 /// WTS API handle value selecting the local server (`null_mut`).
 const WTS_CURRENT_SERVER_HANDLE: HANDLE = ptr::null_mut();
-/// WTS connect state value for a disconnected session.
-const WTS_DISCONNECTED: i32 = 4;
+/// WTS connect state value for an active logged-in session (`WTSActive`).
+const WTS_ACTIVE: i32 = 0;
 /// `WTS_INFO_CLASS` value selecting the user name in `WTSQuerySessionInformationW`.
 const WTS_USER_NAME: DWORD = 5;
 /// Sentinel returned by `WTSGetActiveConsoleSessionId` when no session is attached to the console.
@@ -1434,28 +1434,18 @@ fn sleep_interruptible(total: Duration) {
 
 /// Service supervisor loop that runs on the dispatcher thread until `STOP_REQUESTED` is set.
 ///
-/// Each iteration heals disconnected sessions, checks the current console session id, clears
-/// a finished child, restarts the child when the console session changes, and spawns a new
-/// `--console-host` when none is active and the console session id is valid. Spawns are
-/// throttled to one attempt per 1.5 seconds and the loop sleeps one interruptible second per
-/// iteration. Any active child is terminated when the loop exits.
+/// Never runs unsolicited `tscon` in the background, leaving normal Windows RDP usage,
+/// transient RDP reconnects and physical lock-screen privacy untouched. When the physical
+/// console has no logged-in user and an active RDP user session exists, supervises
+/// `--console-host` inside that active user session so an inbound authenticated PrismaDesk
+/// connection can hand the session back to the physical console in-place without killing or
+/// respawning the host worker.
 fn supervisor_loop(cfg_path: &Path) {
     let mut active_child: Option<ActiveChild> = None;
-    let mut last_tscon_attempt: Option<Instant> = None;
     let mut last_spawn_attempt: Option<Instant> = None;
 
     while !STOP_REQUESTED.load(Ordering::SeqCst) {
-        // 1. Heal any WTSDisconnected user session back to the physical GPU console.
-        heal_disconnected_session_to_console(&mut last_tscon_attempt);
-
-        if STOP_REQUESTED.load(Ordering::SeqCst) {
-            break;
-        }
-
-        // 2. Supervise `--console-host` inside the active physical console session.
-        // SAFETY: `WTSGetActiveConsoleSessionId` takes no pointers and returns
-        // `INVALID_SESSION_ID` when no session is attached to the console.
-        let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
+        let target_sid = select_target_host_session_id();
 
         if let Some(child) = active_child.as_ref() {
             if child.has_exited() {
@@ -1465,11 +1455,11 @@ fn supervisor_loop(cfg_path: &Path) {
                     child.session_id
                 );
                 active_child = None;
-            } else if child.session_id != console_sid {
+            } else if child.session_id != target_sid {
                 tracing::info!(
-                    "Active console session changed {} -> {}; restarting --console-host",
+                    "Target host session changed {} -> {}; restarting --console-host",
                     child.session_id,
-                    console_sid
+                    target_sid
                 );
                 if let Some(old) = active_child.take() {
                     old.terminate();
@@ -1479,15 +1469,15 @@ fn supervisor_loop(cfg_path: &Path) {
             }
         }
 
-        if active_child.is_none() && console_sid != INVALID_SESSION_ID {
+        if active_child.is_none() && target_sid != INVALID_SESSION_ID {
             let ready = last_spawn_attempt
                 .map_or(true, |t| t.elapsed() >= Duration::from_millis(1_500));
             if ready {
                 last_spawn_attempt = Some(Instant::now());
-                match spawn_console_host_in_session(console_sid, cfg_path) {
+                match spawn_console_host_in_session(target_sid, cfg_path) {
                     Ok(child) => {
                         tracing::info!(
-                            "Spawned --console-host pid={} in console session {}",
+                            "Spawned --console-host pid={} in session {}",
                             child.pid,
                             child.session_id
                         );
@@ -1495,7 +1485,7 @@ fn supervisor_loop(cfg_path: &Path) {
                     }
                     Err(e) => {
                         tracing::warn!(
-                            "Failed to spawn --console-host in session {console_sid}: {e}"
+                            "Failed to spawn --console-host in session {target_sid}: {e}"
                         );
                     }
                 }
@@ -1549,31 +1539,23 @@ fn session_username(session_id: u32) -> Option<String> {
     }
 }
 
-/// Reattaches a disconnected user session to the physical console when the console has no user.
+/// Selects the session in which `--console-host` should stand by.
 ///
-/// Does nothing for 10 seconds after a previous attempt or when the active console session
-/// already has a user name. Otherwise scans WTS sessions for the first non-zero, non-console
-/// session in the `WTSDisconnected` state that has a user name and runs
-/// `C:\Windows\System32\tscon.exe <sid> /dest:console` without a console window, logging the
-/// exit status and output. Afterwards waits up to 800 ms (interruptibly on `STOP_REQUESTED`)
-/// for the console handoff to settle.
-fn heal_disconnected_session_to_console(last_attempt: &mut Option<Instant>) {
-    if last_attempt.map_or(false, |t| t.elapsed() < Duration::from_secs(10)) {
-        return;
-    }
-
+/// When the physical console already has a logged-in user, keeps `--console-host` on the
+/// physical console. When the physical console sits at an empty `Winlogon` placeholder because
+/// the user is actively working over Windows RDP (`WTS_ACTIVE`), places `--console-host` in
+/// that active RDP user session (network standby only, zero `tscon` until an authenticated
+/// PrismaDesk peer connects). Falls back to `console_sid` for pre-logon / lock-screen standby.
+fn select_target_host_session_id() -> DWORD {
     // SAFETY: `WTSGetActiveConsoleSessionId` takes no pointers.
     let console_sid = unsafe { WTSGetActiveConsoleSessionId() };
-    if console_sid == INVALID_SESSION_ID {
-        return;
-    }
-    if session_username(console_sid).is_some() {
-        return;
+    if console_sid != INVALID_SESSION_ID && session_username(console_sid).is_some() {
+        return console_sid;
     }
 
-    // SAFETY: the enumeration buffer is only read when the call succeeds, contains `count`
-    // entries and is freed by `WtsMemGuard` after the slice is last used.
-    let target: Option<(u32, String)> = unsafe {
+    // SAFETY: the enumeration buffer is only read when `WTSEnumerateSessionsW` succeeds and is
+    // freed by `WtsMemGuard` before return.
+    unsafe {
         let mut info_ptr: *mut WTS_SESSION_INFOW = ptr::null_mut();
         let mut count: DWORD = 0;
         let ok = WTSEnumerateSessionsW(
@@ -1583,65 +1565,21 @@ fn heal_disconnected_session_to_console(last_attempt: &mut Option<Instant>) {
             &mut info_ptr,
             &mut count,
         );
-        if ok == 0 || info_ptr.is_null() {
-            return;
-        }
-        let _guard = WtsMemGuard(info_ptr.cast());
-
-        let sessions = std::slice::from_raw_parts(info_ptr, count as usize);
-        let mut found = None;
-        for s in sessions {
-            if s.session_id == 0 || s.session_id == console_sid {
-                continue;
-            }
-            if s.state == WTS_DISCONNECTED {
-                if let Some(user) = session_username(s.session_id) {
-                    found = Some((s.session_id, user));
-                    break;
+        if ok != 0 && !info_ptr.is_null() {
+            let _guard = WtsMemGuard(info_ptr.cast());
+            let sessions = std::slice::from_raw_parts(info_ptr, count as usize);
+            for s in sessions {
+                if s.session_id == 0 || s.session_id == console_sid {
+                    continue;
+                }
+                if s.state == WTS_ACTIVE && session_username(s.session_id).is_some() {
+                    return s.session_id;
                 }
             }
         }
-        found
-    };
-
-    let Some((target_sid, username)) = target else {
-        return;
-    };
-
-    *last_attempt = Some(Instant::now());
-    tracing::info!(
-        "Physical console session {console_sid} has no user; reattaching disconnected session \
-         {target_sid} (user '{username}') to console via tscon.exe"
-    );
-
-    let tscon_path = r"C:\Windows\System32\tscon.exe";
-    match Command::new(tscon_path)
-        .arg(target_sid.to_string())
-        .arg("/dest:console")
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    {
-        Ok(output) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            tracing::info!(
-                "tscon.exe {target_sid} /dest:console exited with status={} stdout='{}' stderr='{}'",
-                output.status,
-                stdout,
-                stderr
-            );
-        }
-        Err(e) => {
-            tracing::warn!("Failed to execute {tscon_path}: {e}");
-        }
     }
 
-    // Give Windows a brief moment to complete the console handoff so
-    // WTSGetActiveConsoleSessionId() reflects `target_sid`.
-    let wait_deadline = Instant::now() + Duration::from_millis(800);
-    while Instant::now() < wait_deadline && !STOP_REQUESTED.load(Ordering::SeqCst) {
-        thread::sleep(Duration::from_millis(100));
-    }
+    console_sid
 }
 
 /// Finds the process id of `winlogon.exe` running in `target_session_id`.

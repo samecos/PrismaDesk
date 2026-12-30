@@ -93,15 +93,14 @@ pub fn host(cfg: AppConfig, secs: u64) -> Result<(), Box<dyn std::error::Error>>
     Ok(())
 }
 
-/// Long-running headless host worker spawned inside the physical Windows console session by
+/// Long-running headless host worker spawned inside the active Windows session by
 /// `PrismaDeskService` (`--console-host`).
 ///
-/// Forces hosting on, then starts a `HostAgent` and LAN discovery. Every second it publishes the
-/// live host state into the beacon (the bound direct port while the listener is running, and the
-/// busy flag while sessions exist). It automatically hot-reloads `cfg_path` whenever the file's
-/// modification time changes (for example when the user saves updated settings in the desktop
-/// GUI): the current agent and discovery are stopped, the shared status is reset, and a fresh
-/// pair is started from the reloaded, hosting-enabled configuration.
+/// Starts a `HostAgent` and LAN discovery respecting `cfg.is_hosting_enabled()`. Every second it
+/// publishes the live host state into the beacon (the bound direct port while the listener is
+/// running, and the busy flag while sessions exist). It automatically hot-reloads `cfg_path`
+/// whenever the file's modification time changes (for example when the user saves updated settings
+/// or switches back to strict `ControllerOnly` mode in the desktop GUI).
 ///
 /// # Errors
 ///
@@ -112,7 +111,6 @@ pub fn console_host(
     mut cfg: AppConfig,
     cfg_path: std::path::PathBuf,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    cfg.enable_hosting();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
@@ -165,10 +163,9 @@ pub fn console_host(
             let cur_mtime = std::fs::metadata(&cfg_path).and_then(|m| m.modified()).ok();
             if cur_mtime.is_some() && cur_mtime != last_mtime {
                 last_mtime = cur_mtime;
-                // Reload and force hosting back on: the service exists to host, and the fresh
-                // host pieces must not inherit counts from the replaced agent.
-                let (mut reloaded, _) = crate::config::load_or_create_at(Some(&cfg_path));
-                reloaded.enable_hosting();
+                // Reload and honor the user's saved role mode (`ControllerOnly` vs `HostOrPeer`)
+                // instead of overriding an explicit switch back to controller-only mode.
+                let (reloaded, _) = crate::config::load_or_create_at(Some(&cfg_path));
                 cfg = reloaded;
                 agent.stop();
                 if let Some(mut d) = discovery.take() {

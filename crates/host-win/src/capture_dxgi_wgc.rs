@@ -22,8 +22,9 @@ use prismadesk_proto::{
 };
 use thiserror::Error;
 
-/// User-facing guidance returned when physical DXGI capture is blocked by an active RDP session.
-pub const RDP_SESSION_GUIDANCE: &str = "当前处于 Windows 远程桌面 (RDP) 会话，已直接拦截抓屏连接：RDP 间接显示驱动不支持物理显卡 DXGI 桌面复制。请先断开 Windows 远程桌面 (RDP) 连接并在物理控制台桌面运行受控端，或启用 PrismaDesk 后台系统服务（--install-service）实现免 RDP 直连";
+/// User-facing guidance returned when physical DXGI capture is blocked by an active RDP session
+/// because the on-demand console handoff helper has not been authorized yet.
+pub const RDP_SESSION_GUIDANCE: &str = "当前处于 Windows 远程桌面 (RDP) 会话，尚未授权按需控制台切换助手，无法自动断开 RDP 切换至物理显卡 DXGI 桌面复制。请在受控端 PrismaDesk 点击「一键授权自动断 RDP 切换」（零后台常驻），或先手动断开 RDP 连接";
 
 /// Returns whether the current process runs inside a Windows Remote Desktop Services (RDP) session.
 pub fn is_remote_desktop_session() -> bool {
