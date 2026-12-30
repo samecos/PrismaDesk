@@ -289,6 +289,14 @@ fn point_in_pin_hot_zone(screen: egui::Rect, pos: egui::Pos2) -> bool {
     dx >= -half_band && dx <= half_band && dy >= 0.0 && dy <= PIN_BAR_HOT_ZONE_HEIGHT
 }
 
+/// Returns whether the top-edge connection-bar hot zone should activate for the current frame.
+///
+/// Active mouse drags (`dragging == true`) suppress hot-zone activation so dragging a remote
+/// window to the top edge of the monitor never pops the connection bar over its title bar.
+fn pin_hot_zone_active(dragging: bool, screen: egui::Rect, pointer: Option<egui::Pos2>) -> bool {
+    !dragging && pointer.is_some_and(|pos| point_in_pin_hot_zone(screen, pos))
+}
+
 /// Returns whether the cockpit should use the chrome-less immersive remote layout.
 fn immersive_layout_active(fullscreen: bool, page: Page, session_count: usize) -> bool {
     fullscreen && page == Page::Remote && session_count > 0
@@ -5088,11 +5096,17 @@ impl DesktopApp {
     }
 
     /// Advances the unified connection-bar auto-hide gate for either immersive fullscreen or
-    /// windowed-pure session mode. An open popover keeps the bar pinned visible for the frame.
+    /// windowed-pure session mode. An open popover keeps the bar pinned visible for the frame,
+    /// while an active mouse drag suppresses top-edge hot-zone reveals so dragging remote windows
+    /// to the top of the screen never pops the bar over the title bar.
     fn update_pin_bar_gate(&mut self, screen_rect: egui::Rect) -> bool {
         let is_immersive = self.immersive_active();
         let pointer = self.raw_pointer_pos;
-        let in_hot_zone = pointer.is_some_and(|pos| point_in_pin_hot_zone(screen_rect, pos));
+        let dragging = self
+            .sessions
+            .get(self.active_session_idx)
+            .is_some_and(|v| v.held_inputs.held_button_count() > 0);
+        let in_hot_zone = pin_hot_zone_active(dragging, screen_rect, pointer);
         let bar_rect = self.active_bar_rect.or(self.pin_bar_rect);
         let in_popover = self.session_popover.is_some()
             && pointer.is_some_and(|pos| {
@@ -5826,6 +5840,9 @@ impl DesktopApp {
                         .satellite_focus_seen
                         .insert(win.display_id, focused);
                     if prev_focused != Some(focused) {
+                        if !focused {
+                            viewer.satellite_pointer_down.remove(&win.display_id);
+                        }
                         viewer.satellites.emit_viewport_focus(
                             win.display_id,
                             win.generation,
@@ -6065,10 +6082,15 @@ impl DesktopApp {
 
                         // Microsoft Windows App-style top-center auto-hiding connection bar driven
                         // by `EdgeHoverGate` (180 ms dwell in the narrow centered band, 600 ms
-                        // linger on leave, independent pin toggle).
+                        // linger on leave, independent pin toggle). Suppress hot-zone reveals
+                        // during active mouse drags so dragging a window to the top edge stays
+                        // uninterrupted.
                         let pointer_pos = ui.input(|i| i.pointer.hover_pos());
-                        let in_hot_zone =
-                            pointer_pos.is_some_and(|p| point_in_pin_hot_zone(rect, p));
+                        let sat_dragging = dragged
+                            || viewer.satellite_pointer_down.contains(&win.display_id)
+                            || viewer.held_inputs.held_button_count() > 0
+                            || ui.input(|i| i.pointer.any_down());
+                        let in_hot_zone = pin_hot_zone_active(sat_dragging, rect, pointer_pos);
                         let prev_bar_rect =
                             viewer.satellite_pin_bar_rects.get(&win.display_id).copied();
                         let gate = viewer.satellite_pin_bars.entry(win.display_id).or_default();
@@ -8529,15 +8551,6 @@ fn sync_satellite_windows_with_preferred(
         viewer.root_projected_display = None;
     }
     let secondary_ids: BTreeSet<u32> = displays.iter().map(|d| d.display_id).collect();
-    let sync_track_displays: Vec<(u16, u32)> = if cfg!(not(windows)) {
-        track_displays
-            .iter()
-            .copied()
-            .filter(|(_, did)| secondary_ids.contains(did))
-            .collect()
-    } else {
-        track_displays.clone()
-    };
     let sync_track_bindings: Vec<(u16, u32, u64)> = if cfg!(not(windows)) {
         track_bindings
             .iter()
@@ -8583,10 +8596,14 @@ fn sync_satellite_windows_with_preferred(
         },
     );
     viewer.satellite_sink_tracks = next_sink_tracks;
+    // Commit the full subscribed track/binding snapshot (including any root-projected or
+    // manually closed displays) so `satellite_track_set_changed` and
+    // `prune_manually_closed_displays` compare like-for-like across frames instead of
+    // resyncing and releasing held inputs on every tick.
     commit_satellite_sync_cache(
         &report.result,
-        &sync_track_displays,
-        &sync_track_bindings,
+        &track_displays,
+        &track_bindings,
         &report.actual_bindings,
         &mut viewer.satellite_track_displays,
         &mut viewer.satellite_track_bindings,
@@ -16171,5 +16188,86 @@ mod tests {
         assert!(!should_release_viewer_on_main_focus_loss(owner, sid_a));
         assert!(should_release_viewer_on_main_focus_loss(owner, sid_b));
         assert!(should_release_viewer_on_main_focus_loss(None, sid_a));
+    }
+
+    #[test]
+    fn commit_satellite_sync_cache_full_subscription_prevents_every_frame_resync_and_hold_release()
+    {
+        // Two subscribed remote displays: display 10 is projected in the ROOT window on macOS and
+        // display 20 is opened as a secondary satellite window.
+        let full_displays = vec![(1u16, 10u32), (2u16, 20u32)];
+        let full_bindings = vec![(1u16, 10u32, 1u64), (2u16, 20u32, 1u64)];
+        let secondary_actual = vec![(2u16, 20u32, 1u64)];
+
+        let mut cached_displays = Vec::new();
+        let mut cached_bindings = Vec::new();
+        commit_satellite_sync_cache(
+            &Ok(()),
+            &full_displays,
+            &full_bindings,
+            &secondary_actual,
+            &mut cached_displays,
+            &mut cached_bindings,
+        );
+
+        // Next poll compares the full live subscription against the cache; it must stay clean so
+        // sync_satellite_windows_with_preferred is not re-entered every frame to release held
+        // mouse buttons.
+        assert!(
+            !satellite_subscription_changed(
+                &cached_displays,
+                &cached_bindings,
+                &full_displays,
+                &full_bindings,
+            ),
+            "full-subscription cache must match subscribed tracks when a display is root-projected"
+        );
+
+        // Manually closing secondary display 20 must stay suppressed across later sync checks
+        // while the subscription itself is unchanged.
+        let mut closed = BTreeSet::from([20u32]);
+        prune_manually_closed_displays(&mut closed, &cached_displays, &full_displays);
+        assert!(
+            closed.contains(&20),
+            "manual close of secondary display must survive unchanged full subscription"
+        );
+
+        // A real decoder generation change still triggers a resync.
+        let updated_bindings = vec![(1u16, 10u32, 1u64), (2u16, 20u32, 2u64)];
+        assert!(satellite_subscription_changed(
+            &cached_displays,
+            &cached_bindings,
+            &full_displays,
+            &updated_bindings,
+        ));
+
+        // A failed sync records actual rollback bindings, which differ from the full target and
+        // force a retry once backoff clears.
+        commit_satellite_sync_cache(
+            &Err("secondary open failed".into()),
+            &full_displays,
+            &full_bindings,
+            &[],
+            &mut cached_displays,
+            &mut cached_bindings,
+        );
+        assert!(satellite_subscription_changed(
+            &cached_displays,
+            &cached_bindings,
+            &full_displays,
+            &full_bindings,
+        ));
+    }
+
+    #[test]
+    fn pin_hot_zone_active_suppresses_top_bar_reveal_during_active_drag() {
+        let screen = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1920.0, 1080.0));
+        let top_center = Some(egui::pos2(960.0, 2.0));
+        assert!(pin_hot_zone_active(false, screen, top_center));
+        assert!(
+            !pin_hot_zone_active(true, screen, top_center),
+            "dragging a remote window to the top edge must not trigger the pin bar hot zone"
+        );
+        assert!(!pin_hot_zone_active(false, screen, None));
     }
 }

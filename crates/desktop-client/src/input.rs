@@ -99,10 +99,12 @@ impl HeldInputTracker {
     /// Presses add the key, button or touch/stylus contact, releases remove it, and
     /// [`InputEvent::ReleaseAllKeys`] clears everything. Key releases that do not match a recorded
     /// `(scancode, is_extended)` entry fall back to removing every key with the same non-zero
-    /// virtual-key code, covering layout or scancode mismatches. Button presses are stored in press
-    /// order and duplicates are ignored. Touch contacts are keyed by `(surface_id, pointer_id)`;
-    /// stylus contacts are keyed by `surface_id`, and Move updates their last reported state.
-    /// Other event kinds are ignored.
+    /// virtual-key code, covering layout or scancode mismatches. Physical mouse buttons are unique
+    /// across surfaces: pressing an already-held button updates its surface id without duplicating
+    /// it, and releasing a button removes it regardless of which surface received the release (so
+    /// cross-screen drags never leak a held button). Touch contacts are keyed by
+    /// `(surface_id, pointer_id)`; stylus contacts are keyed by `surface_id`, and Move updates
+    /// their last reported state. Other event kinds are ignored.
     pub fn observe(&mut self, event: &InputEvent) {
         match *event {
             InputEvent::KeyboardKey {
@@ -128,17 +130,19 @@ impl HeldInputTracker {
                 button,
                 pressed: true,
             } => {
-                if !self.held_buttons.contains(&(surface_id, button)) {
+                if let Some((sid, _)) = self.held_buttons.iter_mut().find(|(_, btn)| *btn == button)
+                {
+                    *sid = surface_id;
+                } else {
                     self.held_buttons.push((surface_id, button));
                 }
             }
             InputEvent::MouseButton {
-                surface_id,
                 button,
                 pressed: false,
+                ..
             } => {
-                self.held_buttons
-                    .retain(|&(sid, btn)| !(sid == surface_id && btn == button));
+                self.held_buttons.retain(|&(_, btn)| btn != button);
             }
             InputEvent::TouchPoint {
                 surface_id,
@@ -1244,5 +1248,45 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn held_input_tracker_releases_button_across_surfaces_without_leaking() {
+        let mut held = HeldInputTracker::new();
+        held.observe(&InputEvent::MouseButton {
+            surface_id: 1,
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        held.observe(&InputEvent::MouseButton {
+            surface_id: 1,
+            button: MouseButton::Right,
+            pressed: true,
+        });
+        // Re-observing a press on another surface updates surface attribution without duplicating.
+        held.observe(&InputEvent::MouseButton {
+            surface_id: 2,
+            button: MouseButton::Left,
+            pressed: true,
+        });
+        assert_eq!(held.held_button_count(), 2);
+
+        // Releasing Left on surface 3 must clear it even though it was pressed on surface 1/2.
+        held.observe(&InputEvent::MouseButton {
+            surface_id: 3,
+            button: MouseButton::Left,
+            pressed: false,
+        });
+        assert_eq!(held.held_button_count(), 1);
+        assert!(!held.is_empty());
+
+        // Releasing Right on surface 2 clears the final held button.
+        held.observe(&InputEvent::MouseButton {
+            surface_id: 2,
+            button: MouseButton::Right,
+            pressed: false,
+        });
+        assert_eq!(held.held_button_count(), 0);
+        assert!(held.is_empty());
     }
 }

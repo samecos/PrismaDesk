@@ -536,6 +536,24 @@ pub fn decode_ime_result_utf16(units: &[u16], copied_bytes: i32) -> String {
     String::from_utf16_lossy(&units[..count])
 }
 
+/// Expands a Win32 satellite `buttons_mask` into the ordered list of currently held protocol
+/// mouse buttons so `WM_KILLFOCUS`, `WM_CAPTURECHANGED` and `WM_CANCELMODE` can release every
+/// depressed button deterministically.
+#[allow(dead_code)]
+pub(crate) fn buttons_from_mask(mask: u8) -> Vec<prismadesk_proto::MouseButton> {
+    use prismadesk_proto::MouseButton;
+    const BITS: [(u8, MouseButton); 5] = [
+        (1u8 << 0, MouseButton::Left),
+        (1u8 << 1, MouseButton::Right),
+        (1u8 << 2, MouseButton::Middle),
+        (1u8 << 3, MouseButton::Back),
+        (1u8 << 4, MouseButton::Forward),
+    ];
+    BITS.iter()
+        .filter_map(|&(bit, button)| ((mask & bit) != 0).then_some(button))
+        .collect()
+}
+
 #[cfg(windows)]
 /// Windows implementation of the native satellite window manager.
 ///
@@ -610,12 +628,13 @@ mod imp {
         RegisterClassExW, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
         SWP_NOOWNERZORDER, SWP_NOZORDER, SetCursor, SetWindowLongPtrW, SetWindowPlacement,
         SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage, WINDOWPLACEMENT, WM_APP,
-        WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_IME_CHAR, WM_IME_COMPOSITION,
-        WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
-        WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
-        WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
+        WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
+        WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
+        WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN,
+        WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WS_VISIBLE,
     };
     use windows::core::BOOL;
     use windows::core::{Interface, PCSTR, PCWSTR};
@@ -2839,7 +2858,23 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 LRESULT(0)
             }
             WM_KILLFOCUS => {
-                st.buttons_mask = 0;
+                let held = buttons_from_mask(st.buttons_mask);
+                if st.buttons_mask != 0 {
+                    st.buttons_mask = 0;
+                    let _ = ReleaseCapture();
+                }
+                for button in held {
+                    st.input_tx.emit(SatelliteInputEvent::Input {
+                        surface_id: st.surface_id,
+                        generation: st.generation(),
+                        lifecycle: st.lifecycle(),
+                        event: InputEvent::MouseButton {
+                            surface_id: st.surface_id,
+                            button,
+                            pressed: false,
+                        },
+                    });
+                }
                 st.fullscreen_hotkey_down = false;
                 st.input_tx.emit(SatelliteInputEvent::FocusChanged {
                     display_id: st.display_id,
@@ -2848,6 +2883,48 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     focused: false,
                 });
                 LRESULT(0)
+            }
+            WM_CAPTURECHANGED => {
+                // Only synthesize button releases when another window stole mouse capture while
+                // buttons were still held; our own `ReleaseCapture()` runs after clearing
+                // `buttons_mask` to 0 so normal drags stay silent here.
+                if lparam.0 as isize != hwnd.0 as isize && st.buttons_mask != 0 {
+                    let held = buttons_from_mask(st.buttons_mask);
+                    st.buttons_mask = 0;
+                    for button in held {
+                        st.input_tx.emit(SatelliteInputEvent::Input {
+                            surface_id: st.surface_id,
+                            generation: st.generation(),
+                            lifecycle: st.lifecycle(),
+                            event: InputEvent::MouseButton {
+                                surface_id: st.surface_id,
+                                button,
+                                pressed: false,
+                            },
+                        });
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_CANCELMODE => {
+                if st.buttons_mask != 0 {
+                    let held = buttons_from_mask(st.buttons_mask);
+                    st.buttons_mask = 0;
+                    let _ = ReleaseCapture();
+                    for button in held {
+                        st.input_tx.emit(SatelliteInputEvent::Input {
+                            surface_id: st.surface_id,
+                            generation: st.generation(),
+                            lifecycle: st.lifecycle(),
+                            event: InputEvent::MouseButton {
+                                surface_id: st.surface_id,
+                                button,
+                                pressed: false,
+                            },
+                        });
+                    }
+                }
+                DefWindowProcW(hwnd, msg, wparam, lparam)
             }
             WM_MOUSEMOVE => {
                 let (x, y) = unpack_point(lparam);
@@ -7342,5 +7419,27 @@ mod tests {
             .expect("replace on moved monitor");
         assert_ne!(mgr.window_lifecycle(0).unwrap(), lc1);
         assert_eq!(mgr.viewport_windows()[0].monitor.work_left, 1920);
+    }
+
+    #[test]
+    fn buttons_from_mask_expands_all_held_buttons_in_deterministic_order() {
+        use prismadesk_proto::MouseButton;
+
+        assert!(buttons_from_mask(0).is_empty());
+        assert_eq!(buttons_from_mask(1 << 0), vec![MouseButton::Left]);
+        assert_eq!(
+            buttons_from_mask((1 << 0) | (1 << 1) | (1 << 3)),
+            vec![MouseButton::Left, MouseButton::Right, MouseButton::Back]
+        );
+        assert_eq!(
+            buttons_from_mask(0b1_1111),
+            vec![
+                MouseButton::Left,
+                MouseButton::Right,
+                MouseButton::Middle,
+                MouseButton::Back,
+                MouseButton::Forward,
+            ]
+        );
     }
 }

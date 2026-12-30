@@ -30,7 +30,7 @@ use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use block2::RcBlock;
 use bytes::{BufMut, BytesMut};
@@ -43,8 +43,9 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode,
-    CGDisplayPixelsHigh, CGDisplayPixelsWide, CGEvent, CGEventFlags, CGEventTapLocation,
-    CGEventType, CGKeyCode, CGMainDisplayID, CGMouseButton, CGScrollEventUnit,
+    CGDisplayPixelsHigh, CGDisplayPixelsWide, CGEvent, CGEventField, CGEventFlags, CGEventSource,
+    CGEventSourceStateID, CGEventTapLocation, CGEventType, CGKeyCode, CGMainDisplayID,
+    CGMouseButton, CGScrollEventUnit,
 };
 use objc2_core_media::{
     CMFormatDescription, CMSampleBuffer, CMTime,
@@ -225,6 +226,504 @@ fn mac_quality_report(requested: EncodeQualityMode) -> MacQualityReport {
     }
 }
 
+/// Double-click / multi-click time window matching macOS defaults.
+const MAC_MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+/// Maximum pointer drift in global points still recognized as a multi-click sequence.
+const MAC_MULTI_CLICK_MAX_DELTA_PT: f64 = 4.0;
+
+/// Per-button active hold state carried across `MouseDown -> MouseDragged -> MouseUp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct HeldMouseButton {
+    /// Non-zero `kCGMouseEventNumber` pairing down, drag and up events for AppKit/WindowServer.
+    event_number: i64,
+    /// `kCGMouseEventClickState` (1 = single, 2 = double, 3 = triple...) active during this hold.
+    click_state: i64,
+}
+
+/// Last mouse press recorded for multi-click detection.
+#[derive(Debug, Clone, Copy)]
+struct LastClick {
+    button: MouseButton,
+    at: Instant,
+    point: CGPoint,
+    click_state: i64,
+}
+
+/// Pure, testable description of one macOS CoreGraphics mouse event ready for posting.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct PreparedMouseEvent {
+    event_type: CGEventType,
+    button: CGMouseButton,
+    button_number: i64,
+    point: CGPoint,
+    event_number: i64,
+    click_state: i64,
+    delta_x: i64,
+    delta_y: i64,
+    flags: CGEventFlags,
+}
+
+/// Thread-safe CoreGraphics input state shared between `MacBackend::inject_input` and its
+/// off-lock [`HostBackend::input_fast_path`] handle.
+struct MacInputInjector {
+    /// Display `(id, global_bounds)` table for mapping normalized surface coordinates to points.
+    display_bounds: Vec<(u32, CGRect)>,
+    /// Number of input events injected so far.
+    injected: u64,
+    /// Last pointer position in global points, updated by mouse-move events and used for button
+    /// events.
+    last_point: CGPoint,
+    /// Tracked modifier-key state applied as event flags to keyboard, mouse and wheel events.
+    modifiers: Modifiers,
+    /// Active button holds indexed by `[Left, Right, Middle, Back, Forward]`.
+    held_buttons: [Option<HeldMouseButton>; 5],
+    /// Monotonically increasing non-zero sequence assigned to `kCGMouseEventNumber`.
+    next_event_number: i64,
+    /// Last press timestamp/location used to compute `kCGMouseEventClickState`.
+    last_click: Option<LastClick>,
+    /// Windows virtual keys currently held down, released by `ReleaseAllKeys`.
+    pressed_keys: BTreeSet<u16>,
+}
+
+/// Reuses a per-thread `CGEventSource` so synthesized mouse and keyboard sequences share coherent
+/// CoreGraphics session state without sharing non-`Send` CF handles across threads.
+fn with_event_source<R>(f: impl FnOnce(Option<&CGEventSource>) -> R) -> R {
+    thread_local! {
+        static SOURCE: Option<CFRetained<CGEventSource>> =
+            CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
+                .or_else(|| CGEventSource::new(CGEventSourceStateID::HIDSystemState));
+    }
+    SOURCE.with(|src| f(src.as_deref()))
+}
+
+fn mouse_button_slot(button: MouseButton) -> usize {
+    match button {
+        MouseButton::Left => 0,
+        MouseButton::Right => 1,
+        MouseButton::Middle => 2,
+        MouseButton::Back => 3,
+        MouseButton::Forward => 4,
+    }
+}
+
+fn mouse_button_from_slot(slot: usize) -> MouseButton {
+    match slot {
+        0 => MouseButton::Left,
+        1 => MouseButton::Right,
+        2 => MouseButton::Middle,
+        3 => MouseButton::Back,
+        _ => MouseButton::Forward,
+    }
+}
+
+fn cg_mouse_button_info(button: MouseButton) -> (CGMouseButton, i64) {
+    match button {
+        MouseButton::Left => (CGMouseButton::Left, 0),
+        MouseButton::Right => (CGMouseButton::Right, 1),
+        MouseButton::Middle => (CGMouseButton::Center, 2),
+        MouseButton::Back => (CGMouseButton(3), 3),
+        MouseButton::Forward => (CGMouseButton(4), 4),
+    }
+}
+
+fn post_prepared_mouse_event(ev: PreparedMouseEvent) {
+    with_event_source(|source| {
+        if let Some(event) = CGEvent::new_mouse_event(source, ev.event_type, ev.point, ev.button) {
+            CGEvent::set_flags(Some(&event), ev.flags);
+            if ev.event_number != 0 {
+                CGEvent::set_integer_value_field(
+                    Some(&event),
+                    CGEventField::MouseEventNumber,
+                    ev.event_number,
+                );
+            }
+            if ev.click_state != 0 {
+                CGEvent::set_integer_value_field(
+                    Some(&event),
+                    CGEventField::MouseEventClickState,
+                    ev.click_state,
+                );
+            }
+            if ev.button_number >= 2 {
+                CGEvent::set_integer_value_field(
+                    Some(&event),
+                    CGEventField::MouseEventButtonNumber,
+                    ev.button_number,
+                );
+            }
+            if ev.delta_x != 0 {
+                CGEvent::set_integer_value_field(
+                    Some(&event),
+                    CGEventField::MouseEventDeltaX,
+                    ev.delta_x,
+                );
+            }
+            if ev.delta_y != 0 {
+                CGEvent::set_integer_value_field(
+                    Some(&event),
+                    CGEventField::MouseEventDeltaY,
+                    ev.delta_y,
+                );
+            }
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+        }
+    });
+}
+
+impl MacInputInjector {
+    fn new(display_bounds: Vec<(u32, CGRect)>, last_point: CGPoint) -> Self {
+        Self {
+            display_bounds,
+            injected: 0,
+            last_point,
+            modifiers: Modifiers::default(),
+            held_buttons: [None; 5],
+            next_event_number: 1,
+            last_click: None,
+            pressed_keys: BTreeSet::new(),
+        }
+    }
+
+    fn alloc_event_number(&mut self) -> i64 {
+        let num = self.next_event_number;
+        self.next_event_number = self.next_event_number.wrapping_add(1);
+        if self.next_event_number <= 0 {
+            self.next_event_number = 1;
+        }
+        num
+    }
+
+    /// Maps normalized coordinates (`0.0..=1.0`) on the display identified by `surface_id` to a
+    /// global point within that display's bounds (`[origin, origin + size - 1]`). Returns `None`
+    /// when `surface_id` does not match any known display so input is never redirected elsewhere.
+    fn point_for(&self, surface_id: u64, norm_x: f32, norm_y: f32) -> Option<CGPoint> {
+        let (_, bounds) = self
+            .display_bounds
+            .iter()
+            .find(|(id, _)| u64::from(*id) == surface_id)?;
+        let nx = f64::from(norm_x.clamp(0.0, 1.0));
+        let ny = f64::from(norm_y.clamp(0.0, 1.0));
+        let span_x = (bounds.size.width - 1.0).max(0.0);
+        let span_y = (bounds.size.height - 1.0).max(0.0);
+        Some(CGPoint::new(
+            bounds.origin.x + nx * span_x,
+            bounds.origin.y + ny * span_y,
+        ))
+    }
+
+    /// Returns the highest-priority currently held button (`Left -> Right -> Middle -> Back ->
+    /// Forward`) and its active hold metadata.
+    fn primary_held_button(&self) -> Option<(MouseButton, HeldMouseButton)> {
+        for (slot, hold) in self.held_buttons.iter().enumerate() {
+            if let Some(hold) = *hold {
+                return Some((mouse_button_from_slot(slot), hold));
+            }
+        }
+        None
+    }
+
+    /// Builds the `MouseMoved` or `*MouseDragged` event for a move to `self.last_point` carrying
+    /// `(delta_x, delta_y)`, matching `event_number`, `click_state`, `button_number` and active
+    /// modifier flags.
+    fn prepare_move_at_last_point(&self, delta_x: i64, delta_y: i64) -> PreparedMouseEvent {
+        let flags = self.modifiers.flags();
+        if let Some((button, hold)) = self.primary_held_button() {
+            let (cg_button, button_number) = cg_mouse_button_info(button);
+            let event_type = match button {
+                MouseButton::Left => CGEventType::LeftMouseDragged,
+                MouseButton::Right => CGEventType::RightMouseDragged,
+                MouseButton::Middle | MouseButton::Back | MouseButton::Forward => {
+                    CGEventType::OtherMouseDragged
+                }
+            };
+            PreparedMouseEvent {
+                event_type,
+                button: cg_button,
+                button_number,
+                point: self.last_point,
+                event_number: hold.event_number,
+                click_state: hold.click_state,
+                delta_x,
+                delta_y,
+                flags,
+            }
+        } else {
+            PreparedMouseEvent {
+                event_type: CGEventType::MouseMoved,
+                button: CGMouseButton::Left,
+                button_number: 0,
+                point: self.last_point,
+                event_number: 0,
+                click_state: 0,
+                delta_x,
+                delta_y,
+                flags,
+            }
+        }
+    }
+
+    fn prepare_move_abs(
+        &mut self,
+        surface_id: u64,
+        norm_x: f32,
+        norm_y: f32,
+    ) -> Option<PreparedMouseEvent> {
+        let pt = self.point_for(surface_id, norm_x, norm_y)?;
+        let delta_x = (pt.x - self.last_point.x).round() as i64;
+        let delta_y = (pt.y - self.last_point.y).round() as i64;
+        self.last_point = pt;
+        Some(self.prepare_move_at_last_point(delta_x, delta_y))
+    }
+
+    fn prepare_move_rel(&mut self, dx: i32, dy: i32) -> PreparedMouseEvent {
+        self.last_point = CGPoint::new(
+            self.last_point.x + f64::from(dx),
+            self.last_point.y + f64::from(dy),
+        );
+        self.prepare_move_at_last_point(i64::from(dx), i64::from(dy))
+    }
+
+    fn prepare_button(
+        &mut self,
+        button: MouseButton,
+        pressed: bool,
+        now: Instant,
+    ) -> PreparedMouseEvent {
+        let slot = mouse_button_slot(button);
+        let (cg_button, button_number) = cg_mouse_button_info(button);
+        let event_type = match (button, pressed) {
+            (MouseButton::Left, true) => CGEventType::LeftMouseDown,
+            (MouseButton::Left, false) => CGEventType::LeftMouseUp,
+            (MouseButton::Right, true) => CGEventType::RightMouseDown,
+            (MouseButton::Right, false) => CGEventType::RightMouseUp,
+            (_, true) => CGEventType::OtherMouseDown,
+            (_, false) => CGEventType::OtherMouseUp,
+        };
+        let (event_number, click_state) = if pressed {
+            let click_state = match self.last_click {
+                Some(prev)
+                    if prev.button == button
+                        && now.saturating_duration_since(prev.at) <= MAC_MULTI_CLICK_INTERVAL
+                        && (self.last_point.x - prev.point.x)
+                            .abs()
+                            .max((self.last_point.y - prev.point.y).abs())
+                            <= MAC_MULTI_CLICK_MAX_DELTA_PT =>
+                {
+                    prev.click_state.saturating_add(1)
+                }
+                _ => 1,
+            };
+            let event_number = self.alloc_event_number();
+            self.last_click = Some(LastClick {
+                button,
+                at: now,
+                point: self.last_point,
+                click_state,
+            });
+            self.held_buttons[slot] = Some(HeldMouseButton {
+                event_number,
+                click_state,
+            });
+            (event_number, click_state)
+        } else {
+            let hold = self.held_buttons[slot].take();
+            match hold {
+                Some(hold) => (hold.event_number, hold.click_state),
+                None => (self.alloc_event_number(), 1),
+            }
+        };
+        PreparedMouseEvent {
+            event_type,
+            button: cg_button,
+            button_number,
+            point: self.last_point,
+            event_number,
+            click_state,
+            delta_x: 0,
+            delta_y: 0,
+            flags: self.modifiers.flags(),
+        }
+    }
+
+    fn prepare_release_all_mouse_buttons(&mut self) -> Vec<PreparedMouseEvent> {
+        let mut out = Vec::new();
+        for slot in 0..self.held_buttons.len() {
+            let Some(hold) = self.held_buttons[slot].take() else {
+                continue;
+            };
+            let button = mouse_button_from_slot(slot);
+            let (cg_button, button_number) = cg_mouse_button_info(button);
+            let event_type = match button {
+                MouseButton::Left => CGEventType::LeftMouseUp,
+                MouseButton::Right => CGEventType::RightMouseUp,
+                MouseButton::Middle | MouseButton::Back | MouseButton::Forward => {
+                    CGEventType::OtherMouseUp
+                }
+            };
+            out.push(PreparedMouseEvent {
+                event_type,
+                button: cg_button,
+                button_number,
+                point: self.last_point,
+                event_number: hold.event_number,
+                click_state: hold.click_state,
+                delta_x: 0,
+                delta_y: 0,
+                flags: self.modifiers.flags(),
+            });
+        }
+        out
+    }
+
+    /// Injects one keyboard event for a Windows virtual-key code, updating the tracked modifier
+    /// flags for modifier keys and attaching the current flags to the posted `CGEvent`. Unknown
+    /// codes are ignored.
+    fn key(&mut self, vk_code: u16, pressed: bool) {
+        let Some((keycode, modifier)) = mac_keycode(vk_code) else {
+            return;
+        };
+        if pressed {
+            self.pressed_keys.insert(vk_code);
+        } else {
+            self.pressed_keys.remove(&vk_code);
+        }
+        match modifier {
+            ModifierKey::Shift => self.modifiers.shift = pressed,
+            ModifierKey::Control => self.modifiers.control = pressed,
+            ModifierKey::Alternate => self.modifiers.alternate = pressed,
+            ModifierKey::Command => self.modifiers.command = pressed,
+            ModifierKey::Plain => {}
+        }
+        let flags = self.modifiers.flags();
+        with_event_source(|source| {
+            if let Some(event) = CGEvent::new_keyboard_event(source, keycode, pressed) {
+                CGEvent::set_flags(Some(&event), flags);
+                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+            }
+        });
+    }
+
+    /// Releases every tracked key and clears modifier flags so disconnects or view switches never
+    /// leave Cmd/Shift/Ctrl or mouse buttons stuck down on the remote Mac.
+    fn release_all_keys(&mut self) {
+        let held: Vec<u16> = self.pressed_keys.iter().copied().rev().collect();
+        for vk_code in held {
+            self.key(vk_code, false);
+        }
+        self.pressed_keys.clear();
+        self.modifiers = Modifiers::default();
+        for ev in self.prepare_release_all_mouse_buttons() {
+            post_prepared_mouse_event(ev);
+        }
+    }
+
+    /// Injects `text` as key-down / key-up pairs carrying UTF-16 chunks of at most 20 code units
+    /// (macOS truncates longer `CGEventKeyboardSetUnicodeString` strings). Character boundaries
+    /// are preserved so surrogate pairs are never split across events; empty text is ignored.
+    fn type_text(&self, text: &str) {
+        const MAX_UNITS: usize = 20;
+        let mut chunk: Vec<u16> = Vec::with_capacity(MAX_UNITS);
+        for ch in text.chars() {
+            let mut buf = [0u16; 2];
+            let units = ch.encode_utf16(&mut buf);
+            if !chunk.is_empty() && chunk.len() + units.len() > MAX_UNITS {
+                self.post_unicode_chunk(&chunk);
+                chunk.clear();
+            }
+            chunk.extend_from_slice(units);
+        }
+        if !chunk.is_empty() {
+            self.post_unicode_chunk(&chunk);
+        }
+    }
+
+    /// Posts one key-down / key-up pair carrying a UTF-16 chunk of at most 20 code units.
+    fn post_unicode_chunk(&self, utf16: &[u16]) {
+        with_event_source(|source| {
+            for key_down in [true, false] {
+                if let Some(event) = CGEvent::new_keyboard_event(source, 0, key_down) {
+                    // SAFETY: `event` is a live keyboard event and `utf16` is a valid slice of
+                    // exactly `utf16.len()` UTF-16 code units for the duration of the call.
+                    unsafe {
+                        CGEvent::keyboard_set_unicode_string(
+                            Some(&event),
+                            utf16.len() as _,
+                            utf16.as_ptr(),
+                        );
+                    }
+                    CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+                }
+            }
+        });
+    }
+
+    fn inject_batch(&mut self, events: &[InputEvent]) {
+        let now = Instant::now();
+        for event in events {
+            match event {
+                InputEvent::MouseMoveAbsolute {
+                    surface_id,
+                    norm_x,
+                    norm_y,
+                } => {
+                    if let Some(prepared) = self.prepare_move_abs(*surface_id, *norm_x, *norm_y) {
+                        post_prepared_mouse_event(prepared);
+                    }
+                }
+                InputEvent::MouseMoveRelative { dx, dy } => {
+                    let prepared = self.prepare_move_rel(*dx, *dy);
+                    post_prepared_mouse_event(prepared);
+                }
+                InputEvent::MouseButton {
+                    button, pressed, ..
+                } => {
+                    let prepared = self.prepare_button(*button, *pressed, now);
+                    post_prepared_mouse_event(prepared);
+                }
+                InputEvent::MouseWheel {
+                    delta_x,
+                    delta_y,
+                    is_pixel_precise,
+                    ..
+                } => {
+                    let unit = if *is_pixel_precise {
+                        CGScrollEventUnit::Pixel
+                    } else {
+                        CGScrollEventUnit::Line
+                    };
+                    let flags = self.modifiers.flags();
+                    with_event_source(|source| {
+                        if let Some(event) = CGEvent::new_scroll_wheel_event2(
+                            source,
+                            unit,
+                            2,
+                            delta_y.round() as i32,
+                            delta_x.round() as i32,
+                            0,
+                        ) {
+                            CGEvent::set_flags(Some(&event), flags);
+                            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
+                        }
+                    });
+                }
+                InputEvent::KeyboardKey {
+                    vk_code, pressed, ..
+                } => self.key(*vk_code, *pressed),
+                InputEvent::UnicodeText { text } => self.type_text(text),
+                InputEvent::TouchPoint { .. } | InputEvent::StylusPen { .. } => {
+                    warn!("touch and stylus events are not injected on macOS");
+                }
+                InputEvent::ReleaseAllKeys => self.release_all_keys(),
+            }
+        }
+        self.injected += events.len() as u64;
+    }
+
+    fn injected_count(&self) -> u64 {
+        self.injected
+    }
+}
+
 /// macOS `HostBackend` implementation backed by ScreenCaptureKit and VideoToolbox.
 pub struct MacBackend {
     /// Shareable displays discovered at construction; pointer coordinates resolve through it.
@@ -235,25 +734,8 @@ pub struct MacBackend {
     tracks: BTreeMap<u32, Track>,
     /// Requested and actual quality tiers recorded by `display_id`.
     quality_reports: BTreeMap<u32, MacQualityReport>,
-    /// Number of input events passed to `inject_input` so far.
-    injected: u64,
-    /// Last pointer position in global points, updated by mouse-move events and used for button
-    /// events.
-    last_point: CGPoint,
-    /// Tracked modifier-key state applied as event flags.
-    modifiers: Modifiers,
-    /// Left mouse button held down; mouse moves become `LeftMouseDragged`.
-    left_button_down: bool,
-    /// Right mouse button held down; mouse moves become `RightMouseDragged`.
-    right_button_down: bool,
-    /// Middle button held down; contributes to `OtherMouseDragged`.
-    middle_button_down: bool,
-    /// Back navigation button held down; contributes to `OtherMouseDragged`.
-    back_button_down: bool,
-    /// Forward navigation button held down; contributes to `OtherMouseDragged`.
-    forward_button_down: bool,
-    /// Windows virtual keys currently held down, released by `ReleaseAllKeys`.
-    pressed_keys: BTreeSet<u16>,
+    /// Lock-independent CoreGraphics input injector shared with `input_fast_path()`.
+    input: Arc<StdMutex<MacInputInjector>>,
 }
 
 // SAFETY: every method runs on the one media thread that owns the backend. The capture streams
@@ -896,6 +1378,12 @@ impl MacBackend {
             .or_else(|| displays.first())
             .map(|d| d.bounds.origin)
             .unwrap_or(CGPoint::ZERO);
+        let display_bounds: Vec<(u32, CGRect)> =
+            displays.iter().map(|d| (d.id, d.bounds)).collect();
+        let input = Arc::new(StdMutex::new(MacInputInjector::new(
+            display_bounds,
+            last_point,
+        )));
         info!(
             displays = displays.len(),
             "host backend: ScreenCaptureKit + VideoToolbox"
@@ -905,170 +1393,8 @@ impl MacBackend {
             topology,
             tracks: BTreeMap::new(),
             quality_reports: BTreeMap::new(),
-            injected: 0,
-            last_point,
-            modifiers: Modifiers::default(),
-            left_button_down: false,
-            right_button_down: false,
-            middle_button_down: false,
-            back_button_down: false,
-            forward_button_down: false,
-            pressed_keys: BTreeSet::new(),
+            input,
         })
-    }
-
-    /// Maps normalized coordinates (`0.0..=1.0`) on the display identified by `surface_id` to a
-    /// global point within that display's bounds (`[origin, origin + size - 1]`). Returns `None`
-    /// when `surface_id` does not match any known display so input is never redirected elsewhere.
-    fn point_for(&self, surface_id: u64, norm_x: f32, norm_y: f32) -> Option<CGPoint> {
-        let display = self.displays.iter().find(|d| d.id as u64 == surface_id)?;
-        let nx = f64::from(norm_x.clamp(0.0, 1.0));
-        let ny = f64::from(norm_y.clamp(0.0, 1.0));
-        let span_x = (display.bounds.size.width - 1.0).max(0.0);
-        let span_y = (display.bounds.size.height - 1.0).max(0.0);
-        Some(CGPoint::new(
-            display.bounds.origin.x + nx * span_x,
-            display.bounds.origin.y + ny * span_y,
-        ))
-    }
-
-    /// Chooses the macOS mouse-move event type for the current button state: `LeftMouseDragged`,
-    /// `RightMouseDragged` or `OtherMouseDragged` while a button is held so dragging windows,
-    /// selections and files works, otherwise `MouseMoved`.
-    fn any_other_button_down(&self) -> bool {
-        self.middle_button_down || self.back_button_down || self.forward_button_down
-    }
-
-    fn drag_or_move_event(&self) -> CGEventType {
-        if self.left_button_down {
-            CGEventType::LeftMouseDragged
-        } else if self.right_button_down {
-            CGEventType::RightMouseDragged
-        } else if self.any_other_button_down() {
-            CGEventType::OtherMouseDragged
-        } else {
-            CGEventType::MouseMoved
-        }
-    }
-
-    /// Button to attach to the move/drag event selected by [`Self::drag_or_move_event`].
-    ///
-    /// Uses the same Left -> Right -> Other priority as [`Self::drag_or_move_event`] so the event
-    /// type and button argument stay consistent when several buttons are held at once.
-    fn drag_or_move_button(&self) -> CGMouseButton {
-        if self.left_button_down {
-            CGMouseButton::Left
-        } else if self.right_button_down {
-            CGMouseButton::Right
-        } else if self.any_other_button_down() {
-            CGMouseButton::Center
-        } else {
-            CGMouseButton::Left
-        }
-    }
-
-    /// Releases any held mouse buttons with matching up events and clears their state.
-    fn release_all_mouse_buttons(&mut self) {
-        if self.left_button_down {
-            self.left_button_down = false;
-            self.post_mouse(CGEventType::LeftMouseUp, CGMouseButton::Left);
-        }
-        if self.right_button_down {
-            self.right_button_down = false;
-            self.post_mouse(CGEventType::RightMouseUp, CGMouseButton::Right);
-        }
-        for which in 0..3 {
-            let held = match which {
-                0 => std::mem::take(&mut self.middle_button_down),
-                1 => std::mem::take(&mut self.back_button_down),
-                _ => std::mem::take(&mut self.forward_button_down),
-            };
-            if held {
-                self.post_mouse(CGEventType::OtherMouseUp, CGMouseButton::Center);
-            }
-        }
-    }
-
-    /// Posts a mouse event of `event_type` with `button` at the current `last_point`.
-    fn post_mouse(&self, event_type: CGEventType, button: CGMouseButton) {
-        if let Some(event) = CGEvent::new_mouse_event(None, event_type, self.last_point, button) {
-            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
-        }
-    }
-
-    /// Injects one keyboard event for a Windows virtual-key code, updating the tracked modifier
-    /// flags for modifier keys and attaching the current flags to the posted `CGEvent`. Unknown
-    /// codes are ignored.
-    fn key(&mut self, vk_code: u16, pressed: bool) {
-        let Some((keycode, modifier)) = mac_keycode(vk_code) else {
-            return;
-        };
-        if pressed {
-            self.pressed_keys.insert(vk_code);
-        } else {
-            self.pressed_keys.remove(&vk_code);
-        }
-        match modifier {
-            ModifierKey::Shift => self.modifiers.shift = pressed,
-            ModifierKey::Control => self.modifiers.control = pressed,
-            ModifierKey::Alternate => self.modifiers.alternate = pressed,
-            ModifierKey::Command => self.modifiers.command = pressed,
-            ModifierKey::Plain => {}
-        }
-        if let Some(event) = CGEvent::new_keyboard_event(None, keycode, pressed) {
-            CGEvent::set_flags(Some(&event), self.modifiers.flags());
-            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
-        }
-    }
-
-    /// Releases every tracked key and clears modifier flags so disconnects or view switches never
-    /// leave Cmd/Shift/Ctrl stuck down on the remote Mac.
-    fn release_all_keys(&mut self) {
-        let held: Vec<u16> = self.pressed_keys.iter().copied().rev().collect();
-        for vk_code in held {
-            self.key(vk_code, false);
-        }
-        self.pressed_keys.clear();
-        self.modifiers = Modifiers::default();
-        self.release_all_mouse_buttons();
-    }
-
-    /// Injects `text` as key-down / key-up pairs carrying UTF-16 chunks of at most 20 code units
-    /// (macOS truncates longer `CGEventKeyboardSetUnicodeString` strings). Character boundaries
-    /// are preserved so surrogate pairs are never split across events; empty text is ignored.
-    fn type_text(&self, text: &str) {
-        const MAX_UNITS: usize = 20;
-        let mut chunk: Vec<u16> = Vec::with_capacity(MAX_UNITS);
-        for ch in text.chars() {
-            let mut buf = [0u16; 2];
-            let units = ch.encode_utf16(&mut buf);
-            if !chunk.is_empty() && chunk.len() + units.len() > MAX_UNITS {
-                self.post_unicode_chunk(&chunk);
-                chunk.clear();
-            }
-            chunk.extend_from_slice(units);
-        }
-        if !chunk.is_empty() {
-            self.post_unicode_chunk(&chunk);
-        }
-    }
-
-    /// Posts one key-down / key-up pair carrying a UTF-16 chunk of at most 20 code units.
-    fn post_unicode_chunk(&self, utf16: &[u16]) {
-        for key_down in [true, false] {
-            if let Some(event) = CGEvent::new_keyboard_event(None, 0, key_down) {
-                // SAFETY: `event` is a live keyboard event and `utf16` is a valid slice of exactly
-                // `utf16.len()` UTF-16 code units for the duration of the call.
-                unsafe {
-                    CGEvent::keyboard_set_unicode_string(
-                        Some(&event),
-                        utf16.len() as _,
-                        utf16.as_ptr(),
-                    );
-                }
-                CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
-            }
-        }
     }
 }
 
@@ -1367,97 +1693,32 @@ impl HostBackend for MacBackend {
     }
 
     fn inject_input(&mut self, events: &[InputEvent]) -> Result<(), String> {
-        for event in events {
-            match event {
-                InputEvent::MouseMoveAbsolute {
-                    surface_id,
-                    norm_x,
-                    norm_y,
-                } => {
-                    let Some(pt) = self.point_for(*surface_id, *norm_x, *norm_y) else {
-                        continue;
-                    };
-                    self.last_point = pt;
-                    self.post_mouse(self.drag_or_move_event(), self.drag_or_move_button());
-                }
-                InputEvent::MouseMoveRelative { dx, dy } => {
-                    self.last_point = CGPoint::new(
-                        self.last_point.x + f64::from(*dx),
-                        self.last_point.y + f64::from(*dy),
-                    );
-                    self.post_mouse(self.drag_or_move_event(), self.drag_or_move_button());
-                }
-                InputEvent::MouseButton {
-                    button, pressed, ..
-                } => {
-                    match (button, *pressed) {
-                        (MouseButton::Left, true) => self.left_button_down = true,
-                        (MouseButton::Left, false) => self.left_button_down = false,
-                        (MouseButton::Right, true) => self.right_button_down = true,
-                        (MouseButton::Right, false) => self.right_button_down = false,
-                        (MouseButton::Middle, true) => self.middle_button_down = true,
-                        (MouseButton::Middle, false) => self.middle_button_down = false,
-                        (MouseButton::Back, true) => self.back_button_down = true,
-                        (MouseButton::Back, false) => self.back_button_down = false,
-                        (MouseButton::Forward, true) => self.forward_button_down = true,
-                        (MouseButton::Forward, false) => self.forward_button_down = false,
-                    }
-                    let (event_type, cg_button) = match (button, pressed) {
-                        (MouseButton::Left, true) => {
-                            (CGEventType::LeftMouseDown, CGMouseButton::Left)
-                        }
-                        (MouseButton::Left, false) => {
-                            (CGEventType::LeftMouseUp, CGMouseButton::Left)
-                        }
-                        (MouseButton::Right, true) => {
-                            (CGEventType::RightMouseDown, CGMouseButton::Right)
-                        }
-                        (MouseButton::Right, false) => {
-                            (CGEventType::RightMouseUp, CGMouseButton::Right)
-                        }
-                        (_, true) => (CGEventType::OtherMouseDown, CGMouseButton::Center),
-                        (_, false) => (CGEventType::OtherMouseUp, CGMouseButton::Center),
-                    };
-                    self.post_mouse(event_type, cg_button);
-                }
-                InputEvent::MouseWheel {
-                    delta_x,
-                    delta_y,
-                    is_pixel_precise,
-                    ..
-                } => {
-                    let unit = if *is_pixel_precise {
-                        CGScrollEventUnit::Pixel
-                    } else {
-                        CGScrollEventUnit::Line
-                    };
-                    if let Some(event) = CGEvent::new_scroll_wheel_event2(
-                        None,
-                        unit,
-                        2,
-                        delta_y.round() as i32,
-                        delta_x.round() as i32,
-                        0,
-                    ) {
-                        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
-                    }
-                }
-                InputEvent::KeyboardKey {
-                    vk_code, pressed, ..
-                } => self.key(*vk_code, *pressed),
-                InputEvent::UnicodeText { text } => self.type_text(text),
-                InputEvent::TouchPoint { .. } | InputEvent::StylusPen { .. } => {
-                    warn!("touch and stylus events are not injected on macOS");
-                }
-                InputEvent::ReleaseAllKeys => self.release_all_keys(),
-            }
-        }
-        self.injected += events.len() as u64;
+        let mut guard = self
+            .input
+            .lock()
+            .map_err(|_| "macOS input injector mutex poisoned".to_string())?;
+        guard.inject_batch(events);
         Ok(())
     }
 
+    fn input_fast_path(
+        &self,
+    ) -> Option<Arc<dyn Fn(&[InputEvent]) -> Result<(), String> + Send + Sync>> {
+        let input = Arc::clone(&self.input);
+        Some(Arc::new(move |events: &[InputEvent]| {
+            let mut guard = input
+                .lock()
+                .map_err(|_| "macOS input injector mutex poisoned".to_string())?;
+            guard.inject_batch(events);
+            Ok(())
+        }))
+    }
+
     fn injected_input_count(&self) -> u64 {
-        self.injected
+        self.input
+            .lock()
+            .map(|guard| guard.injected_count())
+            .unwrap_or(0)
     }
 }
 
@@ -1661,5 +1922,122 @@ mod tests {
             assert_eq!(report.actual, EncodeQualityMode::AdaptiveWan);
             assert!(report.degradation_reason.is_some());
         }
+    }
+
+    #[test]
+    fn mac_input_drag_sequence_shares_event_number_click_state_deltas_and_modifiers() {
+        use objc2_core_foundation::CGSize;
+
+        let bounds = CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1001.0, 501.0));
+        let mut inj = MacInputInjector::new(vec![(1, bounds)], CGPoint::new(0.0, 0.0));
+        let t0 = Instant::now();
+
+        // Hover to (100, 100), press Shift + Left, drag to (250, 140), then release.
+        let mv0 = inj.prepare_move_abs(1, 0.1, 0.2).expect("display 1 mapped");
+        assert_eq!(mv0.event_type, CGEventType::MouseMoved);
+        assert_eq!(mv0.event_number, 0);
+        assert_eq!(mv0.click_state, 0);
+        assert_eq!((mv0.delta_x, mv0.delta_y), (100, 100));
+
+        inj.modifiers.shift = true;
+        let down = inj.prepare_button(MouseButton::Left, true, t0);
+        assert_eq!(down.event_type, CGEventType::LeftMouseDown);
+        assert_eq!(down.button, CGMouseButton::Left);
+        assert_eq!(down.button_number, 0);
+        assert_ne!(down.event_number, 0);
+        assert_eq!(down.click_state, 1);
+        assert_eq!(down.flags, CGEventFlags::MaskShift);
+
+        let drag1 = inj
+            .prepare_move_abs(1, 0.25, 0.28)
+            .expect("drag move mapped");
+        assert_eq!(drag1.event_type, CGEventType::LeftMouseDragged);
+        assert_eq!(drag1.button, CGMouseButton::Left);
+        assert_eq!(
+            drag1.event_number, down.event_number,
+            "drag must carry the exact kCGMouseEventNumber from MouseDown"
+        );
+        assert_eq!(drag1.click_state, 1);
+        assert_eq!((drag1.delta_x, drag1.delta_y), (150, 40));
+        assert_eq!(drag1.flags, CGEventFlags::MaskShift);
+
+        let drag2 = inj.prepare_move_rel(12, -8);
+        assert_eq!(drag2.event_type, CGEventType::LeftMouseDragged);
+        assert_eq!(drag2.event_number, down.event_number);
+        assert_eq!((drag2.delta_x, drag2.delta_y), (12, -8));
+
+        let up = inj.prepare_button(MouseButton::Left, false, t0 + Duration::from_millis(80));
+        assert_eq!(up.event_type, CGEventType::LeftMouseUp);
+        assert_eq!(up.event_number, down.event_number);
+        assert_eq!(up.click_state, 1);
+        assert_eq!(up.flags, CGEventFlags::MaskShift);
+
+        // Moving after release returns to plain MouseMoved.
+        let after = inj.prepare_move_rel(5, 0);
+        assert_eq!(after.event_type, CGEventType::MouseMoved);
+        assert_eq!(after.event_number, 0);
+        assert_eq!(after.click_state, 0);
+
+        // Double-click (within 500ms and <= 4pt) increments click_state to 2 and carries it through
+        // a word-selection drag; a later press after the timeout resets to 1.
+        inj.modifiers.shift = false;
+        let t_click = t0 + Duration::from_secs(2);
+        let c1 = inj.prepare_button(MouseButton::Left, true, t_click);
+        assert_eq!(c1.click_state, 1);
+        let _ = inj.prepare_button(
+            MouseButton::Left,
+            false,
+            t_click + Duration::from_millis(40),
+        );
+        let c2 = inj.prepare_button(
+            MouseButton::Left,
+            true,
+            t_click + Duration::from_millis(180),
+        );
+        assert_eq!(c2.click_state, 2);
+        assert_ne!(c2.event_number, c1.event_number);
+        let dbl_drag = inj.prepare_move_rel(20, 0);
+        assert_eq!(dbl_drag.event_type, CGEventType::LeftMouseDragged);
+        assert_eq!(dbl_drag.click_state, 2);
+        assert_eq!(dbl_drag.event_number, c2.event_number);
+        let _ = inj.prepare_button(
+            MouseButton::Left,
+            false,
+            t_click + Duration::from_millis(240),
+        );
+        let c3 = inj.prepare_button(MouseButton::Left, true, t_click + Duration::from_secs(1));
+        assert_eq!(c3.click_state, 1);
+        let _ = inj.prepare_button(
+            MouseButton::Left,
+            false,
+            t_click + Duration::from_millis(1040),
+        );
+
+        // Back/Forward buttons carry distinct button numbers (3 and 4) across drag and release-all.
+        let back_down =
+            inj.prepare_button(MouseButton::Back, true, t_click + Duration::from_secs(3));
+        assert_eq!(back_down.event_type, CGEventType::OtherMouseDown);
+        assert_eq!(back_down.button, CGMouseButton(3));
+        assert_eq!(back_down.button_number, 3);
+        let back_drag = inj.prepare_move_rel(4, 2);
+        assert_eq!(back_drag.event_type, CGEventType::OtherMouseDragged);
+        assert_eq!(back_drag.button, CGMouseButton(3));
+        assert_eq!(back_drag.button_number, 3);
+        assert_eq!(back_drag.event_number, back_down.event_number);
+
+        let fwd_down =
+            inj.prepare_button(MouseButton::Forward, true, t_click + Duration::from_secs(3));
+        assert_eq!(fwd_down.button, CGMouseButton(4));
+        assert_eq!(fwd_down.button_number, 4);
+
+        let released = inj.prepare_release_all_mouse_buttons();
+        assert_eq!(released.len(), 2);
+        assert_eq!(released[0].event_type, CGEventType::OtherMouseUp);
+        assert_eq!(released[0].button_number, 3);
+        assert_eq!(released[0].event_number, back_down.event_number);
+        assert_eq!(released[1].event_type, CGEventType::OtherMouseUp);
+        assert_eq!(released[1].button_number, 4);
+        assert_eq!(released[1].event_number, fwd_down.event_number);
+        assert!(inj.prepare_release_all_mouse_buttons().is_empty());
     }
 }
