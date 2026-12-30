@@ -194,6 +194,14 @@ pub(crate) fn preempt_all_active_sessions() {
     }
 }
 
+/// Returns `true` if any authenticated inbound host session is currently active in this process.
+pub(crate) fn has_any_active_sessions() -> bool {
+    ACTIVE_SESSIONS
+        .lock()
+        .values()
+        .any(|bucket| !bucket.is_empty())
+}
+
 /// Failed authentications tolerated per observed direct peer IP inside [`AUTH_FAILURE_WINDOW`]
 /// before that source is temporarily throttled.
 const AUTH_FAILURE_THRESHOLD: u32 = 5;

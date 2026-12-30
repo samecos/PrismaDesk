@@ -48,6 +48,16 @@ pub const HANDOFF_SERVICE_NAME: &str = "PrismaDeskConsoleHandoff";
 /// `tscon`-only installations and prompt a one-click helper refresh.
 pub const HANDOFF_CAPABILITY_MARKER: &str = "[handoff-v2:tscon+uipi-input]";
 
+/// Capability marker embedded in the service description indicating the installed one-shot helper
+/// binary supports the `["reset-idd"]` command to restart `Root\PrismaDeskIddDriver`.
+pub const HANDOFF_IDD_RESET_MARKER: &str = "[handoff-v3:idd-reset]";
+
+/// Returns `true` when a `PrismaDeskConsoleHandoff` service description advertises `reset-idd`
+/// support (`v3+`). Older `v2` binaries ignore unknown args and silently fall back to `tscon`.
+pub fn service_description_supports_idd_reset(desc: &str) -> bool {
+    desc.contains(HANDOFF_IDD_RESET_MARKER)
+}
+
 /// SDDL ACE granting Interactive Users (`IU`) read/query config, query status, and on-demand start
 /// rights on the one-shot handoff service, without granting configuration-change (`DC`) or
 /// write-DAC (`WD`) permissions.
@@ -430,7 +440,7 @@ mod win_impl {
     type HandlerExFn = Option<unsafe extern "system" fn(DWORD, DWORD, LPVOID, LPVOID) -> DWORD>;
 
     const HANDOFF_SERVICE_DISPLAY_NAME: &str = "PrismaDesk Console & UIPI Input Helper";
-    const HANDOFF_SERVICE_DESCRIPTION: &str = "PrismaDesk on-demand one-shot RDP console handoff and session-scoped UIPI input helper (zero background process when idle) [handoff-v2:tscon+uipi-input]";
+    const HANDOFF_SERVICE_DESCRIPTION: &str = "PrismaDesk on-demand one-shot RDP console handoff and session-scoped UIPI input helper (zero background process when idle) [handoff-v2:tscon+uipi-input] [handoff-v3:idd-reset]";
 
     const SC_MANAGER_CONNECT: DWORD = 0x0001;
     const SC_MANAGER_ALL_ACCESS: DWORD = 0x000F_003F;
@@ -963,6 +973,13 @@ mod win_impl {
             property_buffer_size: DWORD,
             required_size: *mut DWORD,
         ) -> BOOL;
+        fn SetupDiGetDeviceInstanceIdW(
+            device_info_set: HANDLE,
+            device_info_data: *const SP_DEVINFO_DATA,
+            device_instance_id: LPWSTR,
+            device_instance_id_size: DWORD,
+            required_size: *mut DWORD,
+        ) -> BOOL;
         fn SetupDiSetClassInstallParamsW(
             device_info_set: HANDLE,
             device_info_data: *const SP_DEVINFO_DATA,
@@ -1059,6 +1076,27 @@ mod win_impl {
                     continue;
                 }
 
+                let mut instance_id = String::new();
+                let mut id_buf = vec![0u16; 512];
+                let mut id_req: DWORD = 0;
+                if SetupDiGetDeviceInstanceIdW(
+                    dev_info,
+                    &dev_data,
+                    id_buf.as_mut_ptr(),
+                    id_buf.len() as DWORD,
+                    &mut id_req,
+                ) != 0
+                    && id_req > 0
+                {
+                    let len = id_buf
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or((id_req as usize).min(id_buf.len()));
+                    instance_id = OsString::from_wide(&id_buf[..len])
+                        .to_string_lossy()
+                        .into_owned();
+                }
+
                 let params = SP_PROPCHANGE_PARAMS {
                     class_install_header: SP_CLASSINSTALL_HEADER {
                         cb_size: size_of::<SP_CLASSINSTALL_HEADER>() as DWORD,
@@ -1068,6 +1106,7 @@ mod win_impl {
                     scope: DICS_FLAG_GLOBAL,
                     hw_profile: 0,
                 };
+                let mut setup_err: Option<String> = None;
                 if SetupDiSetClassInstallParamsW(
                     dev_info,
                     &dev_data,
@@ -1075,19 +1114,80 @@ mod win_impl {
                     size_of::<SP_PROPCHANGE_PARAMS>() as DWORD,
                 ) == 0
                 {
-                    return Err(format!(
+                    setup_err = Some(format!(
                         "SetupDiSetClassInstallParamsW failed (Win32 error {})",
                         GetLastError()
                     ));
-                }
-                if SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, dev_info, &dev_data) == 0 {
-                    return Err(format!(
+                } else if SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, dev_info, &dev_data) == 0 {
+                    setup_err = Some(format!(
                         "SetupDiCallClassInstaller(DIF_PROPERTYCHANGE) failed (Win32 error {})",
                         GetLastError()
                     ));
                 }
+
+                let mut need_pnputil = setup_err.is_some();
+                if !need_pnputil {
+                    info!(
+                        instance_id = %instance_id,
+                        "restarted Root\\PrismaDeskIddDriver via SetupAPI DICS_PROPCHANGE"
+                    );
+                    thread::sleep(Duration::from_millis(250));
+                    if matches!(
+                        crate::virtual_display::query_idd_active_monitors(
+                            crate::virtual_display::DEFAULT_IDD_PIPE_PATH
+                        ),
+                        Some(n) if n > 0
+                    ) {
+                        need_pnputil = true;
+                        warn!(
+                            instance_id = %instance_id,
+                            "SetupAPI restart left active IDD monitors; trying pnputil /restart-device fallback"
+                        );
+                    }
+                }
+
+                if need_pnputil {
+                    if !instance_id.is_empty() {
+                        let pnputil = system32_pnputil_path();
+                        match Command::new(&pnputil)
+                            .args(["/restart-device", &instance_id])
+                            .creation_flags(CREATE_NO_WINDOW)
+                            .output()
+                        {
+                            Ok(output) if output.status.success() => {
+                                info!(
+                                    instance_id = %instance_id,
+                                    "restarted Root\\PrismaDeskIddDriver via pnputil /restart-device"
+                                );
+                            }
+                            Ok(output) => {
+                                let stdout = String::from_utf8_lossy(&output.stdout);
+                                let stderr = String::from_utf8_lossy(&output.stderr);
+                                let pnp_err = format!(
+                                    "pnputil /restart-device {instance_id} failed (status={}, stdout='{}', stderr='{}')",
+                                    output.status,
+                                    stdout.trim(),
+                                    stderr.trim()
+                                );
+                                if let Some(prev) = setup_err {
+                                    return Err(format!("{prev}; {pnp_err}"));
+                                }
+                                return Err(pnp_err);
+                            }
+                            Err(err) => {
+                                let pnp_err =
+                                    format!("failed to invoke {}: {err}", pnputil.display());
+                                if let Some(prev) = setup_err {
+                                    return Err(format!("{prev}; {pnp_err}"));
+                                }
+                                return Err(pnp_err);
+                            }
+                        }
+                    } else if let Some(prev) = setup_err {
+                        return Err(prev);
+                    }
+                }
                 matched = true;
-                info!("restarted Root\\PrismaDeskIddDriver via SetupAPI DICS_PROPCHANGE");
             }
             Ok(matched)
         }
@@ -1095,25 +1195,34 @@ mod win_impl {
 
     /// Requests a clean restart of the PrismaDesk IDD driver to purge stale orphaned virtual
     /// monitors: calls SetupAPI directly when already elevated/`LocalSystem`, otherwise triggers
-    /// the one-shot `PrismaDeskConsoleHandoff` helper with `["reset-idd"]`. Never calls `tscon`.
+    /// the one-shot `v3` `PrismaDeskConsoleHandoff` helper with `["reset-idd"]`. Never calls `tscon`.
     pub fn request_idd_driver_reset() -> Result<bool, String> {
         if is_elevated() || is_current_process_system() {
             return restart_prismadesk_idd_device();
         }
-        if is_handoff_ready() {
+        if is_idd_reset_handoff_ready() {
             let exit_code =
-                invoke_oneshot_service_with_args_checked(&["reset-idd"], Duration::from_secs(6))?;
+                invoke_oneshot_service_with_args_checked(&["reset-idd"], Duration::from_secs(8))?;
             if exit_code == NO_ERROR {
                 return Ok(true);
             }
             return Err(format!(
-                "按需助手执行 IDD 虚拟显示器重置返回错误码 {exit_code}（若刚升级程序，请先在「本机访问」页重新授权一次助手）"
+                "按需助手执行 IDD 虚拟显示器重置返回错误码 {exit_code}（请确认已升级至 v3 助手或以管理员身份运行本程序）"
             ));
         }
         Err(
-            "尚未授权高权限助手（PrismaDeskConsoleHandoff），请在「本机访问」页先完成一次授权，或以管理员身份运行本程序后再清理残留虚拟显示器"
+            "当前按需助手尚未升级至支持 IDD 重置的 v3 版本，请在「本机访问」页点击升级助手或清理残留虚拟显示器按钮，或以管理员身份运行本程序"
                 .to_string(),
         )
+    }
+
+    /// Ensures a `v3`-capable helper is installed (unless already elevated/`LocalSystem`) and
+    /// then restarts `Root\PrismaDeskIddDriver` to clear orphaned virtual monitors.
+    pub fn reset_idd_driver_or_upgrade_helper(install_flag: &str) -> Result<bool, String> {
+        if !can_request_idd_driver_reset_without_elevation() {
+            install_handoff_helper(install_flag)?;
+        }
+        request_idd_driver_reset()
     }
 
     struct ScHandleGuard(SC_HANDLE);
@@ -1519,16 +1628,94 @@ mod win_impl {
         }
     }
 
-    fn system32_tscon_path() -> PathBuf {
+    /// Fast, non-elevated check verifying that either this process runs as `LocalSystem` or the
+    /// installed `PrismaDeskConsoleHandoff` service advertises `[handoff-v3:idd-reset]`.
+    pub fn is_idd_reset_handoff_ready() -> bool {
+        if is_current_process_system() {
+            return true;
+        }
+        unsafe {
+            let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+            if scm.is_null() {
+                return false;
+            }
+            let _scm_guard = ScHandleGuard(scm);
+            let name_w = to_wide(HANDOFF_SERVICE_NAME);
+            let svc = OpenServiceW(
+                scm,
+                name_w.as_ptr(),
+                SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+            );
+            if svc.is_null() {
+                return false;
+            }
+            let _svc_guard = ScHandleGuard(svc);
+            query_service_description(svc)
+                .is_some_and(|desc| service_description_supports_idd_reset(&desc))
+        }
+    }
+
+    /// Returns `true` when this process can restart `Root\PrismaDeskIddDriver` immediately
+    /// without prompting UAC (elevated, `LocalSystem`, or `v3` helper installed).
+    pub fn can_request_idd_driver_reset_without_elevation() -> bool {
+        is_elevated() || is_current_process_system() || is_idd_reset_handoff_ready()
+    }
+
+    /// Returns `true` if another `prismadesk-desktop.exe` or `prismadesk-host.exe` process
+    /// (excluding the current PID) is currently running on this machine.
+    pub fn other_prismadesk_host_process_running() -> bool {
+        unsafe {
+            let self_pid = GetCurrentProcessId();
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return false;
+            }
+            let _guard = HandleGuard(snap);
+            let mut pe: PROCESSENTRY32W = zeroed();
+            pe.dw_size = size_of::<PROCESSENTRY32W>() as DWORD;
+            if Process32FirstW(snap, &mut pe) == 0 {
+                return false;
+            }
+            loop {
+                if pe.th32_process_id != self_pid {
+                    let len = pe
+                        .sz_exe_file
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(pe.sz_exe_file.len());
+                    let exe = OsString::from_wide(&pe.sz_exe_file[..len])
+                        .to_string_lossy()
+                        .to_ascii_lowercase();
+                    if exe == "prismadesk-desktop.exe" || exe == "prismadesk-host.exe" {
+                        return true;
+                    }
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+            false
+        }
+    }
+
+    fn system32_tool_path(exe_name: &str) -> PathBuf {
         unsafe {
             let mut buf = vec![0u16; MAX_PATH + 32];
             let len = GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as DWORD) as usize;
             if len > 0 && len < buf.len() {
                 let dir = OsString::from_wide(&buf[..len]);
-                return PathBuf::from(dir).join("tscon.exe");
+                return PathBuf::from(dir).join(exe_name);
             }
         }
-        PathBuf::from(r"C:\Windows\System32\tscon.exe")
+        PathBuf::from(r"C:\Windows\System32").join(exe_name)
+    }
+
+    fn system32_tscon_path() -> PathBuf {
+        system32_tool_path("tscon.exe")
+    }
+
+    fn system32_pnputil_path() -> PathBuf {
+        system32_tool_path("pnputil.exe")
     }
 
     fn handoff_install_dir() -> PathBuf {
@@ -1754,19 +1941,19 @@ mod win_impl {
         Ok(())
     }
 
-    /// Installs or upgrades the zero-daemon on-demand `PrismaDeskConsoleHandoff` (`v2`) helper.
+    /// Installs or upgrades the zero-daemon on-demand `PrismaDeskConsoleHandoff` (`v3`) helper.
     pub fn install_handoff_helper(elevate_flag: &str) -> Result<(), String> {
         if !is_elevated() {
             elevate_self(elevate_flag)?;
             let deadline = Instant::now() + Duration::from_secs(15);
             while Instant::now() < deadline {
-                if is_handoff_ready() {
+                if is_handoff_ready() && is_idd_reset_handoff_ready() {
                     return Ok(());
                 }
                 thread::sleep(Duration::from_millis(200));
             }
             return Err(format!(
-                "等待按需控制台与高权限输入助手 ({HANDOFF_SERVICE_NAME}) 授权生效超时"
+                "等待按需控制台与高权限输入助手 ({HANDOFF_SERVICE_NAME} v3) 授权生效超时"
             ));
         }
 
@@ -1881,7 +2068,8 @@ mod win_impl {
             grant_interactive_users_start_on_service(svc.0)?;
         }
 
-        let _ = restart_prismadesk_idd_device();
+        // Never reset the IDD driver unconditionally during helper install/upgrade, because the
+        // operator may be actively viewing a remote display hosted by this driver.
         Ok(())
     }
 
@@ -2953,13 +3141,15 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    ElevatedInputBridge, active_console_session_id, current_process_session_id,
+    ElevatedInputBridge, active_console_session_id,
+    can_request_idd_driver_reset_without_elevation, current_process_session_id,
     handoff_current_session_to_console, has_other_active_sessions, install_handoff_helper,
-    is_current_process_system, is_elevated, is_handoff_ready, is_legacy_handoff_installed,
-    is_session_on_physical_console, needs_console_handoff, request_idd_driver_reset,
-    restart_prismadesk_idd_device, run_oneshot_handoff_service_dispatcher,
-    run_session_input_helper, uninstall_handoff_helper, wts_client_protocol_type,
-    wts_session_username,
+    is_current_process_system, is_elevated, is_handoff_ready, is_idd_reset_handoff_ready,
+    is_legacy_handoff_installed, is_session_on_physical_console, needs_console_handoff,
+    other_prismadesk_host_process_running, request_idd_driver_reset,
+    reset_idd_driver_or_upgrade_helper, restart_prismadesk_idd_device,
+    run_oneshot_handoff_service_dispatcher, run_session_input_helper, uninstall_handoff_helper,
+    wts_client_protocol_type, wts_session_username,
 };
 
 #[cfg(not(windows))]
@@ -2989,6 +3179,27 @@ pub fn handoff_current_session_to_console() -> Result<bool, String> {
 
 #[cfg(not(windows))]
 pub fn request_idd_driver_reset() -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(not(windows))]
+pub fn is_idd_reset_handoff_ready() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn can_request_idd_driver_reset_without_elevation() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn other_prismadesk_host_process_running() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn reset_idd_driver_or_upgrade_helper(install_flag: &str) -> Result<bool, String> {
+    let _ = install_flag;
     Ok(false)
 }
 
@@ -3169,5 +3380,14 @@ mod tests {
             "Root\\PrismaDeskIddDriver2"
         ])));
         assert!(!multi_sz_contains_prismadesk_idd_hwid(&[0, 0]));
+    }
+
+    #[test]
+    fn service_description_idd_reset_marker_rejects_v2_and_accepts_v3() {
+        let v2 = "PrismaDesk helper [handoff-v2:tscon+uipi-input]";
+        let v3 = "PrismaDesk helper [handoff-v2:tscon+uipi-input] [handoff-v3:idd-reset]";
+        assert!(!service_description_supports_idd_reset(v2));
+        assert!(!service_description_supports_idd_reset(""));
+        assert!(service_description_supports_idd_reset(v3));
     }
 }

@@ -269,6 +269,137 @@ pub fn sweep_persisted_idd_leases(pipe_path: &str, include_current_pid: bool) ->
     }
 }
 
+/// Queries `capabilities` on the IDD control pipe and returns `active_monitors`.
+///
+/// Returns `None` outside Windows, inside unit tests, or when the pipe is unavailable.
+pub fn query_idd_active_monitors(pipe_path: &str) -> Option<u32> {
+    #[cfg(windows)]
+    {
+        if cfg!(test) {
+            let _ = pipe_path;
+            return None;
+        }
+        let payload = serde_json::json!({ "op": "capabilities" });
+        match send_command(pipe_path, 910_000_001, &payload) {
+            IddCommandOutcome::Applied(resp) => Some(resp.active_monitors),
+            _ => None,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pipe_path;
+        None
+    }
+}
+
+/// Sends `reclaim_orphans` to the IDD control pipe when supported by the installed driver.
+///
+/// Always returns `false` outside Windows, inside unit tests, or on older drivers.
+pub fn reclaim_orphans_via_idd_pipe(pipe_path: &str) -> bool {
+    #[cfg(windows)]
+    {
+        if cfg!(test) {
+            let _ = pipe_path;
+            return false;
+        }
+        let payload = serde_json::json!({ "op": "reclaim_orphans" });
+        matches!(
+            send_command(pipe_path, 910_000_002, &payload),
+            IddCommandOutcome::Applied(_)
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = pipe_path;
+        false
+    }
+}
+
+/// Polls `capabilities` until the IDD control pipe responds or `timeout` elapses.
+pub fn wait_for_idd_pipe_ready(pipe_path: &str, timeout: Duration) -> Option<u32> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(active) = query_idd_active_monitors(pipe_path) {
+            return Some(active);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Determines whether `active_idd` virtual displays indicate stale orphan monitors rather than a
+/// single auto-created headless bootstrap monitor.
+pub fn should_reset_idd_for_active_monitors(active_idd: u32, attached_total: usize) -> bool {
+    active_idd > 0 && (attached_total > active_idd as usize || active_idd > 1)
+}
+
+/// Purges stale IDD virtual displays **before** opening DXGI/D3D11 handles:
+/// 1. Sweeps persisted leases (`remove_owned`).
+/// 2. Sends `reclaim_orphans` for newer IDD drivers.
+/// 3. Queries `capabilities` and, if non-headless orphan virtual monitors remain, restarts
+///    `Root\PrismaDeskIddDriver` (when permitted without UAC) and waits for the pipe to return.
+pub fn purge_orphan_idd_displays(pipe_path: &str, include_current_pid: bool) -> bool {
+    #[cfg(windows)]
+    {
+        if cfg!(test) {
+            let _ = (pipe_path, include_current_pid);
+            return false;
+        }
+        let swept = sweep_persisted_idd_leases(pipe_path, include_current_pid);
+        let reclaimed = reclaim_orphans_via_idd_pipe(pipe_path);
+        if swept > 0 || reclaimed {
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        let Some(active_idd) = query_idd_active_monitors(pipe_path) else {
+            return swept > 0 || reclaimed;
+        };
+        if active_idd == 0 {
+            return swept > 0 || reclaimed;
+        }
+        let attached_total = win32_modes::enumerate_attached_display_devices().len();
+        if !should_reset_idd_for_active_monitors(active_idd, attached_total) {
+            return swept > 0 || reclaimed;
+        }
+        if crate::console_handoff::can_request_idd_driver_reset_without_elevation() {
+            match crate::console_handoff::request_idd_driver_reset() {
+                Ok(true) => {
+                    info!(
+                        active_idd,
+                        attached_total,
+                        "restarted PrismaDesk IDD driver to purge orphan virtual displays before capture init"
+                    );
+                    let _ = wait_for_idd_pipe_ready(pipe_path, Duration::from_secs(5));
+                    std::thread::sleep(Duration::from_millis(150));
+                    return true;
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    warn!(
+                        active_idd,
+                        attached_total,
+                        %err,
+                        "failed to restart PrismaDesk IDD driver while purging orphan virtual displays"
+                    );
+                }
+            }
+        } else {
+            warn!(
+                active_idd,
+                attached_total,
+                "detected orphan PrismaDesk IDD virtual displays; upgrade PrismaDeskConsoleHandoff to v3 or click 清理残留虚拟显示器 in 本机访问"
+            );
+        }
+        swept > 0 || reclaimed
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pipe_path, include_current_pid);
+        false
+    }
+}
+
 /// Process-local sequence combined with the process ID and current time for lease uniqueness.
 static IDD_OWNER_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -6478,5 +6609,14 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn should_reset_idd_spares_single_headless_monitor_and_catches_orphans() {
+        assert!(!should_reset_idd_for_active_monitors(0, 1));
+        assert!(!should_reset_idd_for_active_monitors(1, 1));
+        assert!(should_reset_idd_for_active_monitors(2, 2));
+        assert!(should_reset_idd_for_active_monitors(1, 2));
+        assert!(should_reset_idd_for_active_monitors(8, 9));
     }
 }

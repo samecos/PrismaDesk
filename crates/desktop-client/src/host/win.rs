@@ -233,60 +233,20 @@ impl WinBackend {
         let power = PowerManager::new(dry_run);
 
         if !dry_run {
-            let swept = prismadesk_host::virtual_display::sweep_persisted_idd_leases(
+            let _ = prismadesk_host::virtual_display::purge_orphan_idd_displays(
                 prismadesk_host::virtual_display::DEFAULT_IDD_PIPE_PATH,
                 true,
             );
-            if swept > 0 {
-                info!(
-                    swept,
-                    "swept stale persisted PrismaDesk IDD virtual displays before capture enumeration"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(120));
-            }
         }
         if !PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire) {
             wake_local_displays();
         }
         let nvenc_attempts = if did_console_handoff { 12 } else { 3 };
-        let mut hardware = if mode != "mf" && mode != "software" {
-            try_nvenc_path_with_wake_retry(nvenc_attempts, did_console_handoff)
-        } else {
-            None
-        };
-        if !dry_run && let Some((_dxgi, _gpu, _device, topology)) = &hardware {
-            let orphan_count = topology
-                .displays
-                .iter()
-                .filter(|d| d.is_virtual_idd && !d.is_seamless_sandbox)
-                .count();
-            let has_physical = topology
-                .displays
-                .iter()
-                .any(|d| !d.is_virtual_idd && !d.is_seamless_sandbox);
-            if orphan_count > 0 && (has_physical || orphan_count > 1) {
-                match prismadesk_host::request_idd_driver_reset() {
-                    Ok(true) => {
-                        info!(
-                            orphan_count,
-                            "reset PrismaDesk IDD driver to purge stale orphan virtual displays"
-                        );
-                        drop(hardware.take());
-                        std::thread::sleep(std::time::Duration::from_millis(250));
-                        hardware = try_nvenc_path_with_wake_retry(3, false);
-                    }
-                    Ok(false) => {}
-                    Err(err) => {
-                        warn!(
-                            orphan_count,
-                            %err,
-                            "stale orphan IDD virtual displays detected but driver reset was unavailable"
-                        );
-                    }
-                }
-            }
-        }
-        if let Some(hardware) = hardware {
+        if mode != "mf"
+            && mode != "software"
+            && let Some(hardware) =
+                try_nvenc_path_with_wake_retry(nvenc_attempts, did_console_handoff)
+        {
             let (dxgi, gpu, device, mut topology) = hardware;
             topology.privacy_blank_screen = PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire);
             info!(gpu = %gpu.adapter_name, displays = topology.displays.len(), "host backend: DXGI capture + NVENC hardware encoder");

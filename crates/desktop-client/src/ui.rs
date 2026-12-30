@@ -2014,6 +2014,21 @@ impl DesktopApp {
             saved_root_window_rect: None,
         };
         app.start_services();
+        #[cfg(windows)]
+        if !app.windows_service_running {
+            let _ = std::thread::Builder::new()
+                .name("prisma-idd-startup-clean".into())
+                .spawn(|| {
+                    if !crate::host::session::has_any_active_sessions()
+                        && !prismadesk_host::other_prismadesk_host_process_running()
+                    {
+                        let _ = prismadesk_host::virtual_display::purge_orphan_idd_displays(
+                            prismadesk_host::virtual_display::DEFAULT_IDD_PIPE_PATH,
+                            false,
+                        );
+                    }
+                });
+        }
         if let Some(target) = startup_target {
             app.connect_target(&target);
         }

@@ -738,6 +738,28 @@ impl DesktopApp {
                         theme::STATUS_ONLINE,
                         "● 高权限输入与独占切换助手已就绪（零后台常驻 · 支持控制任务管理器/管理员窗口，远端登录自动踢掉所有 RDP 及旧远控连接）",
                     );
+                    if !prismadesk_host::is_idd_reset_handoff_ready() {
+                        ui.add_space(4.0);
+                        ui.colored_label(
+                            theme::STATUS_WARN,
+                            "⚠ 检测到 v2 助手尚未包含虚拟屏自动重置能力",
+                        );
+                        if theme::primary_button(
+                            ui,
+                            "一键升级助手至 v3（解锁残留虚拟屏自动清理）",
+                            true,
+                        )
+                        .clicked()
+                        {
+                            match self.authorize_rdp_handoff_helper() {
+                                Ok(()) => self.notify(
+                                    "已升级按需助手至 v3，下次启动或点击清理按钮即可自动重置残留虚拟显示器",
+                                    false,
+                                ),
+                                Err(err) => self.notify(err, true),
+                            }
+                        }
+                    }
                     ui.add_space(4.0);
                     if ui.small_button("撤销助手授权").clicked() {
                         match prismadesk_host::uninstall_handoff_helper("--uninstall-rdp-handoff") {
@@ -850,19 +872,42 @@ impl DesktopApp {
                 );
                 ui.add_space(6.0);
                 if ui.button("🧹 清理残留虚拟显示器").clicked() {
+                    let pipe = prismadesk_host::virtual_display::DEFAULT_IDD_PIPE_PATH;
                     let swept = prismadesk_host::virtual_display::sweep_persisted_idd_leases(
-                        prismadesk_host::virtual_display::DEFAULT_IDD_PIPE_PATH,
-                        true,
+                        pipe, true,
                     );
-                    match prismadesk_host::request_idd_driver_reset() {
-                        Ok(true) => self.notify(
-                            if swept > 0 {
-                                format!("已清理 {swept} 块历史虚拟屏并重启 IDD 虚拟显示器驱动")
+                    let reclaimed =
+                        prismadesk_host::virtual_display::reclaim_orphans_via_idd_pipe(pipe);
+                    let reset_res = prismadesk_host::reset_idd_driver_or_upgrade_helper(
+                        "--install-rdp-handoff",
+                    );
+                    self.rdp_handoff_ready = prismadesk_host::is_handoff_ready();
+                    self.rdp_handoff_legacy = prismadesk_host::is_legacy_handoff_installed();
+                    self.rdp_handoff_ready_atomic
+                        .store(self.rdp_handoff_ready, std::sync::atomic::Ordering::Release);
+                    self.rdp_handoff_legacy_atomic
+                        .store(self.rdp_handoff_legacy, std::sync::atomic::Ordering::Release);
+                    match reset_res {
+                        Ok(true) => {
+                            let active = prismadesk_host::virtual_display::wait_for_idd_pipe_ready(
+                                pipe,
+                                std::time::Duration::from_secs(5),
+                            );
+                            let active_text = active
+                                .map(|n| format!("当前活动虚拟屏：{n}"))
+                                .unwrap_or_else(|| "正在等待 IDD 管道重新就绪".to_owned());
+                            let extra = if swept > 0 || reclaimed {
+                                format!("（已回收租约 {swept} 块）")
                             } else {
-                                "已重启 PrismaDesk IDD 虚拟显示器驱动，历史残留虚拟屏已清除".to_owned()
-                            },
-                            false,
-                        ),
+                                String::new()
+                            };
+                            self.notify(
+                                format!(
+                                    "已重启 PrismaDesk IDD 虚拟显示器驱动{extra}，{active_text}"
+                                ),
+                                false,
+                            );
+                        }
                         Ok(false) => self.notify(
                             "未检测到已安装的 PrismaDesk IDD 虚拟显示器驱动".to_owned(),
                             true,

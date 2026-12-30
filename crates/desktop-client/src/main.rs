@@ -173,6 +173,11 @@ struct Args {
     #[arg(long, hide = true)]
     uninstall_rdp_handoff: bool,
 
+    /// (Windows) Purge orphan PrismaDesk IDD virtual displays (upgrading the helper to v3 if needed).
+    #[cfg(windows)]
+    #[arg(long)]
+    reset_idd_driver: bool,
+
     /// (Windows internal) One-shot SCM entry point for `PrismaDeskConsoleHandoff`.
     #[cfg(windows)]
     #[arg(long, hide = true)]
@@ -341,6 +346,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if args.uninstall_rdp_handoff {
             prismadesk_host::uninstall_handoff_helper("--uninstall-rdp-handoff")?;
             println!("PrismaDeskConsoleHandoff uninstalled.");
+            return Ok(());
+        }
+        if args.reset_idd_driver {
+            let pipe = prismadesk_host::virtual_display::DEFAULT_IDD_PIPE_PATH;
+            let swept = prismadesk_host::virtual_display::sweep_persisted_idd_leases(pipe, true);
+            let reclaimed = prismadesk_host::virtual_display::reclaim_orphans_via_idd_pipe(pipe);
+            let restarted =
+                prismadesk_host::reset_idd_driver_or_upgrade_helper("--install-rdp-handoff")?;
+            let active = prismadesk_host::virtual_display::wait_for_idd_pipe_ready(
+                pipe,
+                std::time::Duration::from_secs(5),
+            );
+            println!(
+                "IDD cleanup complete: swept={swept}, reclaimed={reclaimed}, restarted={restarted}, active_monitors={active:?}"
+            );
             return Ok(());
         }
         if args.rdp_handoff_service {
