@@ -340,6 +340,21 @@ where
         Ok(())
     }
 
+    fn update_rate_in_place(&mut self, target_fps: u16, max_bitrate_kbps: u32) -> bool {
+        if self.terminal_reason.is_some() || self.first_frame_pending {
+            return false;
+        }
+        let Some(encoder) = self.encoder.as_mut() else {
+            return false;
+        };
+        if encoder.update_rate_in_place(target_fps, max_bitrate_kbps) {
+            self.config = encoder.config().clone();
+            true
+        } else {
+            false
+        }
+    }
+
     fn encode_frame(
         &mut self,
         frame: &CapturedFrame,

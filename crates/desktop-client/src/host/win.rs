@@ -1574,6 +1574,25 @@ impl HostBackend for WinBackend {
         WinBackend::take_profile_update(self, display_id)
     }
 
+    fn update_track_rate(
+        &mut self,
+        display_id: u32,
+        target_fps: u16,
+        max_bitrate_kbps: u32,
+    ) -> bool {
+        let target_fps = target_fps.clamp(15, 360);
+        let max_bitrate_kbps = max_bitrate_kbps.clamp(1_000, 500_000);
+        let updated = match self.tracks.get_mut(&display_id) {
+            Some(Track::Nvenc(track)) => track.update_rate_in_place(target_fps, max_bitrate_kbps),
+            _ => false,
+        };
+        if updated && let Some(profile) = self.profiles.get_mut(&display_id) {
+            profile.target_fps = target_fps;
+            profile.max_bitrate_kbps = max_bitrate_kbps;
+        }
+        updated
+    }
+
     fn is_terminal_video_error(&self, message: &str) -> bool {
         is_terminal_video_error(message)
     }

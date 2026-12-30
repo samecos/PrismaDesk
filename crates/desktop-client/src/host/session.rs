@@ -644,12 +644,100 @@ fn allocate_bitrate_by_area(
     for &(display_id, w, h) in display_sizes {
         let area = (u128::from(w.max(1)) * u128::from(h.max(1))).max(1);
         let share = ((u128::from(total_kbps) * area) / total_area.max(1)) as u32;
-        out.insert(display_id, share.clamp(min_floor, max_per_track.max(min_floor)));
+        out.insert(
+            display_id,
+            share.clamp(min_floor, max_per_track.max(min_floor)),
+        );
     }
     out
 }
 
-/// Returns whether a new `StreamControlState` warrants encoder reconfiguration (>= 12% bitrate
+/// Allocates `total_kbps` across active displays by pixel area weighted by pointer focus and
+/// recent motion activity so idle secondary screens never starve the active focused display.
+///
+/// - Single display: receives the full `total_kbps` (clamped to `max_per_track`).
+/// - Multiple displays with focus or motion signal: every display reserves a crisp minimum floor
+///   (`min(2_500, total_kbps / n)`), and the remaining surplus is distributed by weighted area
+///   (`2.0x` for the pointer-focused display, `1.5x` for motion-active displays, `0.35x` for
+///   static idle displays when another display is actively updating). Total sum never exceeds
+///   `total_kbps`.
+/// - Falls back to [`allocate_bitrate_by_area`] when neither focus nor motion distinguishes screens.
+fn allocate_bitrate_weighted(
+    total_kbps: u32,
+    display_sizes: &[(u32, u32, u32)],
+    max_per_track: u32,
+    focused_display: Option<u32>,
+    active_displays: &BTreeSet<u32>,
+) -> BTreeMap<u32, u32> {
+    if total_kbps == 0 || display_sizes.is_empty() {
+        return BTreeMap::new();
+    }
+    let has_focus = focused_display
+        .is_some_and(|did| display_sizes.iter().any(|&(id, _, _)| id == did));
+    let has_active = display_sizes
+        .iter()
+        .any(|&(id, _, _)| active_displays.contains(&id));
+    if display_sizes.len() == 1 || (!has_focus && !has_active) {
+        return allocate_bitrate_by_area(total_kbps, display_sizes, max_per_track);
+    }
+    let count = display_sizes.len() as u32;
+    let min_floor = 2_500_u32
+        .min(total_kbps / count.max(1))
+        .min(max_per_track.max(1))
+        .max(1);
+    let surplus = total_kbps.saturating_sub(min_floor.saturating_mul(count));
+    let mut weights: Vec<(u32, u128)> = Vec::with_capacity(display_sizes.len());
+    let mut total_weight: u128 = 0;
+    for &(display_id, w, h) in display_sizes {
+        let mut weight = (u128::from(w.max(1)) * u128::from(h.max(1))).max(1) * 100;
+        if focused_display == Some(display_id) {
+            weight = weight.saturating_mul(200) / 100;
+        }
+        if has_active {
+            if active_displays.contains(&display_id) {
+                weight = weight.saturating_mul(150) / 100;
+            } else {
+                weight = (weight.saturating_mul(35) / 100).max(1);
+            }
+        }
+        total_weight = total_weight.saturating_add(weight);
+        weights.push((display_id, weight));
+    }
+    let mut out = BTreeMap::new();
+    for (display_id, weight) in weights {
+        let extra = ((u128::from(surplus) * weight) / total_weight.max(1)) as u32;
+        let share = min_floor
+            .saturating_add(extra)
+            .clamp(min_floor, max_per_track.max(min_floor));
+        out.insert(display_id, share);
+    }
+    out
+}
+
+/// Extracts the most recently interacted display id from an inbound input batch.
+fn focused_display_from_input_batch(events: &[InputEvent]) -> Option<u32> {
+    events.iter().rev().find_map(|ev| match *ev {
+        InputEvent::MouseMoveAbsolute { surface_id, .. }
+        | InputEvent::MouseButton { surface_id, .. }
+        | InputEvent::MouseWheel { surface_id, .. }
+        | InputEvent::TouchPoint { surface_id, .. }
+        | InputEvent::StylusPen { surface_id, .. } => u32::try_from(surface_id).ok(),
+        _ => None,
+    })
+}
+
+/// Returns whether a `StreamControl` transition changes only bitrate and/or FPS while keeping
+/// codec quality tier and chroma subsampling identical (eligible for zero-rebuild in-place update).
+fn stream_control_is_rate_only_change(
+    prev: Option<StreamControlState>,
+    next: StreamControlState,
+) -> bool {
+    prev.is_some_and(|prev| {
+        prev.quality_mode == next.quality_mode && prev.prefer_yuv420 == next.prefer_yuv420
+    })
+}
+
+/// Returns whether a new `StreamControlState` warrants rate/encoder update (>= 8% bitrate
 /// delta, or any change in quality mode, 4:2:0 preference, or frame-rate cap).
 fn should_reconfigure_stream_control(
     prev: Option<StreamControlState>,
@@ -673,7 +761,7 @@ fn should_reconfigure_stream_control(
     let delta = prev
         .max_total_bitrate_kbps
         .abs_diff(next.max_total_bitrate_kbps);
-    u64::from(delta) * 100 >= u64::from(prev.max_total_bitrate_kbps) * 12
+    u64::from(delta) * 100 >= u64::from(prev.max_total_bitrate_kbps) * 8
 }
 
 /// Returns whether a session should switch to 1180B tunnel-safe UDP MTU with 10% FEC.
@@ -689,15 +777,19 @@ fn video_burst_pace(
     total_bitrate_kbps: u32,
 ) -> Option<Duration> {
     if total_bitrate_kbps > 0 && total_bitrate_kbps <= 60_000 {
-        if total_shards <= 2 {
+        // Small P-frames that finish in a single 8-shard burst never need artificial sleep.
+        if total_shards <= 8 {
             return None;
         }
-        let pacing_bps = (u64::from(total_bitrate_kbps) * 1_400).clamp(8_000_000, 42_000_000);
+        // Allow 1.85x net-video pacing (~1.5x physical wire target, e.g. ~30 Mbps burst ceiling
+        // for a 20 Mbps budget) and cap inter-burst gaps to <= 4 ms so large IDR frames smooth out
+        // without throttling steady throughput on Windows timers.
+        let pacing_bps = (u64::from(total_bitrate_kbps) * 1_850).clamp(16_000_000, 90_000_000);
         let gap_us = (batch_bytes as u64)
             .saturating_mul(8)
             .saturating_mul(1_000_000)
             / pacing_bps;
-        return Some(Duration::from_micros(gap_us.clamp(250, 8_000)));
+        return Some(Duration::from_micros(gap_us.clamp(200, 4_000)));
     }
     if total_shards <= 16 {
         return None;
@@ -907,6 +999,8 @@ struct MediaGate {
     effective_total_bitrate_kbps: std::sync::atomic::AtomicU32,
     /// Whether video packetization should use the 1180B tunnel-safe MTU + 10% FEC profile.
     tunnel_or_wan_mtu: AtomicBool,
+    /// Most recently interacted display id encoded as `display_id + 1` (`0` = none).
+    focused_display_id: std::sync::atomic::AtomicU64,
     /// Number of failed critical control admission attempts; test-only observable signal.
     #[cfg(test)]
     critical_admission_failures: std::sync::atomic::AtomicUsize,
@@ -939,6 +1033,7 @@ impl MediaGate {
             video_queue: Mutex::new(None),
             effective_total_bitrate_kbps: std::sync::atomic::AtomicU32::new(0),
             tunnel_or_wan_mtu: AtomicBool::new(false),
+            focused_display_id: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             critical_admission_failures: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -1020,6 +1115,16 @@ impl MediaGate {
 
     fn use_tunnel_mtu(&self) -> bool {
         self.tunnel_or_wan_mtu.load(Ordering::Relaxed)
+    }
+
+    fn note_focused_display(&self, display_id: u32) {
+        self.focused_display_id
+            .store(u64::from(display_id) + 1, Ordering::Relaxed);
+    }
+
+    fn focused_display_id(&self) -> Option<u32> {
+        let raw = self.focused_display_id.load(Ordering::Relaxed);
+        (raw > 0).then(|| (raw - 1) as u32)
     }
 
     fn current(&self) -> u64 {
@@ -1736,6 +1841,12 @@ enum MediaCmd {
         target_fps: u16,
         max_bitrate_kbps: u32,
         reply: oneshot::Sender<Result<TrackProfile, String>>,
+    },
+    /// Updates bitrate and/or FPS in-place for active displays without rebuilding encoders or
+    /// re-sending `ConfigureVideoTrack`; replies `true` only when every requested display succeeded.
+    UpdateRates {
+        updates: Vec<(u32, u16, u32)>,
+        reply: oneshot::Sender<bool>,
     },
     /// Closes the encoder and capture resources of `display_id`.
     Close {
@@ -3688,18 +3799,76 @@ async fn handle_event_with_fast_input<S: ControlSend + Sync>(
                     .media
                     .set_stream_pacing(next.max_total_bitrate_kbps, state.path_uses_tunnel_mtu);
                 if state.capabilities_ready && should_reconfigure_stream_control(prev, next) {
-                    sync_tracks(state, settings, media_tx, ctl_tx).await?;
                     let effective_fps = if next.target_fps > 0 {
                         next.target_fps.min(settings.target_fps.max(15)).max(15)
                     } else {
                         settings.target_fps
                     };
+                    let mut applied_in_place = false;
+                    if stream_control_is_rate_only_change(prev, next) && !state.tracks.is_empty() {
+                        let active_displays: Vec<u32> = state.tracks.values().copied().collect();
+                        let display_sizes: Vec<(u32, u32, u32)> = active_displays
+                            .iter()
+                            .map(|&did| {
+                                let (w, h) = state
+                                    .topology
+                                    .displays
+                                    .iter()
+                                    .find(|d| d.display_id == did)
+                                    .map_or((1920, 1080), |d| (d.width, d.height));
+                                (did, w, h)
+                            })
+                            .collect();
+                        let shares = allocate_bitrate_weighted(
+                            next.max_total_bitrate_kbps,
+                            &display_sizes,
+                            settings.max_bitrate_kbps,
+                            state.media.focused_display_id(),
+                            &BTreeSet::new(),
+                        );
+                        let updates: Vec<(u32, u16, u32)> = active_displays
+                            .iter()
+                            .map(|&did| {
+                                let kbps = shares
+                                    .get(&did)
+                                    .copied()
+                                    .unwrap_or(settings.max_bitrate_kbps);
+                                (did, effective_fps, kbps)
+                            })
+                            .collect();
+                        let (reply_tx, reply_rx) = oneshot::channel();
+                        if media_tx
+                            .send(MediaCmd::UpdateRates {
+                                updates,
+                                reply: reply_tx,
+                            })
+                            .is_ok()
+                        {
+                            if let Ok(Ok(true)) = state
+                                .await_media_reply(
+                                    reply_rx,
+                                    ctl_tx,
+                                    MEDIA_CONFIGURE_REPLY_TIMEOUT,
+                                    "live video rate update",
+                                )
+                                .await
+                            {
+                                applied_in_place = true;
+                            }
+                        }
+                    }
+                    if !applied_in_place {
+                        sync_tracks(state, settings, media_tx, ctl_tx).await?;
+                    }
                     state.update_streaming(media_tx, effective_fps);
                 }
             }
         },
         ControlMessage::InputBatch(events) => {
             if !events.is_empty() {
+                if let Some(focused) = focused_display_from_input_batch(&events) {
+                    state.media.note_focused_display(focused);
+                }
                 if let Some(tx) = fast_input_tx {
                     if tx.send(events).is_err() {
                         debug!("fast-path input channel closed");
@@ -4917,12 +5086,14 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
             (did, w, h)
         })
         .collect();
-    let per_display_bitrate = allocate_bitrate_by_area(
+    let per_display_bitrate = allocate_bitrate_weighted(
         state
             .stream_control
             .map_or(0, |sc| sc.max_total_bitrate_kbps),
         &display_sizes,
         settings.max_bitrate_kbps,
+        state.media.focused_display_id(),
+        &BTreeSet::new(),
     );
 
     for display_id in wanted {
@@ -5378,6 +5549,10 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
     let mut next_tick = Instant::now();
     let mut track_scheduler = media_flow::TrackScheduler::new(MAX_MEDIA_FAILURES);
     let mut failed_tracks: BTreeMap<u16, TrackFailure> = BTreeMap::new();
+    let mut track_display_sizes: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
+    let mut track_applied_rates: BTreeMap<u32, (u16, u32)> = BTreeMap::new();
+    let mut display_last_motion: BTreeMap<u32, Instant> = BTreeMap::new();
+    let mut next_rebalance_at = Instant::now() + Duration::from_millis(1_500);
     let mut privacy_watch = None;
     let mut next_privacy_poll = Instant::now();
     let mut deferred_cmds: std::collections::VecDeque<MediaCmd> = std::collections::VecDeque::new();
@@ -5439,11 +5614,21 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                         target_fps,
                         max_bitrate_kbps,
                     );
-                    if result.is_ok() {
+                    if let Ok(profile) = &result {
+                    track_display_sizes.insert(display_id, (profile.width, profile.height));
+                    track_applied_rates
+                        .insert(display_id, (profile.target_fps, profile.max_bitrate_kbps));
+                }
+                if result.is_ok() {
                         backend.force_keyframe(display_id);
                     }
                     result
                 };
+                if let Ok(profile) = &result {
+                    track_display_sizes.insert(display_id, (profile.width, profile.height));
+                    track_applied_rates
+                        .insert(display_id, (profile.target_fps, profile.max_bitrate_kbps));
+                }
                 if result.is_ok() {
                     // Configure replaces the backend encoder for this display, so older configured
                     // and active ownership for the display is superseded by this fence.
@@ -5489,11 +5674,26 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                 }
                 let _ = reply.send(result);
             }
+            Ok(MediaCmd::UpdateRates { updates, reply }) => {
+                let mut all_ok = !updates.is_empty();
+                for (display_id, target_fps, max_bitrate_kbps) in updates {
+                    if backend.update_track_rate(display_id, target_fps, max_bitrate_kbps) {
+                        track_applied_rates.insert(display_id, (target_fps, max_bitrate_kbps));
+                    } else {
+                        all_ok = false;
+                        break;
+                    }
+                }
+                let _ = reply.send(all_ok);
+            }
             Ok(MediaCmd::Close {
                 display_id,
                 allow_reentry,
             }) => {
                 backend.close_track(display_id);
+                track_display_sizes.remove(&display_id);
+                track_applied_rates.remove(&display_id);
+                display_last_motion.remove(&display_id);
                 configured_tracks.retain(|_, configured| configured.display_id != display_id);
                 let mut closed_active = Vec::new();
                 tracks.retain(|active| {
@@ -5923,10 +6123,13 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                             }
                         }
                         let outcome = if enqueued_output {
+                            display_last_motion.insert(display_id, capture_finished);
                             media_flow::CaptureResult::Output
                         } else if admission_pending {
+                            display_last_motion.insert(display_id, capture_finished);
                             media_flow::CaptureResult::AdmissionPending
                         } else if produced_output {
+                            display_last_motion.insert(display_id, capture_finished);
                             media_flow::CaptureResult::QueueRejected
                         } else {
                             media_flow::CaptureResult::NoOutput
@@ -6209,6 +6412,54 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                         || (!tracks.is_empty() && media.mark_track_removal_announced(track_id))
                     {
                         let _ = ctl_tx.send(ControlMessage::RemoveVideoTrack { track_id });
+                    }
+                }
+            }
+
+            // Dynamically shift constrained multi-screen bitrate budget toward the focused and
+            // actively updating display via zero-rebuild in-place rate control.
+            let now_rebal = Instant::now();
+            let total_budget_kbps = media.effective_total_bitrate_kbps();
+            if tracks.len() > 1 && total_budget_kbps > 0 && now_rebal >= next_rebalance_at {
+                next_rebalance_at = now_rebal + Duration::from_millis(1_500);
+                let display_sizes: Vec<(u32, u32, u32)> = tracks
+                    .iter()
+                    .map(|t| {
+                        let (w, h) = track_display_sizes
+                            .get(&t.display_id)
+                            .copied()
+                            .unwrap_or((1920, 1080));
+                        (t.display_id, w, h)
+                    })
+                    .collect();
+                let active_displays: BTreeSet<u32> = display_last_motion
+                    .iter()
+                    .filter(|&(_, at)| {
+                        now_rebal.saturating_duration_since(*at) <= Duration::from_millis(1_500)
+                    })
+                    .map(|(&did, _)| did)
+                    .collect();
+                let desired = allocate_bitrate_weighted(
+                    total_budget_kbps,
+                    &display_sizes,
+                    settings.max_bitrate_kbps,
+                    media.focused_display_id(),
+                    &active_displays,
+                );
+                let needs_shift = desired.iter().any(|(&did, &target_kbps)| {
+                    track_applied_rates.get(&did).is_some_and(|&(_, cur)| {
+                        cur > 0
+                            && u64::from(cur.abs_diff(target_kbps)) * 100 >= u64::from(cur) * 15
+                    })
+                });
+                if needs_shift {
+                    for (did, target_kbps) in desired {
+                        if let Some(&(applied_fps, cur_kbps)) = track_applied_rates.get(&did)
+                            && cur_kbps != target_kbps
+                            && backend.update_track_rate(did, applied_fps, target_kbps)
+                        {
+                            track_applied_rates.insert(did, (applied_fps, target_kbps));
+                        }
                     }
                 }
             }
@@ -18097,9 +18348,85 @@ mod tests {
         ));
 
         let constrained_gap = video_burst_pace(10, 8 * 1_100, 15_000).expect("paced under 15M");
-        assert!(constrained_gap >= Duration::from_micros(250));
-        assert!(constrained_gap <= Duration::from_millis(8));
+        assert!(constrained_gap >= Duration::from_micros(200));
+        assert!(constrained_gap <= Duration::from_millis(4));
+        assert_eq!(
+            video_burst_pace(8, 8 * 1_100, 15_000),
+            None,
+            "single-burst P-frames (<= 8 shards) must not insert artificial sleep"
+        );
         assert_eq!(video_burst_pace(10, 8 * 1_282, 0), None);
         assert_eq!(video_burst_pace(10, 8 * 1_282, 120_000), None);
+
+        // Rate-only changes are eligible for live in-place updates; chroma/mode switches rebuild.
+        assert!(stream_control_is_rate_only_change(
+            Some(base),
+            StreamControlState {
+                max_total_bitrate_kbps: 12_000,
+                target_fps: 120,
+                ..base
+            }
+        ));
+        assert!(!stream_control_is_rate_only_change(
+            Some(base),
+            StreamControlState {
+                prefer_yuv420: false,
+                ..base
+            }
+        ));
+    }
+
+    #[test]
+    fn weighted_bitrate_allocation_prioritizes_focused_active_display_and_conserves_budget() {
+        let three_qhd = [
+            (1u32, 2560u32, 1440u32),
+            (2u32, 2560u32, 1440u32),
+            (3u32, 2560u32, 1440u32),
+        ];
+        let active = BTreeSet::from([1u32]);
+        let shares = allocate_bitrate_weighted(16_000, &three_qhd, 120_000, Some(1), &active);
+        let s1 = shares[&1];
+        let s2 = shares[&2];
+        let s3 = shares[&3];
+        assert!(
+            s1 >= 9_000,
+            "focused active display must receive dominant share (got {s1} kbps)"
+        );
+        assert!(s2 >= 2_500 && s3 >= 2_500, "idle displays keep crisp floor");
+        assert!(
+            s1 + s2 + s3 <= 16_000,
+            "total allocation {} must never overshoot budget",
+            s1 + s2 + s3
+        );
+
+        // Single display takes the full budget; unweighted multi-display falls back to area ratio.
+        let single = allocate_bitrate_weighted(16_000, &[(1, 3840, 2160)], 120_000, Some(1), &active);
+        assert_eq!(single.get(&1).copied(), Some(16_000));
+        let unweighted = allocate_bitrate_weighted(
+            15_000,
+            &[(1, 3840, 2160), (2, 1920, 1080)],
+            120_000,
+            None,
+            &BTreeSet::new(),
+        );
+        assert_eq!(unweighted.get(&1).copied(), Some(12_000));
+        assert_eq!(unweighted.get(&2).copied(), Some(3_000));
+
+        // Pointer events extract the last interacted display id for focus prioritization.
+        assert_eq!(
+            focused_display_from_input_batch(&[
+                InputEvent::MouseMoveAbsolute {
+                    surface_id: 1,
+                    norm_x: 0.2,
+                    norm_y: 0.3,
+                },
+                InputEvent::MouseButton {
+                    surface_id: 2,
+                    button: prismadesk_proto::MouseButton::Left,
+                    pressed: true,
+                },
+            ]),
+            Some(2)
+        );
     }
 }

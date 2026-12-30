@@ -111,6 +111,16 @@ impl NvencTrack {
         Ok(())
     }
 
+    /// Updates target frame rate and bitrate in-place via `nvEncReconfigureEncoder` without
+    /// tearing down the hardware session or re-arming the first-frame fallback path.
+    pub(crate) fn update_rate_in_place(&mut self, target_fps: u16, max_bitrate_kbps: u32) -> bool {
+        if self.terminal_error.is_some() || self.awaiting_first_frame {
+            return false;
+        }
+        self.encoder
+            .update_rate_in_place(target_fps, max_bitrate_kbps)
+    }
+
     /// Returns the requested and actual quality tiers of the active configuration.
     pub(crate) fn quality_report(&self) -> TrackQualityReport {
         let cfg = self.encoder.config();

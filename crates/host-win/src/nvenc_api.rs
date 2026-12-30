@@ -1030,6 +1030,38 @@ impl NvEncInitializeParams {
     }
 }
 
+/// Bitfield flags for [`NvEncReconfigureParams::flags`].
+#[allow(dead_code)]
+pub mod reconfigure_flags {
+    /// Reset internal rate-control and encoder state (usually paired with `FORCE_IDR`).
+    pub const RESET_ENCODER: u32 = 1 << 0;
+    /// Force the next picture to be encoded as an IDR keyframe.
+    pub const FORCE_IDR: u32 = 1 << 1;
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+/// `NV_ENC_RECONFIGURE_PARAMS`: arguments to `nvEncReconfigureEncoder` for live in-place
+/// bitrate/frame-rate updates without tearing down the active NVENC session.
+pub struct NvEncReconfigureParams {
+    /// Struct version (`struct_version_ex(1)`), set by `new`.
+    pub version: u32,
+    /// Updated encoder initialization parameters (`encode_config` points at live `NvEncConfig`).
+    pub re_init_encode_params: NvEncInitializeParams,
+    /// Packed bitfield (bit 0 = `resetEncoder`, bit 1 = `forceIDR`, bits 2..31 = `reserved1`).
+    pub flags: u32,
+}
+
+impl NvEncReconfigureParams {
+    pub fn new(api: NvencApiVersion, re_init_encode_params: NvEncInitializeParams) -> Self {
+        Self {
+            version: api.struct_version_ex(1),
+            re_init_encode_params,
+            flags: 0,
+        }
+    }
+}
+
 /// `NV_ENC_CODEC_PIC_PARAMS` (codec-specific per-picture parameters; unused by this encoder).
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -1431,6 +1463,9 @@ pub type PfnNvEncLockBitstream =
 pub type PfnNvEncUnlockBitstream = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
 /// Signature of `nvEncInvalidateRefFrames` (takes the frame timestamp in microseconds).
 pub type PfnNvEncInvalidateRefFrames = unsafe extern "system" fn(*mut c_void, u64) -> u32;
+/// Signature of `nvEncReconfigureEncoder` for live in-place rate-control reconfiguration.
+pub type PfnNvEncReconfigureEncoder =
+    unsafe extern "system" fn(*mut c_void, *mut NvEncReconfigureParams) -> u32;
 /// Signature of `nvEncDestroyEncoder`.
 pub type PfnNvEncDestroyEncoder = unsafe extern "system" fn(*mut c_void) -> u32;
 /// Signature of `nvEncGetLastErrorString` (returns a NUL-terminated message).
@@ -1507,8 +1542,9 @@ pub struct NvEncodeApiFunctionList {
     pub nv_enc_register_resource: Option<PfnNvEncRegisterResource>,
     /// `nvEncunregisterResource` entry point; `None` when the driver does not export it.
     pub nv_enc_unregister_resource: Option<PfnNvEncUnregisterResource>,
-    /// Unused table slot for `nvEncreconfigureEncoder`; kept for layout.
-    pub nv_enc_reconfigure_encoder: *mut c_void,
+    /// `nvEncReconfigureEncoder` entry point for live bitrate/FPS reconfiguration; `None` when
+    /// the driver does not export it.
+    pub nv_enc_reconfigure_encoder: Option<PfnNvEncReconfigureEncoder>,
     /// Reserved slot; left null.
     pub reserved1: *mut c_void,
     /// Unused table slot for `nvEnccreateMvBuffer`; kept for layout.
@@ -1609,6 +1645,11 @@ const _: () = {
     assert!(offset_of!(NvEncInitializeParams, max_me_hint_counts_per_block) == 104);
     assert!(offset_of!(NvEncInitializeParams, tuning_info) == 136);
     assert!(offset_of!(NvEncInitializeParams, buffer_format) == 140);
+
+    assert!(size_of::<NvEncReconfigureParams>() == 1816);
+    assert!(offset_of!(NvEncReconfigureParams, version) == 0);
+    assert!(offset_of!(NvEncReconfigureParams, re_init_encode_params) == 8);
+    assert!(offset_of!(NvEncReconfigureParams, flags) == 1808);
 
     assert!(size_of::<NvEncRcParams>() == 128);
     assert!(offset_of!(NvEncRcParams, const_qp) == 8);

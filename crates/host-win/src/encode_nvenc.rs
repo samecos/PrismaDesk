@@ -1958,6 +1958,14 @@ pub trait VideoEncoderBackend: Send {
     /// Returns `EncoderError::InvalidConfig` when the configuration is rejected (for example
     /// zero dimensions for the synthetic backend).
     fn reconfigure(&mut self, config: NvencSessionConfig) -> Result<(), EncoderError>;
+    /// Updates bitrate and/or frame rate in-place without destroying the active encoder session or
+    /// forcing a client decoder reset.
+    ///
+    /// Returns `true` when the active session accepted the live rate-control update, or `false`
+    /// when the caller must fall back to a full [`Self::reconfigure`].
+    fn update_rate_in_place(&mut self, _target_fps: u16, _max_bitrate_kbps: u32) -> bool {
+        false
+    }
     /// Encodes one captured frame and returns one output per substream (two for Dual-NV12).
     ///
     /// When `force_idr` is true (or `force_keyframe` was called), the next frame is emitted as an
@@ -2034,6 +2042,11 @@ struct NvencSession {
     width: u32,
     /// Session encode height in pixels.
     height: u32,
+    /// Retained initialization parameters (without dangling `encode_config`) for in-place
+    /// `nvEncReconfigureEncoder` rate updates.
+    init_params: NvEncInitializeParams,
+    /// Retained `NvEncConfig` snapshot updated on in-place rate-control changes.
+    encode_config: NvEncConfig,
     /// Registered and mapped input surface, if one has been bound.
     input: Option<RegisteredInput>,
     /// Output buffer from `nvEncCreateBitstreamBuffer`; the driver rejects a null `outputBitstream`.
@@ -2499,10 +2512,15 @@ impl NvencHardwareEncoder {
             return Err(err);
         }
 
+        let mut saved_init = init;
+        saved_init.encode_config = std::ptr::null_mut();
+
         Ok(NvencSession {
             handle,
             width,
             height,
+            init_params: saved_init,
+            encode_config: enc,
             input: None,
             bitstream_buffer: create_bs.bitstream_buffer,
         })
@@ -2511,7 +2529,9 @@ impl NvencHardwareEncoder {
     /// Applies the PrismaDesk profile on top of the driver's preset configuration.
     ///
     /// Forces progressive frames with no B-frames (`frame_interval_p = 1`), selects constant-QP
-    /// (`constQP`) or VBR/CBR rate control, sets `zero_reorder_delay`, configures periodic intra
+    /// (`constQP`) or capped low-latency VBR rate control (targeting `average_bit_rate` with
+    /// `+45%` peak headroom to stay within `±50%` of the wire budget while keeping crisp motion),
+    /// enables spatial AQ for text clarity, sets `zero_reorder_delay`, configures periodic intra
     /// refresh and BT.709 VUI, and patches the flags and chroma format of the selected codec block.
     fn apply_rc_overrides(rc: &mut NvEncRcParams, api: NvencApiVersion, cfg: &NvencSessionConfig) {
         rc.version = api.struct_version(1);
@@ -2529,25 +2549,35 @@ impl NvencHardwareEncoder {
                 | rc_flags::ENABLE_LOOKAHEAD
                 | rc_flags::ENABLE_EXT_LOOKAHEAD);
         } else {
-            let bitrate = cfg.max_bitrate_kbps.saturating_mul(1000);
+            let avg_bps = u64::from(cfg.max_bitrate_kbps).saturating_mul(1_000);
             let low_bitrate_constrained =
                 cfg.quality_mode == EncodeQualityMode::AdaptiveWan || cfg.max_bitrate_kbps <= 50_000;
-            rc.rate_control_mode = if low_bitrate_constrained {
-                NV_ENC_PARAMS_RC_CBR
+            // Capped low-latency VBR targets `avg_bps` while granting +45% burst headroom on
+            // constrained WAN tiers (matching ±50% wire tolerance without starving fast scrolls or
+            // crushing text with a 2-frame CBR clamp).
+            let max_bps = if low_bitrate_constrained {
+                avg_bps.saturating_mul(145) / 100
             } else {
-                NV_ENC_PARAMS_RC_VBR
+                avg_bps.saturating_mul(125) / 100
             };
-            rc.average_bit_rate = bitrate;
-            rc.max_bit_rate = bitrate;
+            let avg_u32 = avg_bps.min(u64::from(u32::MAX)) as u32;
+            let max_u32 = max_bps.max(avg_bps).min(u64::from(u32::MAX)) as u32;
+            rc.rate_control_mode = NV_ENC_PARAMS_RC_VBR;
+            rc.average_bit_rate = avg_u32;
+            rc.max_bit_rate = max_u32;
             let fps = u64::from(cfg.target_fps.max(15));
-            let burst_frames: u64 = if low_bitrate_constrained { 2 } else { 4 };
-            let vbv_bits = (u64::from(bitrate).saturating_mul(burst_frames) / fps)
-                .clamp(64_000, u64::from(bitrate).max(64_000)) as u32;
+            let burst_frames: u64 = 4;
+            let vbv_bits = (avg_bps.saturating_mul(burst_frames) / fps)
+                .clamp(128_000, max_bps.max(128_000))
+                .min(u64::from(u32::MAX)) as u32;
             rc.vbv_buffer_size = vbv_bits;
             rc.vbv_initial_delay = vbv_bits;
             if low_bitrate_constrained {
                 rc.low_delay_key_frame_scale = 2;
             }
+            // Spatial AQ sharpens UI text and thin edges with negligible latency cost.
+            rc.flags |= rc_flags::ENABLE_AQ;
+            rc.flags = set_bits(rc.flags, rc_flags::AQ_STRENGTH_SHIFT, 4, 6);
         }
         if cfg.zero_reorder_delay {
             rc.flags |= rc_flags::ZERO_REORDER_DELAY;
@@ -3228,6 +3258,57 @@ impl VideoEncoderBackend for NvencHardwareEncoder {
         Ok(())
     }
 
+    fn update_rate_in_place(&mut self, target_fps: u16, max_bitrate_kbps: u32) -> bool {
+        if self.config.const_qp.is_some() {
+            return false;
+        }
+        let target_fps = target_fps.clamp(15, 360);
+        let max_bitrate_kbps = max_bitrate_kbps.clamp(1_000, 500_000);
+        if self.config.target_fps == target_fps && self.config.max_bitrate_kbps == max_bitrate_kbps
+        {
+            return true;
+        }
+        let mut next = self.config.clone();
+        next.target_fps = target_fps;
+        next.max_bitrate_kbps = max_bitrate_kbps;
+        if self.sessions.is_empty() {
+            self.config = next;
+            return true;
+        }
+        let Some(reconf_fn) = self.lib.fns.nv_enc_reconfigure_encoder else {
+            return false;
+        };
+        let mut updated_configs = Vec::with_capacity(self.sessions.len());
+        for session in &self.sessions {
+            let mut enc = session.encode_config;
+            Self::apply_rc_overrides(&mut enc.rc_params, self.api, &next);
+            let mut init = session.init_params;
+            init.frame_rate_num = next.target_fps.max(1) as u32;
+            init.frame_rate_den = 1;
+            init.encode_config = &mut enc;
+            let mut params = NvEncReconfigureParams::new(self.api, init);
+            // SAFETY: `session.handle` is a live NVENC handle and `params` / `enc` stay alive for
+            // the duration of the synchronous driver call.
+            let st = unsafe { reconf_fn(session.handle, &mut params) };
+            if st != NvEncStatus::Success as u32 {
+                let err = Self::call_failed(&self.lib, session.handle, "nvEncReconfigureEncoder", st);
+                debug!("live NVENC bitrate reconfigure rejected ({err}); falling back to rebuild");
+                return false;
+            }
+            updated_configs.push((enc, {
+                let mut saved = init;
+                saved.encode_config = std::ptr::null_mut();
+                saved
+            }));
+        }
+        for (session, (enc, saved_init)) in self.sessions.iter_mut().zip(updated_configs) {
+            session.encode_config = enc;
+            session.init_params = saved_init;
+        }
+        self.config = next;
+        true
+    }
+
     fn encode_frame(
         &mut self,
         frame: &CapturedFrame,
@@ -3422,6 +3503,15 @@ impl VideoEncoderBackend for SyntheticVideoEncoder {
         }
         self.config = config;
         Ok(())
+    }
+
+    fn update_rate_in_place(&mut self, target_fps: u16, max_bitrate_kbps: u32) -> bool {
+        if self.config.const_qp.is_some() {
+            return false;
+        }
+        self.config.target_fps = target_fps.clamp(15, 360);
+        self.config.max_bitrate_kbps = max_bitrate_kbps.clamp(1_000, 500_000);
+        true
     }
 
     /// Emits deterministic synthetic packets for substream 0, plus substream 1 in Dual-NV12 mode.
@@ -3698,7 +3788,7 @@ mod rc_tests {
     use super::*;
 
     #[test]
-    fn constrained_low_bitrate_uses_two_frame_cbr_vbv_budget() {
+    fn constrained_low_bitrate_uses_capped_vbr_with_45_percent_headroom_and_aq() {
         let gpu = GpuCapabilityProfile::rtx_5070_ti();
         let caps = ClientCodecCaps {
             supports_hevc_444_hw: false,
@@ -3724,12 +3814,44 @@ mod rc_tests {
         // SAFETY: POD struct zero-init for parameter verification only.
         let mut rc: NvEncRcParams = unsafe { std::mem::zeroed() };
         NvencHardwareEncoder::apply_rc_overrides(&mut rc, NvencApiVersion::SDK_13_1, &cfg);
-        assert_eq!(rc.rate_control_mode, NV_ENC_PARAMS_RC_CBR);
+        assert_eq!(rc.rate_control_mode, NV_ENC_PARAMS_RC_VBR);
         assert_eq!(rc.average_bit_rate, 16_000_000);
-        assert_eq!(rc.max_bit_rate, 16_000_000);
-        assert_eq!(rc.vbv_buffer_size, 533_333);
-        assert_eq!(rc.vbv_initial_delay, 533_333);
+        assert_eq!(rc.max_bit_rate, 23_200_000);
+        assert_eq!(rc.vbv_buffer_size, 1_066_666);
+        assert_eq!(rc.vbv_initial_delay, 1_066_666);
         assert_eq!(rc.low_delay_key_frame_scale, 2);
         assert_ne!(rc.flags & rc_flags::ZERO_REORDER_DELAY, 0);
+        assert_ne!(rc.flags & rc_flags::ENABLE_AQ, 0);
+        assert_eq!((rc.flags >> rc_flags::AQ_STRENGTH_SHIFT) & 0xF, 6);
+    }
+
+    #[test]
+    fn synthetic_encoder_updates_rate_in_place_without_const_qp() {
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let caps = ClientCodecCaps {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 120,
+            supports_420: Some(Chroma420Caps {
+                h264: true,
+                hevc: true,
+                av1: true,
+            }),
+        };
+        let cfg = NvencSessionConfig::negotiate(
+            &gpu,
+            &caps,
+            EncodeQualityMode::AdaptiveWan,
+            2560,
+            1440,
+            120,
+            16_000,
+        );
+        let mut enc = SyntheticVideoEncoder::new(cfg);
+        assert!(enc.update_rate_in_place(144, 20_000));
+        assert_eq!(enc.config().target_fps, 144);
+        assert_eq!(enc.config().max_bitrate_kbps, 20_000);
     }
 }

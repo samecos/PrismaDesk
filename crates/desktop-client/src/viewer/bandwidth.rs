@@ -1,10 +1,11 @@
 //! Controller-side WAN / Tailscale bandwidth budget calculation and closed-loop ABR.
 //!
 //! Translates the user's selected [`BandwidthProfile`] into an explicit net video encoder budget
-//! (deducting uncompressed PCM audio and accounting for wire + 10% FEC framing overhead so the
-//! total physical upload stays within the configured Mbps cap), detects overlay/tunnel paths
-//! (such as Tailscale CGNAT `100.64.0.0/10`), and backs off smoothly when queuing RTT or packet
-//! loss spikes.
+//! targeting the configured physical upload rate (e.g. `20 Mbps ± 50%`, i.e. `10–30 Mbps`),
+//! deducting uncompressed PCM audio when active and accounting for transport framing + FEC
+//! overhead. Detects overlay/tunnel paths (such as Tailscale CGNAT `100.64.0.0/10`) and adjusts
+//! smoothly on sustained queuing delay or loss without collapsing to a 2 Mbps floor or getting
+//! permanently pinned by a shifted baseline RTT.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -17,14 +18,57 @@ use crate::config::{AppConfig, BandwidthProfile};
 
 /// Uncompressed 48 kHz stereo 16-bit PCM bitrate plus small packetization overhead (~1.664 Mbps).
 const PCM_AUDIO_RESERVE_KBPS: u32 = 1_664;
-/// Wire overhead multiplier covering ChaCha20-Poly1305/UDP/IP headers plus 10% tunnel FEC.
-const WIRE_AND_FEC_OVERHEAD_FACTOR: f64 = 1.24;
+/// Wire overhead multiplier for tunnel/WAN paths (1180B MTU + 10% FEC + AEAD/UDP/WG headers).
+const TUNNEL_OVERHEAD_FACTOR: f64 = 1.18;
+/// Wire overhead multiplier for direct LAN/high-MTU paths (1400B MTU + 5% FEC + headers).
+const DIRECT_OVERHEAD_FACTOR: f64 = 1.10;
 /// Minimum net video bitrate floor (kbps) so control remains readable even under severe loss.
-const MIN_NET_VIDEO_KBPS: u32 = 2_000;
-/// Minimum interval between automatic ABR updates (prevents encoder reconfiguration oscillation).
-const ABR_UPDATE_MIN_INTERVAL: Duration = Duration::from_millis(1_500);
+const MIN_NET_VIDEO_KBPS: u32 = 2_500;
+/// Lower ABR scale bound (`52%` of target physical cap): keeps the `20 Mbps` tier strictly inside
+/// the `±50%` band (`≥ 10.4 Mbps` physical total) instead of collapsing down to 2 Mbps per track.
+pub(crate) const ABR_MIN_SCALE: f32 = 0.52;
+/// Peak VBR headroom multiplier advertised alongside the average target (`+45%`, inside `+50%`).
+pub(crate) const VBR_PEAK_HEADROOM_FACTOR: f64 = 1.45;
+/// Minimum interval between automatic ABR updates (prevents oscillation; host applies bitrate
+/// adjustments in-place via NVENC/VideoToolbox without rebuilding encoders).
+const ABR_UPDATE_MIN_INTERVAL: Duration = Duration::from_millis(2_000);
 /// Minimum interval between periodic link/ABR polls.
 const ABR_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// Interval after which `base_rtt_ms` slowly adapts toward sustained higher RTT (e.g. route shift)
+/// so a permanent +35 ms routing change never pins ABR to the floor forever.
+const BASE_RTT_DECAY_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Returns the wire-to-net-video overhead multiplier for `is_wan`.
+pub(crate) fn overhead_factor(is_wan: bool) -> f64 {
+    if is_wan {
+        TUNNEL_OVERHEAD_FACTOR
+    } else {
+        DIRECT_OVERHEAD_FACTOR
+    }
+}
+
+/// Converts megabits per second (`Mbps`) to megabytes per second (`MB/s`).
+pub(crate) fn mbps_to_mbytes_per_sec(mbps: f32) -> f32 {
+    (mbps.max(0.0)) / 8.0
+}
+
+/// Estimates total physical wire upload (`Mbps`) from measured net video payload throughput,
+/// audio state, and path overhead.
+pub(crate) fn estimate_wire_mbps(net_video_mbps: f32, audio_enabled: bool, is_wan: bool) -> f32 {
+    let video_wire = f64::from(net_video_mbps.max(0.0)) * overhead_factor(is_wan);
+    let audio_wire = if audio_enabled {
+        f64::from(PCM_AUDIO_RESERVE_KBPS) / 1_000.0
+    } else {
+        0.0
+    };
+    (video_wire + audio_wire) as f32
+}
+
+/// Returns the target `±50%` physical wire band `(min_mbps, max_mbps)` for `wire_budget_kbps`.
+pub(crate) fn wire_band_mbps(wire_budget_kbps: u32) -> (f32, f32) {
+    let target = wire_budget_kbps as f32 / 1_000.0;
+    (target * 0.5, target * 1.5)
+}
 
 /// Returns `true` when the active session traverses Tailscale/overlay, hole-punch, relay, or a
 /// WAN-latency link (`rtt_ms >= 12.0`).
@@ -63,7 +107,9 @@ pub(crate) fn resolve_wire_budget_kbps(cfg: &AppConfig, is_wan: bool) -> Option<
         BandwidthProfile::Saver10M => Some(10_000),
         BandwidthProfile::Wan20M => Some(20_000),
         BandwidthProfile::Hd35M => Some(35_000),
-        BandwidthProfile::Custom => Some(u32::from(cfg.remote_bandwidth_cap_mbps.clamp(3, 300)) * 1_000),
+        BandwidthProfile::Custom => {
+            Some(u32::from(cfg.remote_bandwidth_cap_mbps.clamp(3, 300)) * 1_000)
+        }
         BandwidthProfile::LanUnlimited => None,
     }
 }
@@ -84,26 +130,25 @@ pub(crate) fn compute_stream_control_spec(
         };
     };
 
-    let scale = f64::from(abr_scale.clamp(0.35, 1.0));
+    let scale = f64::from(abr_scale.clamp(ABR_MIN_SCALE, 1.0));
     let scaled_wire = (f64::from(wire_budget_kbps) * scale).round() as u32;
     let audio_kbps = if audio_enabled {
         PCM_AUDIO_RESERVE_KBPS
     } else {
         0
     };
-    let net_video_kbps = (((scaled_wire.saturating_sub(audio_kbps)) as f64
-        / WIRE_AND_FEC_OVERHEAD_FACTOR)
-        .round() as u32)
+    let factor = overhead_factor(is_wan);
+    let net_video_kbps = (((scaled_wire.saturating_sub(audio_kbps)) as f64 / factor).round()
+        as u32)
         .max(MIN_NET_VIDEO_KBPS);
 
-    let target_fps = if cfg.bandwidth_profile == BandwidthProfile::Auto && is_wan {
-        if wire_budget_kbps <= 10_000 {
-            cfg.max_fps.clamp(15, 45)
-        } else {
-            cfg.max_fps.clamp(15, 60)
-        }
-    } else if wire_budget_kbps <= 10_000 {
-        cfg.max_fps.clamp(15, 45)
+    // Performance-oriented FPS ceilings: never hard-lock 20M Auto to 60 fps (allow up to 120 fps
+    // for crisp motion), keep 10M saver up to 60 fps, and honor explicit operator presets up to
+    // 360 fps.
+    let target_fps = if wire_budget_kbps <= 10_000 {
+        cfg.max_fps.clamp(15, 60)
+    } else if cfg.bandwidth_profile == BandwidthProfile::Auto && is_wan {
+        cfg.max_fps.clamp(15, 120)
     } else {
         cfg.max_fps.clamp(15, 360)
     };
@@ -128,8 +173,11 @@ pub(crate) fn compute_stream_control_spec(
 pub(crate) struct BandwidthStatusSnapshot {
     pub is_wan: bool,
     pub wire_budget_kbps: Option<u32>,
+    pub wire_min_mbps: Option<f32>,
+    pub wire_max_mbps: Option<f32>,
     pub abr_scale: f32,
     pub effective_video_kbps: u32,
+    pub peak_video_kbps: u32,
     pub target_fps: u16,
     pub prefer_yuv420: bool,
 }
@@ -139,8 +187,11 @@ pub(crate) struct BandwidthStatusSnapshot {
 pub(crate) struct WanAbrController {
     abr_scale: f32,
     base_rtt_ms: Option<f64>,
+    smoothed_rtt_ms: Option<f64>,
+    last_base_decay_at: Option<Instant>,
     last_nacks: u64,
     last_rfi: u64,
+    congested_ticks: u32,
     stable_ticks: u32,
     last_poll_at: Option<Instant>,
     last_sent_at: Option<Instant>,
@@ -153,8 +204,11 @@ impl Default for WanAbrController {
         Self {
             abr_scale: 1.0,
             base_rtt_ms: None,
+            smoothed_rtt_ms: None,
+            last_base_decay_at: None,
             last_nacks: 0,
             last_rfi: 0,
+            congested_ticks: 0,
             stable_ticks: 0,
             last_poll_at: None,
             last_sent_at: None,
@@ -166,13 +220,34 @@ impl Default for WanAbrController {
 
 impl WanAbrController {
     /// Returns the latest computed display snapshot without mutating controller state.
-    pub(crate) fn status_snapshot(&self, cfg: &AppConfig, audio_enabled: bool) -> BandwidthStatusSnapshot {
-        let spec = compute_stream_control_spec(cfg, self.last_is_wan, audio_enabled, self.abr_scale);
+    pub(crate) fn status_snapshot(
+        &self,
+        cfg: &AppConfig,
+        audio_enabled: bool,
+    ) -> BandwidthStatusSnapshot {
+        let spec =
+            compute_stream_control_spec(cfg, self.last_is_wan, audio_enabled, self.abr_scale);
+        let wire_budget_kbps = resolve_wire_budget_kbps(cfg, self.last_is_wan);
+        let (wire_min_mbps, wire_max_mbps) = match wire_budget_kbps {
+            Some(kbps) => {
+                let (lo, hi) = wire_band_mbps(kbps);
+                (Some(lo), Some(hi))
+            }
+            None => (None, None),
+        };
+        let peak_video_kbps = if spec.max_total_bitrate_kbps > 0 {
+            (f64::from(spec.max_total_bitrate_kbps) * VBR_PEAK_HEADROOM_FACTOR).round() as u32
+        } else {
+            0
+        };
         BandwidthStatusSnapshot {
             is_wan: self.last_is_wan,
-            wire_budget_kbps: resolve_wire_budget_kbps(cfg, self.last_is_wan),
+            wire_budget_kbps,
+            wire_min_mbps,
+            wire_max_mbps,
             abr_scale: self.abr_scale,
             effective_video_kbps: spec.max_total_bitrate_kbps,
+            peak_video_kbps,
             target_fps: spec.target_fps,
             prefer_yuv420: spec.prefer_yuv420,
         }
@@ -207,29 +282,57 @@ impl WanAbrController {
                 self.last_nacks = stats.nacks_sent;
                 self.last_rfi = stats.rfi_sent;
 
+                let severe_loss = delta_rfi >= 2 || delta_nacks >= 16;
                 let rtt = stats.rtt_ms;
                 if rtt > 0.0 {
-                    let base = self.base_rtt_ms.map_or(rtt, |b| b.min(rtt));
+                    let smoothed = self
+                        .smoothed_rtt_ms
+                        .map_or(rtt, |prev| prev * 0.65 + rtt * 0.35);
+                    self.smoothed_rtt_ms = Some(smoothed);
+                    let mut base = self.base_rtt_ms.map_or(rtt, |b| b.min(rtt));
+                    if self.last_base_decay_at.is_some_and(|at| {
+                        now.saturating_duration_since(at) >= BASE_RTT_DECAY_INTERVAL
+                    }) {
+                        if !severe_loss && delta_rfi == 0 && delta_nacks <= 3 {
+                            base = base * 0.95 + smoothed * 0.05;
+                        }
+                        self.last_base_decay_at = Some(now);
+                    } else if self.last_base_decay_at.is_none() {
+                        self.last_base_decay_at = Some(now);
+                    }
                     self.base_rtt_ms = Some(base);
-                    let queue_delay = rtt - base;
-                    if queue_delay > 30.0 || delta_rfi >= 1 || delta_nacks >= 6 {
-                        self.abr_scale = (self.abr_scale * 0.80).max(0.35);
+
+                    let queue_delay = (smoothed - base).max(0.0);
+                    if severe_loss {
+                        self.abr_scale = (self.abr_scale * 0.88).max(ABR_MIN_SCALE);
+                        self.congested_ticks = 0;
                         self.stable_ticks = 0;
-                    } else if queue_delay <= 12.0 && delta_rfi == 0 && delta_nacks <= 1 {
+                    } else if queue_delay > 45.0 {
+                        self.congested_ticks = self.congested_ticks.saturating_add(1);
+                        self.stable_ticks = 0;
+                        if self.congested_ticks >= 2 {
+                            self.abr_scale = (self.abr_scale * 0.88).max(ABR_MIN_SCALE);
+                            self.congested_ticks = 0;
+                        }
+                    } else if queue_delay <= 20.0 && delta_rfi == 0 && delta_nacks <= 3 {
+                        self.congested_ticks = 0;
                         self.stable_ticks = self.stable_ticks.saturating_add(1);
-                        if self.stable_ticks >= 3 {
-                            self.abr_scale = (self.abr_scale + 0.08).min(1.0);
+                        if self.stable_ticks >= 2 {
+                            self.abr_scale = (self.abr_scale + 0.10).min(1.0);
                             self.stable_ticks = 0;
                         }
                     } else {
+                        self.congested_ticks = 0;
                         self.stable_ticks = 0;
                     }
-                } else if delta_rfi >= 1 || delta_nacks >= 6 {
-                    self.abr_scale = (self.abr_scale * 0.80).max(0.35);
+                } else if severe_loss {
+                    self.abr_scale = (self.abr_scale * 0.88).max(ABR_MIN_SCALE);
+                    self.congested_ticks = 0;
                     self.stable_ticks = 0;
                 }
             } else {
                 self.abr_scale = 1.0;
+                self.congested_ticks = 0;
                 self.stable_ticks = 0;
                 self.last_nacks = stats.nacks_sent;
                 self.last_rfi = stats.rfi_sent;
@@ -238,7 +341,11 @@ impl WanAbrController {
             // Reset ABR ceiling on explicit operator profile/audio changes so the new cap takes
             // effect immediately rather than staying pinned to an earlier congested scale.
             self.abr_scale = 1.0;
+            self.congested_ticks = 0;
             self.stable_ticks = 0;
+            self.base_rtt_ms = None;
+            self.smoothed_rtt_ms = None;
+            self.last_base_decay_at = Some(now);
             self.last_nacks = stats.nacks_sent;
             self.last_rfi = stats.rfi_sent;
             self.last_poll_at = Some(now);
@@ -258,8 +365,7 @@ impl WanAbrController {
                         true
                     } else if prev.max_total_bitrate_kbps == next.max_total_bitrate_kbps {
                         false
-                    } else if prev.max_total_bitrate_kbps == 0 || next.max_total_bitrate_kbps == 0
-                    {
+                    } else if prev.max_total_bitrate_kbps == 0 || next.max_total_bitrate_kbps == 0 {
                         true
                     } else {
                         let cooldown_ok = self.last_sent_at.is_none_or(|at| {
@@ -268,7 +374,12 @@ impl WanAbrController {
                         let delta = prev
                             .max_total_bitrate_kbps
                             .abs_diff(next.max_total_bitrate_kbps);
-                        cooldown_ok && u64::from(delta) * 100 >= u64::from(prev.max_total_bitrate_kbps) * 15
+                        let reached_full_recovery = self.abr_scale >= 1.0
+                            && prev.max_total_bitrate_kbps < next.max_total_bitrate_kbps;
+                        cooldown_ok
+                            && (reached_full_recovery
+                                || u64::from(delta) * 100
+                                    >= u64::from(prev.max_total_bitrate_kbps) * 10)
                     }
                 }
             }
@@ -305,7 +416,7 @@ mod tests {
     }
 
     #[test]
-    fn tailscale_and_wan_detection_and_20m_budget_math() {
+    fn tailscale_and_wan_detection_and_20m_plus_minus_50_percent_budget_math() {
         let mut stats = SessionStats::default();
         assert!(is_wan_or_tunnel_session(&tailscale_route(), &stats));
         assert!(!is_wan_or_tunnel_session(&lan_route(), &stats));
@@ -316,19 +427,48 @@ mod tests {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.bandwidth_profile, BandwidthProfile::Auto);
         let wan_audio = compute_stream_control_spec(&cfg, true, true, 1.0);
-        assert_eq!(wan_audio.max_total_bitrate_kbps, 14_787);
-        assert_eq!(wan_audio.target_fps, 60);
+        // (20_000 - 1_664) / 1.18 = 15_539 kbps net video (~20 Mbps physical upload).
+        assert_eq!(wan_audio.max_total_bitrate_kbps, 15_539);
+        assert_eq!(wan_audio.target_fps, 120);
         assert!(wan_audio.prefer_yuv420);
         assert_eq!(wan_audio.quality_mode, EncodeQualityMode::AdaptiveWan);
 
         let wan_muted = compute_stream_control_spec(&cfg, true, false, 1.0);
-        assert_eq!(wan_muted.max_total_bitrate_kbps, 16_129);
+        // 20_000 / 1.18 = 16_949 kbps net video (~20 Mbps physical upload).
+        assert_eq!(wan_muted.max_total_bitrate_kbps, 16_949);
+
+        // ABR floor stays strictly inside the -50% band (>= 10 Mbps physical, never 2 Mbps).
+        let wan_floor = compute_stream_control_spec(&cfg, true, true, 0.1);
+        assert!(
+            wan_floor.max_total_bitrate_kbps >= 7_300,
+            "20M ABR floor must keep >= 7.3 Mbps net video (~10.4 Mbps wire), got {}",
+            wan_floor.max_total_bitrate_kbps
+        );
+        let (lo, hi) = wire_band_mbps(20_000);
+        assert_eq!((lo, hi), (10.0, 30.0));
+        assert!((mbps_to_mbytes_per_sec(20.0) - 2.5).abs() < 1e-5);
+        assert!(
+            (estimate_wire_mbps(15.539, true, true) - 20.0).abs() < 0.05,
+            "estimated wire rate should match the 20 Mbps budget"
+        );
 
         // Low manual FPS is respected even in Auto WAN mode.
         cfg.max_fps = 30;
-        assert_eq!(compute_stream_control_spec(&cfg, true, true, 1.0).target_fps, 30);
+        assert_eq!(
+            compute_stream_control_spec(&cfg, true, true, 1.0).target_fps,
+            30
+        );
+
+        // Explicit 20M preset unlocks up to 360 fps for performance-tier monitors.
+        cfg.bandwidth_profile = BandwidthProfile::Wan20M;
+        cfg.max_fps = 240;
+        assert_eq!(
+            compute_stream_control_spec(&cfg, true, true, 1.0).target_fps,
+            240
+        );
 
         // Physical LAN under Auto remains unconstrained.
+        cfg.bandwidth_profile = BandwidthProfile::Auto;
         cfg.max_fps = 160;
         let lan = compute_stream_control_spec(&cfg, false, true, 1.0);
         assert_eq!(lan.max_total_bitrate_kbps, 0);
@@ -337,7 +477,7 @@ mod tests {
     }
 
     #[test]
-    fn abr_backs_off_on_queue_delay_or_rfi_and_recovers_after_stability() {
+    fn abr_ignores_transient_single_spike_backs_off_within_50_percent_and_recovers() {
         let cfg = AppConfig::default();
         let route = tailscale_route();
         let mut stats = SessionStats {
@@ -348,29 +488,53 @@ mod tests {
         let t0 = Instant::now();
 
         let initial = abr.evaluate(&cfg, &route, &stats, true, t0, true).unwrap();
-        assert_eq!(initial.max_total_bitrate_kbps, 14_787);
+        assert_eq!(initial.max_total_bitrate_kbps, 15_539);
 
-        // Spike RTT by +45 ms and add 1 RFI -> immediate >=15% step-down once cooldown elapses.
-        stats.rtt_ms = 70.0;
+        // A single isolated RFI or small NACK burst must not collapse bitrate.
         stats.rfi_sent = 1;
-        let backed_off = abr
-            .evaluate(&cfg, &route, &stats, true, t0 + Duration::from_secs(2), false)
-            .expect("ABR backs off on congestion");
-        assert!(backed_off.max_total_bitrate_kbps < initial.max_total_bitrate_kbps);
+        stats.nacks_sent = 5;
+        assert!(
+            abr.evaluate(
+                &cfg,
+                &route,
+                &stats,
+                true,
+                t0 + Duration::from_secs(2),
+                false
+            )
+            .is_none(),
+            "single transient RFI / 5 NACKs must not trigger immediate backoff"
+        );
 
-        // Sustained low queue delay recovers bitrate upward.
-        stats.rtt_ms = 27.0;
+        // Sustained severe loss steps down smoothly and stays strictly >= 52% scale.
         let mut t = t0 + Duration::from_secs(3);
-        let mut recovered = None;
-        for _ in 0..8 {
+        let mut last_spec = initial;
+        for step in 1..=10 {
+            stats.rfi_sent = 1 + step * 2;
             if let Some(spec) = abr.evaluate(&cfg, &route, &stats, true, t, false) {
-                recovered = Some(spec);
+                last_spec = spec;
+            }
+            t += Duration::from_secs(2);
+        }
+        assert!(last_spec.max_total_bitrate_kbps < initial.max_total_bitrate_kbps);
+        assert!(
+            last_spec.max_total_bitrate_kbps >= 7_300,
+            "ABR must never drop below -50% band floor, got {} kbps",
+            last_spec.max_total_bitrate_kbps
+        );
+
+        // Sustained low queue delay recovers bitrate smoothly back up.
+        stats.rtt_ms = 26.0;
+        let mut recovered = last_spec;
+        for _ in 0..12 {
+            if let Some(spec) = abr.evaluate(&cfg, &route, &stats, true, t, false) {
+                recovered = spec;
             }
             t += Duration::from_secs(1);
         }
-        assert!(
-            recovered.is_some_and(|s| s.max_total_bitrate_kbps > backed_off.max_total_bitrate_kbps),
-            "expected ABR recovery after stable RTT ticks"
+        assert_eq!(
+            recovered.max_total_bitrate_kbps, initial.max_total_bitrate_kbps,
+            "expected ABR recovery all the way back to the 20 Mbps target"
         );
     }
 }

@@ -529,6 +529,21 @@ pub trait HostBackend: Send {
         None
     }
 
+    /// Updates bitrate and/or frame rate for `display_id` in-place without rebuilding the encoder
+    /// or forcing a client decoder reset (`ConfigureVideoTrack`).
+    ///
+    /// Returns `true` when the active encoder accepted the live update; returns `false` when the
+    /// backend does not support in-place rate control for this track and the caller should fall
+    /// back to [`Self::configure_track`].
+    fn update_track_rate(
+        &mut self,
+        _display_id: u32,
+        _target_fps: u16,
+        _max_bitrate_kbps: u32,
+    ) -> bool {
+        false
+    }
+
     /// Returns whether `message` from `capture_and_encode` is a terminal video error that must
     /// not be counted against the failure budget or retried/rebuilt.
     ///

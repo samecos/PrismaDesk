@@ -13,6 +13,7 @@ use egui::{Align2, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use prismadesk_proto::{ClipboardFormatKind, ClipboardPolicy, ControlMessage, HostPowerCommand};
 
 use super::display_switch::{self, DisplaySelection};
+use super::viewer::bandwidth::{estimate_wire_mbps, mbps_to_mbytes_per_sec};
 use super::viewer::connection_recovery::{ConnectionPhase, failure_advice};
 use super::viewer::track_metrics::redacted_report;
 use super::{
@@ -201,7 +202,9 @@ impl DesktopApp {
                                     current_popover == Some(SessionPopover::Bandwidth),
                                     format!("📶 {bandwidth_short} ▾"),
                                 )
-                                .on_hover_text("实时调节带宽上限、4:2:0/4:4:4 色彩采样与最高帧率（对标 UU远程）")
+                                .on_hover_text(
+                                    "实时调节目标带宽（20 Mbps ±50% 弹性码控）、4:2:0/4:4:4 真彩与最高 360 fps 刷新率",
+                                )
                                 .clicked()
                             {
                                 toggle_popover = Some(SessionPopover::Bandwidth);
@@ -535,12 +538,23 @@ impl DesktopApp {
                                         ui.label("连接路由");
                                         ui.label(&viewer.route);
                                         ui.end_row();
+                                        let bw_snap = viewer
+                                            .remote
+                                            .bandwidth_status(&self.cfg, viewer.audio_enabled);
+                                        let est_wire = estimate_wire_mbps(
+                                            stats.bitrate_mbps,
+                                            viewer.audio_enabled,
+                                            bw_snap.is_wan,
+                                        );
                                         ui.label("实时吞吐");
                                         ui.label(format!(
-                                            "{} 轨 · {:.0} fps · {:.1} Mbps · RTT {:.0} ms",
+                                            "{} 轨 · {:.0} fps · 视频 {:.1} Mbps ({:.2} MB/s) · 总上行≈{:.1} Mbps ({:.2} MB/s) · RTT {:.0} ms",
                                             snapshots.len().max(1),
                                             stats.fps,
                                             stats.bitrate_mbps,
+                                            mbps_to_mbytes_per_sec(stats.bitrate_mbps),
+                                            est_wire,
+                                            mbps_to_mbytes_per_sec(est_wire),
                                             stats.rtt_ms,
                                         ));
                                         ui.end_row();
@@ -594,8 +608,8 @@ impl DesktopApp {
                             }
                         }
                         SessionPopover::Bandwidth => {
-                            ui.set_width(370.0);
-                            ui.label(RichText::new("带宽与画质实时调控").size(14.5).strong());
+                            ui.set_width(410.0);
+                            ui.label(RichText::new("带宽与性能档位实时调控").size(14.5).strong());
                             ui.separator();
                             if let Some(viewer) = self.sessions.get(active_idx) {
                                 let stats = viewer.remote.session.stats();
@@ -605,23 +619,42 @@ impl DesktopApp {
                                 } else {
                                     "物理局域网直连"
                                 };
-                                let cap_label = match bw.wire_budget_kbps {
-                                    Some(kbps) => format!("{:.0} Mbps", kbps as f64 / 1000.0),
-                                    None => "不限流".to_string(),
+                                let est_wire_mbps = estimate_wire_mbps(
+                                    stats.bitrate_mbps,
+                                    viewer.audio_enabled,
+                                    bw.is_wan,
+                                );
+                                let cap_label = match (bw.wire_budget_kbps, bw.wire_min_mbps, bw.wire_max_mbps) {
+                                    (Some(kbps), Some(lo), Some(hi)) => format!(
+                                        "{:.0} Mbps ±50%（{lo:.0}–{hi:.0} Mbps / {:.2}–{:.2} MB/s）",
+                                        kbps as f64 / 1000.0,
+                                        mbps_to_mbytes_per_sec(lo),
+                                        mbps_to_mbytes_per_sec(hi),
+                                    ),
+                                    _ => "不限流原画".to_string(),
                                 };
                                 ui.label(
+                                    RichText::new(format!("链路：{link_label} · 目标：{cap_label}"))
+                                        .size(12.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                                ui.label(
                                     RichText::new(format!(
-                                        "链路：{link_label} · 总上限：{cap_label} · 实收 {:.1} Mbps",
-                                        stats.bitrate_mbps
+                                        "净视频实收：{:.1} Mbps ({:.2} MB/s) · 估算总上行：{:.1} Mbps ({:.2} MB/s)",
+                                        stats.bitrate_mbps,
+                                        mbps_to_mbytes_per_sec(stats.bitrate_mbps),
+                                        est_wire_mbps,
+                                        mbps_to_mbytes_per_sec(est_wire_mbps),
                                     ))
                                     .size(12.0)
-                                    .color(theme::TEXT_SECONDARY),
+                                    .color(theme::TEXT_PRIMARY),
                                 );
                                 if bw.wire_budget_kbps.is_some() {
                                     ui.label(
                                         RichText::new(format!(
-                                            "当前净视频预算：{:.1} Mbps（ABR {:.0}%）· 帧率上限 {} fps",
+                                            "编码均值 {:.1} Mbps / VBR 峰值 {:.1} Mbps（ABR {:.0}%）· 帧率上限 {} fps · 焦点屏优先",
                                             bw.effective_video_kbps as f64 / 1000.0,
+                                            bw.peak_video_kbps as f64 / 1000.0,
                                             bw.abr_scale * 100.0,
                                             bw.target_fps
                                         ))
@@ -632,19 +665,19 @@ impl DesktopApp {
                                 if !viewer.remote.session.supports_stream_control() {
                                     ui.colored_label(
                                         theme::STATUS_WARN,
-                                        "被控端为旧版本：已自动通过 4:2:0 与帧率重协商降流；升级被控端后可解锁精准 20M 码率封顶与 Tailscale 防分片。",
+                                        "被控端为旧版本：已自动通过 4:2:0 与帧率重协商降流；升级被控端后可解锁精准 20M±50% 热调码率与焦点屏优先分配。",
                                     );
                                 }
                             }
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new("总物理带宽上限（含音频与 FEC）")
+                                RichText::new("总物理带宽目标（含音频与 FEC，允许 ±50% 弹性波动）")
                                     .size(12.0)
                                     .color(theme::TEXT_SECONDARY),
                             );
                             ui.horizontal_wrapped(|ui| {
                                 for (profile, text) in [
-                                    (BandwidthProfile::Auto, "智能自动(20M)"),
+                                    (BandwidthProfile::Auto, "智能自动(20M±50%)"),
                                     (BandwidthProfile::Saver10M, "10M 弱网"),
                                     (BandwidthProfile::Wan20M, "20M 均衡"),
                                     (BandwidthProfile::Hd35M, "35M 高清"),
@@ -694,7 +727,7 @@ impl DesktopApp {
                                 if ui
                                     .selectable_label(
                                         !self.cfg.wan_prefer_yuv420,
-                                        "办公真彩 (4:4:4)",
+                                        "性能真彩 (4:4:4)",
                                     )
                                     .clicked()
                                     && self.cfg.wan_prefer_yuv420
@@ -703,9 +736,9 @@ impl DesktopApp {
                                     bandwidth_changed = true;
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("最高帧率");
-                                for fps in [30_u16, 60, 120] {
+                                for fps in [60_u16, 120, 144, 240, 360] {
                                     if ui
                                         .selectable_label(
                                             self.cfg.max_fps == fps,

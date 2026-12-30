@@ -965,6 +965,32 @@ impl VtEncoder {
         self.last_frame_id.load(Ordering::Acquire)
     }
 
+    /// Updates average bitrate and expected frame rate on the live `VTCompressionSession` without
+    /// rebuilding the encoder or interrupting the stream.
+    fn update_rate(&self, fps: u16, kbps: u32) {
+        let fps = fps.clamp(15, 120);
+        let kbps = kbps.clamp(1_000, 500_000);
+        // SAFETY: `self.session` is a live VideoToolbox compression session and each key is a
+        // valid process-lifetime CoreFoundation property constant.
+        unsafe {
+            set_i32(
+                &self.session,
+                kVTCompressionPropertyKey_AverageBitRate,
+                (kbps as i32).saturating_mul(1000),
+            );
+            set_i32(
+                &self.session,
+                kVTCompressionPropertyKey_ExpectedFrameRate,
+                fps as i32,
+            );
+            set_i32(
+                &self.session,
+                kVTCompressionPropertyKey_MaxKeyFrameInterval,
+                fps as i32 * 2,
+            );
+        }
+    }
+
     /// Submits `image` to the compression session with timestamp `pts` and `duration`,
     /// optionally forcing a keyframe via `kVTEncodeFrameOptionKey_ForceKeyFrame`.
     ///
@@ -1571,6 +1597,25 @@ impl HostBackend for MacBackend {
             unsafe { track.stream.stopCaptureWithCompletionHandler(None) };
             drop(track);
         }
+    }
+
+    fn update_track_rate(
+        &mut self,
+        display_id: u32,
+        target_fps: u16,
+        max_bitrate_kbps: u32,
+    ) -> bool {
+        let fps = target_fps.clamp(15, 120);
+        let Some(track) = self.tracks.get(&display_id) else {
+            return false;
+        };
+        // `SCStream` fixes its capture interval on creation; only pure bitrate updates run
+        // in-place so an explicit FPS change still reconfigures ScreenCaptureKit cleanly.
+        if track.fps != fps {
+            return false;
+        }
+        track.encoder.update_rate(fps, max_bitrate_kbps);
+        true
     }
 
     fn capture_and_encode(

@@ -832,6 +832,8 @@ struct MediaGate {
     effective_total_bitrate_kbps: std::sync::atomic::AtomicU32,
     /// Whether video packetization should use the 1180B tunnel-safe UDP MTU + 10% FEC.
     tunnel_or_wan_mtu: AtomicBool,
+    /// Most recently interacted display id encoded as `display_id + 1` (`0` = none).
+    focused_display_id: AtomicU64,
     direct_sends: tokio::sync::RwLock<()>,
     /// Per-track dependency recovery requested by the egress task after logical-frame loss.
     recovery_tracks: Mutex<BTreeSet<u16>>,
@@ -849,6 +851,7 @@ impl Default for MediaGate {
             audio_applied_epoch: AtomicU64::new(1),
             effective_total_bitrate_kbps: std::sync::atomic::AtomicU32::new(0),
             tunnel_or_wan_mtu: AtomicBool::new(false),
+            focused_display_id: AtomicU64::new(0),
             direct_sends: tokio::sync::RwLock::new(()),
             recovery_tracks: Mutex::new(BTreeSet::new()),
             egress_termination_reason: Mutex::new(None),
@@ -872,6 +875,16 @@ impl MediaGate {
 
     fn use_tunnel_mtu(&self) -> bool {
         self.tunnel_or_wan_mtu.load(Ordering::Relaxed)
+    }
+
+    fn note_focused_display(&self, display_id: u32) {
+        self.focused_display_id
+            .store(u64::from(display_id) + 1, Ordering::Relaxed);
+    }
+
+    fn focused_display_id(&self) -> Option<u32> {
+        let raw = self.focused_display_id.load(Ordering::Relaxed);
+        (raw > 0).then(|| (raw - 1) as u32)
     }
 }
 
@@ -1499,9 +1512,85 @@ fn allocate_bitrate_by_area(
     for &(display_id, w, h) in display_sizes {
         let area = (u128::from(w.max(1)) * u128::from(h.max(1))).max(1);
         let share = ((u128::from(total_kbps) * area) / total_area.max(1)) as u32;
-        out.insert(display_id, share.clamp(min_floor, max_per_track.max(min_floor)));
+        out.insert(
+            display_id,
+            share.clamp(min_floor, max_per_track.max(min_floor)),
+        );
     }
     out
+}
+
+fn allocate_bitrate_weighted(
+    total_kbps: u32,
+    display_sizes: &[(u32, u32, u32)],
+    max_per_track: u32,
+    focused_display: Option<u32>,
+    active_displays: &BTreeSet<u32>,
+) -> BTreeMap<u32, u32> {
+    if total_kbps == 0 || display_sizes.is_empty() {
+        return BTreeMap::new();
+    }
+    let has_focus = focused_display
+        .is_some_and(|did| display_sizes.iter().any(|&(id, _, _)| id == did));
+    let has_active = display_sizes
+        .iter()
+        .any(|&(id, _, _)| active_displays.contains(&id));
+    if display_sizes.len() == 1 || (!has_focus && !has_active) {
+        return allocate_bitrate_by_area(total_kbps, display_sizes, max_per_track);
+    }
+    let count = display_sizes.len() as u32;
+    let min_floor = 2_500_u32
+        .min(total_kbps / count.max(1))
+        .min(max_per_track.max(1))
+        .max(1);
+    let surplus = total_kbps.saturating_sub(min_floor.saturating_mul(count));
+    let mut weights: Vec<(u32, u128)> = Vec::with_capacity(display_sizes.len());
+    let mut total_weight: u128 = 0;
+    for &(display_id, w, h) in display_sizes {
+        let mut weight = (u128::from(w.max(1)) * u128::from(h.max(1))).max(1) * 100;
+        if focused_display == Some(display_id) {
+            weight = weight.saturating_mul(200) / 100;
+        }
+        if has_active {
+            if active_displays.contains(&display_id) {
+                weight = weight.saturating_mul(150) / 100;
+            } else {
+                weight = (weight.saturating_mul(35) / 100).max(1);
+            }
+        }
+        total_weight = total_weight.saturating_add(weight);
+        weights.push((display_id, weight));
+    }
+    let mut out = BTreeMap::new();
+    for (display_id, weight) in weights {
+        let extra = ((u128::from(surplus) * weight) / total_weight.max(1)) as u32;
+        let share = min_floor
+            .saturating_add(extra)
+            .clamp(min_floor, max_per_track.max(min_floor));
+        out.insert(display_id, share);
+    }
+    out
+}
+
+fn focused_display_from_input_batch(events: &[prismadesk_proto::InputEvent]) -> Option<u32> {
+    use prismadesk_proto::InputEvent;
+    events.iter().rev().find_map(|ev| match *ev {
+        InputEvent::MouseMoveAbsolute { surface_id, .. }
+        | InputEvent::MouseButton { surface_id, .. }
+        | InputEvent::MouseWheel { surface_id, .. }
+        | InputEvent::TouchPoint { surface_id, .. }
+        | InputEvent::StylusPen { surface_id, .. } => u32::try_from(surface_id).ok(),
+        _ => None,
+    })
+}
+
+fn stream_control_is_rate_only_change(
+    prev: Option<StreamControlState>,
+    next: StreamControlState,
+) -> bool {
+    prev.is_some_and(|prev| {
+        prev.quality_mode == next.quality_mode && prev.prefer_yuv420 == next.prefer_yuv420
+    })
 }
 
 fn should_reconfigure_stream_control(
@@ -1526,7 +1615,7 @@ fn should_reconfigure_stream_control(
     let delta = prev
         .max_total_bitrate_kbps
         .abs_diff(next.max_total_bitrate_kbps);
-    u64::from(delta) * 100 >= u64::from(prev.max_total_bitrate_kbps) * 12
+    u64::from(delta) * 100 >= u64::from(prev.max_total_bitrate_kbps) * 8
 }
 
 /// Applies session IDD ownership and ghost-tombstone transitions after one controller command.
@@ -3756,11 +3845,13 @@ impl HostSessionEngine {
                     .map(|d| (*did, d.width, d.height))
             })
             .collect();
-        let per_display_bitrate = allocate_bitrate_by_area(
+        let per_display_bitrate = allocate_bitrate_weighted(
             self.stream_control
                 .map_or(0, |sc| sc.max_total_bitrate_kbps),
             &display_sizes,
             self.config.max_bitrate_kbps,
+            self.media.focused_display_id(),
+            &BTreeSet::new(),
         );
 
         for (display_id, target) in desired {
@@ -4703,11 +4794,13 @@ impl HostSessionEngine {
                     (t.display_id, c.width, c.height)
                 })
                 .collect();
-            let per_display_bitrate = allocate_bitrate_by_area(
+            let per_display_bitrate = allocate_bitrate_weighted(
                 self.stream_control
                     .map_or(0, |sc| sc.max_total_bitrate_kbps),
                 &live_display_sizes,
                 self.config.max_bitrate_kbps,
+                self.media.focused_display_id(),
+                &BTreeSet::new(),
             );
             let track_bitrate_kbps = per_display_bitrate
                 .get(&track_display_id)
@@ -5278,7 +5371,52 @@ impl HostSessionEngine {
                     if !self.waiting_for_client_codec_caps()
                         && should_reconfigure_stream_control(prev, next)
                     {
-                        actions.extend(self.apply_client_codec_caps(self.client_caps)?);
+                        let mut applied_in_place = false;
+                        if stream_control_is_rate_only_change(prev, next) {
+                            let live_display_sizes: Vec<(u32, u32, u32)> = self
+                                .tracks
+                                .values()
+                                .filter(|t| !t.health.terminal && !t.health.quarantined)
+                                .map(|t| {
+                                    let c = t.encoder.config();
+                                    (t.display_id, c.width, c.height)
+                                })
+                                .collect();
+                            if !live_display_sizes.is_empty() {
+                                let effective_fps = if next.target_fps > 0 {
+                                    next.target_fps
+                                        .min(self.config.target_fps.max(15))
+                                        .max(15)
+                                } else {
+                                    self.config.target_fps
+                                };
+                                let per_display_bitrate = allocate_bitrate_weighted(
+                                    next.max_total_bitrate_kbps,
+                                    &live_display_sizes,
+                                    self.config.max_bitrate_kbps,
+                                    self.media.focused_display_id(),
+                                    &BTreeSet::new(),
+                                );
+                                let mut all_ok = true;
+                                for track in self.tracks.values_mut() {
+                                    if track.health.terminal || track.health.quarantined {
+                                        continue;
+                                    }
+                                    let kbps = per_display_bitrate
+                                        .get(&track.display_id)
+                                        .copied()
+                                        .unwrap_or(self.config.max_bitrate_kbps);
+                                    if !track.encoder.update_rate_in_place(effective_fps, kbps) {
+                                        all_ok = false;
+                                        break;
+                                    }
+                                }
+                                applied_in_place = all_ok;
+                            }
+                        }
+                        if !applied_in_place {
+                            actions.extend(self.apply_client_codec_caps(self.client_caps)?);
+                        }
                     }
                 }
             },
@@ -7001,15 +7139,15 @@ fn video_burst_pace(
     total_bitrate_kbps: u32,
 ) -> Option<Duration> {
     if total_bitrate_kbps > 0 && total_bitrate_kbps <= 60_000 {
-        if total_shards <= 2 {
+        if total_shards <= 8 {
             return None;
         }
-        let pacing_bps = (u64::from(total_bitrate_kbps) * 1_400).clamp(8_000_000, 42_000_000);
+        let pacing_bps = (u64::from(total_bitrate_kbps) * 1_850).clamp(16_000_000, 90_000_000);
         let gap_us = (batch_bytes as u64)
             .saturating_mul(8)
             .saturating_mul(1_000_000)
             / pacing_bps;
-        return Some(Duration::from_micros(gap_us.clamp(250, 8_000)));
+        return Some(Duration::from_micros(gap_us.clamp(200, 4_000)));
     }
     if total_shards <= 16 {
         return None;
@@ -8170,6 +8308,9 @@ async fn run_peer_session(
                     if let ControlMessage::InputBatch(events) = &ctrl_msg
                         && authenticated_flag.load(Ordering::Acquire)
                     {
+                        if let Some(focused) = focused_display_from_input_batch(events) {
+                            media.note_focused_display(focused);
+                        }
                         let merged = coalesce_host_input_events(events);
                         if !merged.is_empty()
                             && let Err(err) = input_handle.lock().inject_batch(&merged)
@@ -24682,5 +24823,44 @@ mod tests {
             .expect("RDP session must be rejected at platform host entry");
         assert!(guidance.contains("远程桌面 (RDP)"));
         assert_eq!(rdp_platform_best_rejection(false), None);
+    }
+
+    #[test]
+    fn session_runner_weighted_bitrate_focus_priority_and_live_rate_only_classification() {
+        let displays = [
+            (1u32, 2560u32, 1440u32),
+            (2u32, 2560u32, 1440u32),
+            (3u32, 2560u32, 1440u32),
+        ];
+        let active = BTreeSet::from([2u32]);
+        let shares = allocate_bitrate_weighted(16_000, &displays, 120_000, Some(2), &active);
+        assert!(shares[&2] >= 9_000);
+        assert!(shares[&1] >= 2_500 && shares[&3] >= 2_500);
+        assert!(shares[&1] + shares[&2] + shares[&3] <= 16_000);
+
+        let base = StreamControlState {
+            max_total_bitrate_kbps: 16_000,
+            target_fps: 120,
+            quality_mode: EncodeQualityMode::AdaptiveWan,
+            prefer_yuv420: true,
+        };
+        assert!(stream_control_is_rate_only_change(
+            Some(base),
+            StreamControlState {
+                max_total_bitrate_kbps: 12_000,
+                ..base
+            }
+        ));
+        assert!(!stream_control_is_rate_only_change(
+            Some(base),
+            StreamControlState {
+                quality_mode: EncodeQualityMode::VisualLossless444,
+                prefer_yuv420: false,
+                ..base
+            }
+        ));
+        assert_eq!(video_burst_pace(8, 8 * 1_100, 16_000), None);
+        let gap = video_burst_pace(12, 8 * 1_100, 16_000).expect("large frame paced");
+        assert!(gap >= Duration::from_micros(200) && gap <= Duration::from_millis(4));
     }
 }

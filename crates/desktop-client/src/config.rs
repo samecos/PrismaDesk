@@ -375,10 +375,10 @@ impl BandwidthProfile {
     /// 返回简洁中文标签。
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "智能自动（广域网 20M）",
-            Self::Saver10M => "10 Mbps 弱网省流",
-            Self::Wan20M => "20 Mbps 广域网推荐",
-            Self::Hd35M => "35 Mbps 广域网高清",
+            Self::Auto => "智能自动（广域网 20 Mbps ±50%）",
+            Self::Saver10M => "10 Mbps 弱网省流（5–15M）",
+            Self::Wan20M => "20 Mbps 广域网均衡（10–30M）",
+            Self::Hd35M => "35 Mbps 性能高清（18–52M）",
             Self::LanUnlimited => "局域网原画（不限流）",
             Self::Custom => "自定义上限",
         }
