@@ -1214,13 +1214,48 @@ impl DesktopApp {
                     );
                     ui.end_row();
 
-                    ui.label("最高码率（每轨）");
+                    ui.label("最高码率（本机被控每轨）");
                     ui.add(
                         egui::Slider::new(
                             &mut self.draft.max_bitrate_kbps,
                             MIN_SUPPORTED_BITRATE_KBPS..=MAX_SUPPORTED_BITRATE_KBPS,
                         )
                         .suffix(" kbps"),
+                    );
+                    ui.end_row();
+
+                    ui.label("远控总带宽上限（主控端）");
+                    egui::ComboBox::from_id_salt("bandwidth-profile")
+                        .width(220.0)
+                        .selected_text(self.draft.bandwidth_profile.label())
+                        .show_ui(ui, |ui| {
+                            for profile in config::BandwidthProfile::ALL {
+                                ui.selectable_value(
+                                    &mut self.draft.bandwidth_profile,
+                                    profile,
+                                    profile.label(),
+                                );
+                            }
+                        });
+                    ui.end_row();
+
+                    if self.draft.bandwidth_profile == config::BandwidthProfile::Custom {
+                        ui.label("自定义总上限");
+                        ui.add(
+                            egui::Slider::new(
+                                &mut self.draft.remote_bandwidth_cap_mbps,
+                                config::MIN_REMOTE_BANDWIDTH_CAP_MBPS
+                                    ..=config::MAX_REMOTE_BANDWIDTH_CAP_MBPS,
+                            )
+                            .suffix(" Mbps"),
+                        );
+                        ui.end_row();
+                    }
+
+                    ui.label("广域网色彩策略");
+                    ui.checkbox(
+                        &mut self.draft.wan_prefer_yuv420,
+                        "广域网/Tailscale 优先使用 4:2:0 流畅色度（推荐）",
                     );
                     ui.end_row();
 
@@ -1265,6 +1300,9 @@ impl DesktopApp {
                         next.quality = self.draft.quality.clone();
                         next.max_fps = self.draft.max_fps;
                         next.max_bitrate_kbps = self.draft.max_bitrate_kbps;
+                        next.bandwidth_profile = self.draft.bandwidth_profile;
+                        next.remote_bandwidth_cap_mbps = self.draft.remote_bandwidth_cap_mbps;
+                        next.wan_prefer_yuv420 = self.draft.wan_prefer_yuv420;
                         next.direct_port = self.draft.direct_port;
                         next.ffmpeg = self.draft.ffmpeg.clone();
                         if let Err(err) = config::save(&next, &self.cfg_path) {
@@ -1280,6 +1318,13 @@ impl DesktopApp {
                                 );
                             self.cfg = next.clone();
                             self.draft = next;
+                            for viewer in &self.sessions {
+                                viewer.remote.refresh_bandwidth_control(
+                                    &self.cfg,
+                                    viewer.audio_enabled,
+                                    true,
+                                );
+                            }
                             if need_handoff_prompt {
                                 self.local_rdp_session_warned = true;
                             }

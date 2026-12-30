@@ -38,6 +38,7 @@ use prismadesk_proto::{
     VirtualDisplayCommand,
 };
 
+pub(crate) mod bandwidth;
 pub(crate) mod connection_recovery;
 #[path = "host/session/media_flow.rs"]
 pub(crate) mod media_flow;
@@ -1072,6 +1073,65 @@ pub struct ViewerSession {
     display_state: Mutex<DisplayStateTracker>,
     /// Actual display set currently subscribed on the host session.
     display_subscription: Mutex<DisplaySubscription>,
+    /// Closed-loop WAN / Tailscale bandwidth cap & ABR controller.
+    bandwidth: Mutex<bandwidth::WanAbrController>,
+}
+
+impl ViewerSession {
+    /// Evaluates current route & config and pushes a `StreamControl` update (or legacy capability
+    /// fallback) when forced or when the desired budget changes meaningfully.
+    pub(crate) fn refresh_bandwidth_control(
+        &self,
+        cfg: &AppConfig,
+        audio_enabled: bool,
+        force: bool,
+    ) {
+        let stats = self.session.stats();
+        let maybe_spec = self.bandwidth.lock().evaluate(
+            cfg,
+            &self.retry_request.route,
+            &stats,
+            audio_enabled,
+            Instant::now(),
+            force,
+        );
+        if let Some(spec) = maybe_spec {
+            let _ = self.session.apply_stream_control(spec);
+        }
+    }
+
+    /// Periodic 1 Hz hook driving route-promotion detection and RTT/loss ABR backoff/recovery.
+    pub(crate) fn poll_bandwidth_control(
+        &self,
+        cfg: &AppConfig,
+        audio_enabled: bool,
+        now: Instant,
+    ) {
+        let stats = self.session.stats();
+        if stats.state != SessionConnectionState::Connected {
+            return;
+        }
+        let maybe_spec = self.bandwidth.lock().evaluate(
+            cfg,
+            &self.retry_request.route,
+            &stats,
+            audio_enabled,
+            now,
+            false,
+        );
+        if let Some(spec) = maybe_spec {
+            let _ = self.session.apply_stream_control(spec);
+        }
+    }
+
+    /// Returns the latest bandwidth budget snapshot for display in the live connection popover.
+    pub(crate) fn bandwidth_status(
+        &self,
+        cfg: &AppConfig,
+        audio_enabled: bool,
+    ) -> bandwidth::BandwidthStatusSnapshot {
+        self.bandwidth.lock().status_snapshot(cfg, audio_enabled)
+    }
 }
 
 /// Returns the applied display IDs from a reconciliation report in client layout order.
@@ -1746,7 +1806,12 @@ pub(crate) async fn connect_with_recovery(
         retry_request,
         display_state: Mutex::new(DisplayStateTracker::default()),
         display_subscription: Mutex::new(DisplaySubscription::All),
+        bandwidth: Mutex::new(bandwidth::WanAbrController::default()),
     };
+
+    // Push the initial WAN/Tailscale bandwidth & FPS budget before subscribing displays so the
+    // very first keyframe burst already respects the controller's upload limit.
+    viewer_session.refresh_bandwidth_control(cfg, cfg.audio_enabled, true);
 
     if !cfg.multi_screen_all_at_once {
         let primary = viewer_session
@@ -1966,6 +2031,7 @@ pub(crate) fn test_viewer_session(
         retry_request,
         display_state: Mutex::new(DisplayStateTracker::default()),
         display_subscription: Mutex::new(DisplaySubscription::All),
+        bandwidth: Mutex::new(bandwidth::WanAbrController::default()),
     }
 }
 

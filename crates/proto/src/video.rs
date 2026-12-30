@@ -428,6 +428,17 @@ pub enum VideoFeedback {
         /// Per-codec 4:2:0 decode support declared by the client.
         supports_420: Chroma420Caps,
     },
+    /// Dynamic controller-driven bitrate budget, frame-rate cap, and chroma preference (`;caps=streamctrlv1`).
+    StreamControl {
+        /// Total net video encoder bitrate budget across active tracks in kbps (`0` = host default).
+        max_total_bitrate_kbps: u32,
+        /// Target maximum frame rate in Hz (`0` = use capability refresh ceiling).
+        target_fps: u16,
+        /// Requested encode quality tier.
+        quality_mode: EncodeQualityMode,
+        /// Prefer 4:2:0 chroma subsampling even when 4:4:4 hardware is available.
+        prefer_yuv420: bool,
+    },
 }
 
 #[cfg(test)]
@@ -474,6 +485,26 @@ mod tests {
 
         // Same Client -> Host direction as the legacy advertisement.
         let control = ControlMessage::VideoFeedback(extended);
+        assert!(control.is_client_to_host_only());
+        assert!(!control.is_host_to_client_allowed());
+        assert!(control.requires_authenticated_session());
+    }
+
+    #[test]
+    fn stream_control_roundtrips_at_appended_discriminant_6() {
+        let msg = VideoFeedback::StreamControl {
+            max_total_bitrate_kbps: 14_787,
+            target_fps: 60,
+            quality_mode: EncodeQualityMode::AdaptiveWan,
+            prefer_yuv420: true,
+        };
+        let bytes = encode_bincode(&msg).expect("encode stream control");
+        assert_eq!(bytes[0], 6);
+        assert_eq!(
+            decode_bincode::<VideoFeedback>(&bytes).expect("decode stream control"),
+            msg
+        );
+        let control = ControlMessage::VideoFeedback(msg);
         assert!(control.is_client_to_host_only());
         assert!(!control.is_host_to_client_allowed());
         assert!(control.requires_authenticated_session());

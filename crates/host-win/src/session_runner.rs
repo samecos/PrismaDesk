@@ -292,7 +292,19 @@ pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
 pub fn packetize_media_tick(
     tick: &RawMediaTick,
 ) -> Result<Vec<EncodedVideoShard>, prismadesk_net::NetError> {
-    let packetizer = FecVideoPacketizer::new(tick.fec_overhead_percent);
+    packetize_media_tick_with_mtu(tick, None)
+}
+
+/// Phase B of a media tick with optional explicit outer UDP MTU override (used on Tailscale/VPN
+/// tunnels where 1280-byte IP paths fragment standard 1360-byte datagrams).
+pub fn packetize_media_tick_with_mtu(
+    tick: &RawMediaTick,
+    udp_mtu_override: Option<usize>,
+) -> Result<Vec<EncodedVideoShard>, prismadesk_net::NetError> {
+    let packetizer = match udp_mtu_override {
+        Some(mtu) => FecVideoPacketizer::with_udp_mtu(10, mtu),
+        None => FecVideoPacketizer::new(tick.fec_overhead_percent),
+    };
     let mut shards = Vec::new();
     for track_frame in &tick.frames {
         let frame = &track_frame.frame;
@@ -729,6 +741,8 @@ pub struct HostSessionEngine {
     gpu_profile: GpuCapabilityProfile,
     /// Latest client codec capabilities from `VideoFeedback::ClientCodecCapabilities` or `ClientCodecCapabilitiesV2`.
     client_caps: ClientCodecCaps,
+    /// Optional dynamic stream bitrate, FPS, and chroma override from `VideoFeedback::StreamControl`.
+    stream_control: Option<StreamControlState>,
     /// Initial capability negotiation barrier, including the bounded post-legacy V2 grace.
     codec_negotiation: ClientCodecNegotiationState,
     /// Current view mode selected by `Authenticate` or `SwitchViewMode`.
@@ -814,6 +828,10 @@ struct MediaGate {
     /// Backend generation whose enable/disable transition has completed on the lifecycle
     /// executor. Draining is gated on this matching the current audio generation.
     audio_applied_epoch: AtomicU64,
+    /// Dynamic total video bitrate budget in kbps (`0` = unconstrained host default).
+    effective_total_bitrate_kbps: std::sync::atomic::AtomicU32,
+    /// Whether video packetization should use the 1180B tunnel-safe UDP MTU + 10% FEC.
+    tunnel_or_wan_mtu: AtomicBool,
     direct_sends: tokio::sync::RwLock<()>,
     /// Per-track dependency recovery requested by the egress task after logical-frame loss.
     recovery_tracks: Mutex<BTreeSet<u16>>,
@@ -829,10 +847,31 @@ impl Default for MediaGate {
             // The capturer constructed with the engine is already generation one.
             audio_epoch: AtomicU64::new(1),
             audio_applied_epoch: AtomicU64::new(1),
+            effective_total_bitrate_kbps: std::sync::atomic::AtomicU32::new(0),
+            tunnel_or_wan_mtu: AtomicBool::new(false),
             direct_sends: tokio::sync::RwLock::new(()),
             recovery_tracks: Mutex::new(BTreeSet::new()),
             egress_termination_reason: Mutex::new(None),
         }
+    }
+}
+
+impl MediaGate {
+    fn set_stream_pacing(&self, total_bitrate_kbps: u32, tunnel_or_wan: bool) {
+        self.effective_total_bitrate_kbps
+            .store(total_bitrate_kbps, Ordering::Relaxed);
+        let enable_tunnel =
+            tunnel_or_wan || (total_bitrate_kbps > 0 && total_bitrate_kbps <= 35_000);
+        self.tunnel_or_wan_mtu
+            .store(enable_tunnel, Ordering::Relaxed);
+    }
+
+    fn effective_total_bitrate_kbps(&self) -> u32 {
+        self.effective_total_bitrate_kbps.load(Ordering::Relaxed)
+    }
+
+    fn use_tunnel_mtu(&self) -> bool {
+        self.tunnel_or_wan_mtu.load(Ordering::Relaxed)
     }
 }
 
@@ -1431,6 +1470,63 @@ enum DeferredControlKey {
     SwitchViewMode,
     ClientCodecCapabilities,
     ClientCodecCapabilitiesV2,
+    StreamControl,
+}
+
+/// Dynamic stream bitrate, frame-rate, and chroma override requested by the controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamControlState {
+    max_total_bitrate_kbps: u32,
+    target_fps: u16,
+    quality_mode: EncodeQualityMode,
+    prefer_yuv420: bool,
+}
+
+fn allocate_bitrate_by_area(
+    total_kbps: u32,
+    display_sizes: &[(u32, u32, u32)],
+    max_per_track: u32,
+) -> BTreeMap<u32, u32> {
+    let mut out = BTreeMap::new();
+    if total_kbps == 0 || display_sizes.is_empty() {
+        return out;
+    }
+    let min_floor = 2_000_u32.min(max_per_track.max(1));
+    let total_area: u128 = display_sizes
+        .iter()
+        .map(|&(_, w, h)| (u128::from(w.max(1)) * u128::from(h.max(1))).max(1))
+        .sum();
+    for &(display_id, w, h) in display_sizes {
+        let area = (u128::from(w.max(1)) * u128::from(h.max(1))).max(1);
+        let share = ((u128::from(total_kbps) * area) / total_area.max(1)) as u32;
+        out.insert(display_id, share.clamp(min_floor, max_per_track.max(min_floor)));
+    }
+    out
+}
+
+fn should_reconfigure_stream_control(
+    prev: Option<StreamControlState>,
+    next: StreamControlState,
+) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    if prev.quality_mode != next.quality_mode
+        || prev.prefer_yuv420 != next.prefer_yuv420
+        || prev.target_fps != next.target_fps
+    {
+        return true;
+    }
+    if prev.max_total_bitrate_kbps == next.max_total_bitrate_kbps {
+        return false;
+    }
+    if prev.max_total_bitrate_kbps == 0 || next.max_total_bitrate_kbps == 0 {
+        return true;
+    }
+    let delta = prev
+        .max_total_bitrate_kbps
+        .abs_diff(next.max_total_bitrate_kbps);
+    u64::from(delta) * 100 >= u64::from(prev.max_total_bitrate_kbps) * 12
 }
 
 /// Applies session IDD ownership and ghost-tombstone transitions after one controller command.
@@ -1667,6 +1763,7 @@ fn is_order_sensitive_control_message(message: &ControlMessage) -> bool {
             | ControlMessage::VideoFeedback(
                 VideoFeedback::ClientCodecCapabilities { .. }
                     | VideoFeedback::ClientCodecCapabilitiesV2 { .. }
+                    | VideoFeedback::StreamControl { .. }
             )
     )
 }
@@ -1697,6 +1794,9 @@ fn deferred_control_coalesce_key(message: &ControlMessage) -> Option<DeferredCon
         }
         ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilitiesV2 { .. }) => {
             Some(DeferredControlKey::ClientCodecCapabilitiesV2)
+        }
+        ControlMessage::VideoFeedback(VideoFeedback::StreamControl { .. }) => {
+            Some(DeferredControlKey::StreamControl)
         }
         _ => None,
     }
@@ -2632,6 +2732,7 @@ impl HostSessionEngine {
             last_audio_seq: 0,
             gpu_profile,
             client_caps: ClientCodecCaps::default(),
+            stream_control: None,
             codec_negotiation: ClientCodecNegotiationState::Inactive,
             view_mode: SessionViewMode::FullDesktop {
                 active_display_ids: initial_display_ids,
@@ -3632,10 +3733,44 @@ impl HostSessionEngine {
             }
         }
 
+        let effective_quality = self
+            .stream_control
+            .map_or(self.config.default_quality, |sc| sc.quality_mode);
+        let effective_fps = self
+            .stream_control
+            .filter(|sc| sc.target_fps > 0)
+            .map_or(self.config.target_fps, |sc| {
+                sc.target_fps.min(self.config.target_fps.max(15)).max(15)
+            });
+        let mut effective_caps = self.client_caps;
+        if self.stream_control.is_some_and(|sc| sc.prefer_yuv420) {
+            effective_caps.supports_hevc_444_hw = false;
+            effective_caps.supports_av1_444_hw = false;
+            effective_caps.supports_dual_nv12_shader = false;
+        }
+        let display_sizes: Vec<(u32, u32, u32)> = desired
+            .iter()
+            .filter_map(|(did, _)| {
+                self.virtual_display
+                    .find_display(*did)
+                    .map(|d| (*did, d.width, d.height))
+            })
+            .collect();
+        let per_display_bitrate = allocate_bitrate_by_area(
+            self.stream_control
+                .map_or(0, |sc| sc.max_total_bitrate_kbps),
+            &display_sizes,
+            self.config.max_bitrate_kbps,
+        );
+
         for (display_id, target) in desired {
             let Some(disp) = self.virtual_display.find_display(display_id).cloned() else {
                 continue;
             };
+            let track_bitrate_kbps = per_display_bitrate
+                .get(&display_id)
+                .copied()
+                .unwrap_or(self.config.max_bitrate_kbps);
             if let Some((track_id, track)) = self
                 .tracks
                 .iter_mut()
@@ -3657,12 +3792,12 @@ impl HostSessionEngine {
                     let was_quarantined = track.health.quarantined;
                     let resized_cfg = NvencSessionConfig::negotiate(
                         &self.gpu_profile,
-                        &self.client_caps,
-                        self.config.default_quality,
+                        &effective_caps,
+                        effective_quality,
                         disp.width,
                         disp.height,
-                        self.config.target_fps,
-                        self.config.max_bitrate_kbps,
+                        effective_fps,
+                        track_bitrate_kbps,
                     );
                     if let Err(err) = track.encoder.reconfigure(resized_cfg) {
                         if err.is_terminal() {
@@ -3746,12 +3881,12 @@ impl HostSessionEngine {
             };
             let cfg = NvencSessionConfig::negotiate(
                 &self.gpu_profile,
-                &self.client_caps,
-                self.config.default_quality,
+                &effective_caps,
+                effective_quality,
                 disp.width,
                 disp.height,
-                self.config.target_fps,
-                self.config.max_bitrate_kbps,
+                effective_fps,
+                track_bitrate_kbps,
             );
             let allow_synthetic_test = self.d3d11_device.is_none();
             let encoder = match create_best_encoder_checked(
@@ -4543,14 +4678,49 @@ impl HostSessionEngine {
                 continue;
             }
             let curr = self.tracks[&track_id].encoder.config().clone();
+            let track_display_id = self.tracks[&track_id].display_id;
+            let effective_quality = self
+                .stream_control
+                .map_or(self.config.default_quality, |sc| sc.quality_mode);
+            let effective_fps = self
+                .stream_control
+                .filter(|sc| sc.target_fps > 0)
+                .map_or(self.config.target_fps, |sc| {
+                    sc.target_fps.min(self.config.target_fps.max(15)).max(15)
+                });
+            let mut effective_caps = self.client_caps;
+            if self.stream_control.is_some_and(|sc| sc.prefer_yuv420) {
+                effective_caps.supports_hevc_444_hw = false;
+                effective_caps.supports_av1_444_hw = false;
+                effective_caps.supports_dual_nv12_shader = false;
+            }
+            let live_display_sizes: Vec<(u32, u32, u32)> = self
+                .tracks
+                .values()
+                .filter(|t| !t.health.terminal && !t.health.quarantined)
+                .map(|t| {
+                    let c = t.encoder.config();
+                    (t.display_id, c.width, c.height)
+                })
+                .collect();
+            let per_display_bitrate = allocate_bitrate_by_area(
+                self.stream_control
+                    .map_or(0, |sc| sc.max_total_bitrate_kbps),
+                &live_display_sizes,
+                self.config.max_bitrate_kbps,
+            );
+            let track_bitrate_kbps = per_display_bitrate
+                .get(&track_display_id)
+                .copied()
+                .unwrap_or(self.config.max_bitrate_kbps);
             let negotiated = NvencSessionConfig::negotiate(
                 &self.gpu_profile,
-                &self.client_caps,
-                self.config.default_quality,
+                &effective_caps,
+                effective_quality,
                 curr.width,
                 curr.height,
-                self.config.target_fps,
-                self.config.max_bitrate_kbps,
+                effective_fps,
+                track_bitrate_kbps,
             );
             info!(
                 track_id,
@@ -5088,6 +5258,28 @@ impl HostSessionEngine {
                         max_refresh_hz,
                         supports_420: Some(supports_420),
                     })?);
+                }
+                VideoFeedback::StreamControl {
+                    max_total_bitrate_kbps,
+                    target_fps,
+                    quality_mode,
+                    prefer_yuv420,
+                } => {
+                    let next = StreamControlState {
+                        max_total_bitrate_kbps,
+                        target_fps,
+                        quality_mode,
+                        prefer_yuv420,
+                    };
+                    let prev = self.stream_control.replace(next);
+                    let current_tunnel = self.media.use_tunnel_mtu();
+                    self.media
+                        .set_stream_pacing(next.max_total_bitrate_kbps, current_tunnel);
+                    if !self.waiting_for_client_codec_caps()
+                        && should_reconfigure_stream_control(prev, next)
+                    {
+                        actions.extend(self.apply_client_codec_caps(self.client_caps)?);
+                    }
                 }
             },
             ControlMessage::SwitchViewMode(mode) => {
@@ -6803,7 +6995,22 @@ async fn admit_track_configuration(
     Err(last_error.unwrap_or_else(|| "reliable track configuration admission failed".into()))
 }
 
-fn video_burst_pace(total_shards: usize) -> Option<Duration> {
+fn video_burst_pace(
+    total_shards: usize,
+    batch_bytes: usize,
+    total_bitrate_kbps: u32,
+) -> Option<Duration> {
+    if total_bitrate_kbps > 0 && total_bitrate_kbps <= 60_000 {
+        if total_shards <= 2 {
+            return None;
+        }
+        let pacing_bps = (u64::from(total_bitrate_kbps) * 1_400).clamp(8_000_000, 42_000_000);
+        let gap_us = (batch_bytes as u64)
+            .saturating_mul(8)
+            .saturating_mul(1_000_000)
+            / pacing_bps;
+        return Some(Duration::from_micros(gap_us.clamp(250, 8_000)));
+    }
     if total_shards <= 16 {
         return None;
     }
@@ -7107,8 +7314,10 @@ fn spawn_egress_task(
                             .first()
                             .is_some_and(|shard| ready_tracks.contains(&shard.header.track_id));
                         let mut valid = ready && !expired;
+                        let mut sent_bytes = 0usize;
                         if valid {
                             for shard in &frame.batch[frame.offset..end] {
+                                sent_bytes = sent_bytes.saturating_add(shard.payload.len());
                                 let Some(result) = media
                                     .send_if_current(frame.epoch, transport.send_video_shard(shard))
                                     .await
@@ -7127,7 +7336,11 @@ fn spawn_egress_task(
                         frame.offset = end;
                         done = !valid || frame.offset >= frame.batch.len();
                         if !done
-                            && let Some(gap) = video_burst_pace(frame.batch.len())
+                            && let Some(gap) = video_burst_pace(
+                                frame.batch.len(),
+                                sent_bytes,
+                                media.effective_total_bitrate_kbps(),
+                            )
                         {
                             next_video_burst_at = Some(Instant::now() + gap);
                         }
@@ -7754,8 +7967,11 @@ async fn run_peer_session(
                 }
 
                 // GF(256) FEC is CPU-bound: run it on the blocking pool, without the engine lock.
+                let mtu_override = media
+                    .use_tunnel_mtu()
+                    .then_some(prismadesk_proto::TUNNEL_SAFE_UDP_MTU);
                 let packetized = tokio::task::spawn_blocking(move || {
-                    let shards = packetize_media_tick(&raw)?;
+                    let shards = packetize_media_tick_with_mtu(&raw, mtu_override)?;
                     cache.lock().record_all(shards.clone());
                     Ok::<_, prismadesk_net::NetError>(shards)
                 })
@@ -8038,6 +8254,10 @@ async fn run_peer_session(
                 }
                 ControlStep::Inbound(Ok(InboundMediaEvent::PathPromoted(new_path))) => {
                     liveness.on_inbound(Instant::now());
+                    let is_tunnel = new_path.is_relayed
+                        || prismadesk_proto::is_overlay_or_tunnel_ip(new_path.remote_addr.ip());
+                    let rate = media.effective_total_bitrate_kbps();
+                    media.set_stream_pacing(rate, is_tunnel);
                     info!(
                         ?new_path,
                         "hot-promoted session transport from Relay to Direct P2P"

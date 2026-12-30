@@ -615,7 +615,90 @@ impl CursorSource {
     }
 }
 
-fn video_burst_pace(total_shards: usize) -> Option<Duration> {
+/// Dynamic stream bitrate, frame-rate, and chroma override requested by the controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct StreamControlState {
+    max_total_bitrate_kbps: u32,
+    target_fps: u16,
+    quality_mode: EncodeQualityMode,
+    prefer_yuv420: bool,
+}
+
+/// Allocates a total video bitrate budget across active displays proportionally to pixel area.
+///
+/// Returns an empty map when `total_kbps == 0` so callers keep the host's per-track default.
+fn allocate_bitrate_by_area(
+    total_kbps: u32,
+    display_sizes: &[(u32, u32, u32)],
+    max_per_track: u32,
+) -> BTreeMap<u32, u32> {
+    let mut out = BTreeMap::new();
+    if total_kbps == 0 || display_sizes.is_empty() {
+        return out;
+    }
+    let min_floor = 2_000_u32.min(max_per_track.max(1));
+    let total_area: u128 = display_sizes
+        .iter()
+        .map(|&(_, w, h)| (u128::from(w.max(1)) * u128::from(h.max(1))).max(1))
+        .sum();
+    for &(display_id, w, h) in display_sizes {
+        let area = (u128::from(w.max(1)) * u128::from(h.max(1))).max(1);
+        let share = ((u128::from(total_kbps) * area) / total_area.max(1)) as u32;
+        out.insert(display_id, share.clamp(min_floor, max_per_track.max(min_floor)));
+    }
+    out
+}
+
+/// Returns whether a new `StreamControlState` warrants encoder reconfiguration (>= 12% bitrate
+/// delta, or any change in quality mode, 4:2:0 preference, or frame-rate cap).
+fn should_reconfigure_stream_control(
+    prev: Option<StreamControlState>,
+    next: StreamControlState,
+) -> bool {
+    let Some(prev) = prev else {
+        return true;
+    };
+    if prev.quality_mode != next.quality_mode
+        || prev.prefer_yuv420 != next.prefer_yuv420
+        || prev.target_fps != next.target_fps
+    {
+        return true;
+    }
+    if prev.max_total_bitrate_kbps == next.max_total_bitrate_kbps {
+        return false;
+    }
+    if prev.max_total_bitrate_kbps == 0 || next.max_total_bitrate_kbps == 0 {
+        return true;
+    }
+    let delta = prev
+        .max_total_bitrate_kbps
+        .abs_diff(next.max_total_bitrate_kbps);
+    u64::from(delta) * 100 >= u64::from(prev.max_total_bitrate_kbps) * 12
+}
+
+/// Returns whether a session should switch to 1180B tunnel-safe UDP MTU with 10% FEC.
+fn path_uses_tunnel_mtu(path: Option<ActivePathState>) -> bool {
+    path.is_some_and(|p| {
+        p.is_relayed || prismadesk_proto::is_overlay_or_tunnel_ip(p.remote_addr.ip())
+    })
+}
+
+fn video_burst_pace(
+    total_shards: usize,
+    batch_bytes: usize,
+    total_bitrate_kbps: u32,
+) -> Option<Duration> {
+    if total_bitrate_kbps > 0 && total_bitrate_kbps <= 60_000 {
+        if total_shards <= 2 {
+            return None;
+        }
+        let pacing_bps = (u64::from(total_bitrate_kbps) * 1_400).clamp(8_000_000, 42_000_000);
+        let gap_us = (batch_bytes as u64)
+            .saturating_mul(8)
+            .saturating_mul(1_000_000)
+            / pacing_bps;
+        return Some(Duration::from_micros(gap_us.clamp(250, 8_000)));
+    }
     if total_shards <= 16 {
         return None;
     }
@@ -820,6 +903,10 @@ type TrackProbe = Arc<Mutex<Vec<TrackPollObservation>>>;
 struct MediaGate {
     state: Mutex<MediaGateState>,
     video_queue: Mutex<Option<media_flow::AsyncVideoQueueInvalidator<QueuedVideoBatch>>>,
+    /// Dynamic total bitrate budget in kbps (`0` = unconstrained host default).
+    effective_total_bitrate_kbps: std::sync::atomic::AtomicU32,
+    /// Whether video packetization should use the 1180B tunnel-safe MTU + 10% FEC profile.
+    tunnel_or_wan_mtu: AtomicBool,
     /// Number of failed critical control admission attempts; test-only observable signal.
     #[cfg(test)]
     critical_admission_failures: std::sync::atomic::AtomicUsize,
@@ -850,6 +937,8 @@ impl MediaGate {
                 control_isolated_tracks: Vec::new(),
             }),
             video_queue: Mutex::new(None),
+            effective_total_bitrate_kbps: std::sync::atomic::AtomicU32::new(0),
+            tunnel_or_wan_mtu: AtomicBool::new(false),
             #[cfg(test)]
             critical_admission_failures: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -914,6 +1003,23 @@ impl MediaGate {
             }
             self.critical_admission_failure_notify.notified().await;
         }
+    }
+
+    fn set_stream_pacing(&self, total_bitrate_kbps: u32, tunnel_or_wan: bool) {
+        self.effective_total_bitrate_kbps
+            .store(total_bitrate_kbps, Ordering::Relaxed);
+        let enable_tunnel =
+            tunnel_or_wan || (total_bitrate_kbps > 0 && total_bitrate_kbps <= 35_000);
+        self.tunnel_or_wan_mtu
+            .store(enable_tunnel, Ordering::Relaxed);
+    }
+
+    fn effective_total_bitrate_kbps(&self) -> u32 {
+        self.effective_total_bitrate_kbps.load(Ordering::Relaxed)
+    }
+
+    fn use_tunnel_mtu(&self) -> bool {
+        self.tunnel_or_wan_mtu.load(Ordering::Relaxed)
     }
 
     fn current(&self) -> u64 {
@@ -1750,6 +1856,10 @@ struct CtlState {
     mapped_display_ids: Option<Vec<u32>>,
     /// Latest decoder capabilities reported by the peer; starts at [`ClientCaps::default`].
     caps: ClientCaps,
+    /// Optional dynamic stream budget override sent by controllers advertising `streamctrlv1`.
+    stream_control: Option<StreamControlState>,
+    /// Whether the active transport path traverses a relay or Tailscale/overlay tunnel IP.
+    path_uses_tunnel_mtu: bool,
     /// Track creation and streaming stay gated until the first capability message or timeout.
     capabilities_ready: bool,
     /// Legacy caps have arrived, but this V2-advertising host still waits briefly for V2.
@@ -2457,6 +2567,8 @@ async fn run_inner(
         privacy_updates: None,
         mapped_display_ids: None,
         caps: ClientCaps::default(),
+        stream_control: None,
+        path_uses_tunnel_mtu: path_uses_tunnel_mtu(transport.active_path()),
         capabilities_ready: false,
         awaiting_v2: false,
         capability_negotiation_deadline: None,
@@ -2490,6 +2602,15 @@ async fn run_inner(
     while let Some(ev) = initial_replay.pop_front() {
         let now = Instant::now();
         state.auth_peer = auth_peer_source_from_path(transport.active_path());
+        state.path_uses_tunnel_mtu = path_uses_tunnel_mtu(transport.active_path());
+        state
+            .media
+            .set_stream_pacing(
+                state
+                    .stream_control
+                    .map_or(0, |sc| sc.max_total_bitrate_kbps),
+                state.path_uses_tunnel_mtu,
+            );
         match handle_event_with_fast_input(
             params,
             &settings,
@@ -2599,7 +2720,13 @@ async fn run_inner(
                     && can_own;
                 if want != state.streaming {
                     state.streaming = want;
-                    state.update_streaming(&media_tx, settings.target_fps);
+                    let effective_fps = state
+                        .stream_control
+                        .filter(|sc| sc.target_fps > 0)
+                        .map_or(settings.target_fps, |sc| {
+                            sc.target_fps.min(settings.target_fps.max(15)).max(15)
+                        });
+                    state.update_streaming(&media_tx, effective_fps);
                     info!(session_id = params.session_id, streaming = want, "video streaming toggled");
                 }
             }
@@ -2979,7 +3106,9 @@ async fn run_egress_task_with_cursor_source(
                     continue;
                 };
                 let mut valid = true;
+                let mut sent_bytes = 0usize;
                 for shard in &batch.shards[start..end] {
+                    sent_bytes = sent_bytes.saturating_add(shard.payload.len());
                     let Some(result) = media
                         .send_if_track_current(
                             batch.epoch,
@@ -3003,7 +3132,13 @@ async fn run_egress_task_with_cursor_source(
                 *offset = end;
                 let done = !valid || *offset >= batch.shards.len();
                 let pace = (!done)
-                    .then(|| video_burst_pace(batch.shards.len()))
+                    .then(|| {
+                        video_burst_pace(
+                            batch.shards.len(),
+                            sent_bytes,
+                            media.effective_total_bitrate_kbps(),
+                        )
+                    })
                     .flatten()
                     .map(|gap| Instant::now() + gap);
                 (done, pace)
@@ -3535,6 +3670,32 @@ async fn handle_event_with_fast_input<S: ControlSend + Sync>(
                 state.awaiting_v2 = false;
                 state.capability_negotiation_deadline = None;
                 sync_tracks(state, settings, media_tx, ctl_tx).await?;
+            }
+            VideoFeedback::StreamControl {
+                max_total_bitrate_kbps,
+                target_fps,
+                quality_mode,
+                prefer_yuv420,
+            } => {
+                let next = StreamControlState {
+                    max_total_bitrate_kbps,
+                    target_fps,
+                    quality_mode,
+                    prefer_yuv420,
+                };
+                let prev = state.stream_control.replace(next);
+                state
+                    .media
+                    .set_stream_pacing(next.max_total_bitrate_kbps, state.path_uses_tunnel_mtu);
+                if state.capabilities_ready && should_reconfigure_stream_control(prev, next) {
+                    sync_tracks(state, settings, media_tx, ctl_tx).await?;
+                    let effective_fps = if next.target_fps > 0 {
+                        next.target_fps.min(settings.target_fps.max(15)).max(15)
+                    } else {
+                        settings.target_fps
+                    };
+                    state.update_streaming(media_tx, effective_fps);
+                }
             }
         },
         ControlMessage::InputBatch(events) => {
@@ -4726,6 +4887,44 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
         state.terminal_displays.remove(&display_id);
     }
 
+    let effective_quality = state
+        .stream_control
+        .map_or(settings.quality, |sc| sc.quality_mode);
+    let effective_fps = state
+        .stream_control
+        .filter(|sc| sc.target_fps > 0)
+        .map_or(settings.target_fps, |sc| {
+            sc.target_fps.min(settings.target_fps.max(15)).max(15)
+        });
+    let mut effective_caps = state.caps;
+    if state
+        .stream_control
+        .is_some_and(|sc| sc.prefer_yuv420)
+    {
+        effective_caps.supports_hevc_444_hw = false;
+        effective_caps.supports_av1_444_hw = false;
+        effective_caps.supports_dual_nv12_shader = false;
+    }
+    let display_sizes: Vec<(u32, u32, u32)> = wanted
+        .iter()
+        .map(|&did| {
+            let (w, h) = state
+                .topology
+                .displays
+                .iter()
+                .find(|d| d.display_id == did)
+                .map_or((1920, 1080), |d| (d.width, d.height));
+            (did, w, h)
+        })
+        .collect();
+    let per_display_bitrate = allocate_bitrate_by_area(
+        state
+            .stream_control
+            .map_or(0, |sc| sc.max_total_bitrate_kbps),
+        &display_sizes,
+        settings.max_bitrate_kbps,
+    );
+
     for display_id in wanted {
         // An id whose removal was already announced to the peer is tombstoned for the whole
         // session: reconfiguring it would let the client clear its tombstone and permanently
@@ -4771,15 +4970,19 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
             .track_token(track_id)
             .expect("new track profile installs a token");
         let (reply_tx, reply_rx) = oneshot::channel();
+        let track_bitrate_kbps = per_display_bitrate
+            .get(&display_id)
+            .copied()
+            .unwrap_or(settings.max_bitrate_kbps);
         if media_tx
             .send(MediaCmd::Configure {
                 track_id,
                 display_id,
                 profile_generation,
-                caps: state.caps,
-                quality: settings.quality,
-                target_fps: settings.target_fps,
-                max_bitrate_kbps: settings.max_bitrate_kbps,
+                caps: effective_caps,
+                quality: effective_quality,
+                target_fps: effective_fps,
+                max_bitrate_kbps: track_bitrate_kbps,
                 reply: reply_tx,
             })
             .is_err()
@@ -5157,7 +5360,9 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
         return;
     }
 
-    let packetizer = FecVideoPacketizer::new(settings.fec_overhead_percent);
+    let default_packetizer = FecVideoPacketizer::new(settings.fec_overhead_percent);
+    let tunnel_packetizer =
+        FecVideoPacketizer::with_udp_mtu(10, prismadesk_proto::TUNNEL_SAFE_UDP_MTU);
     let session_epoch = Instant::now();
     let mut audio_pts = AudioPtsRebaser::default();
     let mut streaming = false;
@@ -5637,6 +5842,11 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                                 });
                             let logical = &mut logical_frames[index];
                             logical.1 &= frame.is_keyframe;
+                            let packetizer = if media.use_tunnel_mtu() {
+                                &tunnel_packetizer
+                            } else {
+                                &default_packetizer
+                            };
                             match packetizer.packetize_frame_with_pts(
                                 track_id,
                                 frame.substream_id,
@@ -6423,6 +6633,8 @@ mod tests {
             privacy_updates: None,
             mapped_display_ids: None,
             caps: ClientCaps::default(),
+            stream_control: None,
+            path_uses_tunnel_mtu: false,
             capabilities_ready: false,
             awaiting_v2: false,
             capability_negotiation_deadline: None,
@@ -7163,7 +7375,7 @@ mod tests {
         assert!(state.tracks.is_empty());
         match ctl_rx.try_recv().expect("accepted AuthResult") {
             ControlMessage::AuthResult { host_gpu_name, .. } => {
-                assert_eq!(host_gpu_name, "Test Backend;caps=420v2")
+                assert_eq!(host_gpu_name, "Test Backend;caps=420v2;caps=streamctrlv1")
             }
             other => panic!("expected accepted AuthResult, got {other:?}"),
         }
@@ -17852,5 +18064,42 @@ mod tests {
             );
         }
         assert!(!is_critical_control_message(&reliable));
+    }
+
+    #[test]
+    fn stream_control_allocates_bitrate_by_area_and_paces_constrained_bursts() {
+        let displays = [(1u32, 3840u32, 2160u32), (2u32, 1920u32, 1080u32)];
+        let shares = allocate_bitrate_by_area(15_000, &displays, 120_000);
+        // 4K is 4x the area of 1080p: 12_000 kbps vs 3_000 kbps.
+        assert_eq!(shares.get(&1).copied(), Some(12_000));
+        assert_eq!(shares.get(&2).copied(), Some(3_000));
+        assert!(allocate_bitrate_by_area(0, &displays, 120_000).is_empty());
+
+        let base = StreamControlState {
+            max_total_bitrate_kbps: 15_000,
+            target_fps: 60,
+            quality_mode: EncodeQualityMode::AdaptiveWan,
+            prefer_yuv420: true,
+        };
+        assert!(!should_reconfigure_stream_control(
+            Some(base),
+            StreamControlState {
+                max_total_bitrate_kbps: 16_000,
+                ..base
+            }
+        ));
+        assert!(should_reconfigure_stream_control(
+            Some(base),
+            StreamControlState {
+                max_total_bitrate_kbps: 12_000,
+                ..base
+            }
+        ));
+
+        let constrained_gap = video_burst_pace(10, 8 * 1_100, 15_000).expect("paced under 15M");
+        assert!(constrained_gap >= Duration::from_micros(250));
+        assert!(constrained_gap <= Duration::from_millis(8));
+        assert_eq!(video_burst_pace(10, 8 * 1_282, 0), None);
+        assert_eq!(video_burst_pace(10, 8 * 1_282, 120_000), None);
     }
 }

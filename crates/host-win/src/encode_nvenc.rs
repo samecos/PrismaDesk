@@ -2513,39 +2513,54 @@ impl NvencHardwareEncoder {
     /// Forces progressive frames with no B-frames (`frame_interval_p = 1`), selects constant-QP
     /// (`constQP`) or VBR/CBR rate control, sets `zero_reorder_delay`, configures periodic intra
     /// refresh and BT.709 VUI, and patches the flags and chroma format of the selected codec block.
+    fn apply_rc_overrides(rc: &mut NvEncRcParams, api: NvencApiVersion, cfg: &NvencSessionConfig) {
+        rc.version = api.struct_version(1);
+        if let Some(qp) = cfg.const_qp {
+            rc.rate_control_mode = NV_ENC_PARAMS_RC_CONSTQP;
+            rc.const_qp = NvEncQp {
+                qp_inter_p: qp as u32,
+                qp_inter_b: qp as u32,
+                qp_intra: qp as u32,
+            };
+            rc.average_bit_rate = 0;
+            rc.max_bit_rate = 0;
+            rc.flags &= !(rc_flags::ENABLE_AQ
+                | rc_flags::ENABLE_TEMPORAL_AQ
+                | rc_flags::ENABLE_LOOKAHEAD
+                | rc_flags::ENABLE_EXT_LOOKAHEAD);
+        } else {
+            let bitrate = cfg.max_bitrate_kbps.saturating_mul(1000);
+            let low_bitrate_constrained =
+                cfg.quality_mode == EncodeQualityMode::AdaptiveWan || cfg.max_bitrate_kbps <= 50_000;
+            rc.rate_control_mode = if low_bitrate_constrained {
+                NV_ENC_PARAMS_RC_CBR
+            } else {
+                NV_ENC_PARAMS_RC_VBR
+            };
+            rc.average_bit_rate = bitrate;
+            rc.max_bit_rate = bitrate;
+            let fps = u64::from(cfg.target_fps.max(15));
+            let burst_frames: u64 = if low_bitrate_constrained { 2 } else { 4 };
+            let vbv_bits = (u64::from(bitrate).saturating_mul(burst_frames) / fps)
+                .clamp(64_000, u64::from(bitrate).max(64_000)) as u32;
+            rc.vbv_buffer_size = vbv_bits;
+            rc.vbv_initial_delay = vbv_bits;
+            if low_bitrate_constrained {
+                rc.low_delay_key_frame_scale = 2;
+            }
+        }
+        if cfg.zero_reorder_delay {
+            rc.flags |= rc_flags::ZERO_REORDER_DELAY;
+        }
+    }
+
     fn apply_overrides(&self, enc: &mut NvEncConfig) {
         let cfg = &self.config;
         let lossless = cfg.const_qp == Some(0);
 
         enc.frame_field_mode = NV_ENC_PARAMS_FRAME_FIELD_MODE_FRAME;
         enc.frame_interval_p = 1; // no B-frames: zero reordering latency
-        enc.rc_params.version = self.api.struct_version(1);
-
-        if let Some(qp) = cfg.const_qp {
-            enc.rc_params.rate_control_mode = NV_ENC_PARAMS_RC_CONSTQP;
-            enc.rc_params.const_qp = NvEncQp {
-                qp_inter_p: qp as u32,
-                qp_inter_b: qp as u32,
-                qp_intra: qp as u32,
-            };
-            enc.rc_params.average_bit_rate = 0;
-            enc.rc_params.max_bit_rate = 0;
-            enc.rc_params.flags &= !(rc_flags::ENABLE_AQ
-                | rc_flags::ENABLE_TEMPORAL_AQ
-                | rc_flags::ENABLE_LOOKAHEAD
-                | rc_flags::ENABLE_EXT_LOOKAHEAD);
-        } else {
-            let bitrate = cfg.max_bitrate_kbps.saturating_mul(1000);
-            enc.rc_params.rate_control_mode = match cfg.quality_mode {
-                EncodeQualityMode::AdaptiveWan => NV_ENC_PARAMS_RC_CBR,
-                _ => NV_ENC_PARAMS_RC_VBR,
-            };
-            enc.rc_params.average_bit_rate = bitrate;
-            enc.rc_params.max_bit_rate = bitrate;
-        }
-        if cfg.zero_reorder_delay {
-            enc.rc_params.flags |= rc_flags::ZERO_REORDER_DELAY;
-        }
+        Self::apply_rc_overrides(&mut enc.rc_params, self.api, cfg);
 
         let intra_refresh = cfg.intra_refresh && !lossless;
         match cfg.codec {
@@ -3677,3 +3692,44 @@ impl VideoEncoderBackend for UnavailableEncoder {
 mod e10_tests;
 #[cfg(test)]
 mod f06_tests;
+
+#[cfg(test)]
+mod rc_tests {
+    use super::*;
+
+    #[test]
+    fn constrained_low_bitrate_uses_two_frame_cbr_vbv_budget() {
+        let gpu = GpuCapabilityProfile::rtx_5070_ti();
+        let caps = ClientCodecCaps {
+            supports_hevc_444_hw: false,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: false,
+            supports_hdr10: false,
+            max_refresh_hz: 60,
+            supports_420: Some(Chroma420Caps {
+                h264: true,
+                hevc: true,
+                av1: true,
+            }),
+        };
+        let cfg = NvencSessionConfig::negotiate(
+            &gpu,
+            &caps,
+            EncodeQualityMode::AdaptiveWan,
+            1920,
+            1080,
+            60,
+            16_000,
+        );
+        // SAFETY: POD struct zero-init for parameter verification only.
+        let mut rc: NvEncRcParams = unsafe { std::mem::zeroed() };
+        NvencHardwareEncoder::apply_rc_overrides(&mut rc, NvencApiVersion::SDK_13_1, &cfg);
+        assert_eq!(rc.rate_control_mode, NV_ENC_PARAMS_RC_CBR);
+        assert_eq!(rc.average_bit_rate, 16_000_000);
+        assert_eq!(rc.max_bit_rate, 16_000_000);
+        assert_eq!(rc.vbv_buffer_size, 533_333);
+        assert_eq!(rc.vbv_initial_delay, 533_333);
+        assert_eq!(rc.low_delay_key_frame_scale, 2);
+        assert_ne!(rc.flags & rc_flags::ZERO_REORDER_DELAY, 0);
+    }
+}

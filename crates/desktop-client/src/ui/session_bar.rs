@@ -20,13 +20,17 @@ use super::{
     apply_display_selection, can_cancel_auto_retry, clipboard_policy_combo, display_mode_label,
     format_route_tier_badge, format_track_metrics_line, humanize_disconnect_reason, quality, theme,
 };
-use crate::config::ProjectionDisplayMode;
+use crate::config::{
+    BandwidthProfile, MAX_REMOTE_BANDWIDTH_CAP_MBPS, MIN_REMOTE_BANDWIDTH_CAP_MBPS,
+    ProjectionDisplayMode,
+};
 
 /// 连接栏下展开的按需浮层类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SessionPopover {
     Sessions,
     ConnectionInfo,
+    Bandwidth,
     Display,
     Actions,
 }
@@ -62,6 +66,7 @@ impl DesktopApp {
             privacy_active,
             privacy_label,
             privacy_summary,
+            bandwidth_short,
         ) = {
             let viewer = &self.sessions[active_idx];
             let stats = viewer.remote.session.stats();
@@ -77,6 +82,19 @@ impl DesktopApp {
                 &track_configs,
             );
             let short = short_quality_label(&qd.summary);
+            let bw = viewer.remote.bandwidth_status(&self.cfg, viewer.audio_enabled);
+            let bw_tag = match bw.wire_budget_kbps {
+                Some(kbps) => {
+                    let mbps = (kbps as f32 / 1000.0).round() as u32;
+                    let prefix = if self.cfg.bandwidth_profile == BandwidthProfile::Auto {
+                        "自动"
+                    } else {
+                        ""
+                    };
+                    format!("{prefix}{mbps}M")
+                }
+                None => "原画".to_string(),
+            };
             (
                 viewer.label.clone(),
                 stats.rtt_ms,
@@ -86,6 +104,7 @@ impl DesktopApp {
                 viewer.privacy_mode_active,
                 viewer.privacy.toolbar_label(),
                 viewer.privacy.component_summary(),
+                bw_tag,
             )
         };
 
@@ -176,6 +195,17 @@ impl DesktopApp {
                             }
 
                             ui.separator();
+
+                            if ui
+                                .selectable_label(
+                                    current_popover == Some(SessionPopover::Bandwidth),
+                                    format!("📶 {bandwidth_short} ▾"),
+                                )
+                                .on_hover_text("实时调节带宽上限、4:2:0/4:4:4 色彩采样与最高帧率（对标 UU远程）")
+                                .clicked()
+                            {
+                                toggle_popover = Some(SessionPopover::Bandwidth);
+                            }
 
                             if ui
                                 .selectable_label(
@@ -340,6 +370,7 @@ impl DesktopApp {
         let mut fire_chord: Option<SystemChord> = None;
         let mut fire_power: Option<HostPowerCommand> = None;
         let mut close_popover = false;
+        let mut bandwidth_changed = false;
 
         let push_clip_enabled = self.clipboard_push_has_allowed_target(self.clipboard_scope());
         let operator_only = !self.cfg.is_hosting_enabled();
@@ -561,6 +592,133 @@ impl DesktopApp {
                                     self.notify("已复制脱敏诊断报告到剪贴板", false);
                                 }
                             }
+                        }
+                        SessionPopover::Bandwidth => {
+                            ui.set_width(370.0);
+                            ui.label(RichText::new("带宽与画质实时调控").size(14.5).strong());
+                            ui.separator();
+                            if let Some(viewer) = self.sessions.get(active_idx) {
+                                let stats = viewer.remote.session.stats();
+                                let bw = viewer.remote.bandwidth_status(&self.cfg, viewer.audio_enabled);
+                                let link_label = if bw.is_wan {
+                                    "广域网 / Tailscale 隧道"
+                                } else {
+                                    "物理局域网直连"
+                                };
+                                let cap_label = match bw.wire_budget_kbps {
+                                    Some(kbps) => format!("{:.0} Mbps", kbps as f64 / 1000.0),
+                                    None => "不限流".to_string(),
+                                };
+                                ui.label(
+                                    RichText::new(format!(
+                                        "链路：{link_label} · 总上限：{cap_label} · 实收 {:.1} Mbps",
+                                        stats.bitrate_mbps
+                                    ))
+                                    .size(12.0)
+                                    .color(theme::TEXT_SECONDARY),
+                                );
+                                if bw.wire_budget_kbps.is_some() {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "当前净视频预算：{:.1} Mbps（ABR {:.0}%）· 帧率上限 {} fps",
+                                            bw.effective_video_kbps as f64 / 1000.0,
+                                            bw.abr_scale * 100.0,
+                                            bw.target_fps
+                                        ))
+                                        .size(11.5)
+                                        .color(theme::ACCENT_LIGHT),
+                                    );
+                                }
+                                if !viewer.remote.session.supports_stream_control() {
+                                    ui.colored_label(
+                                        theme::STATUS_WARN,
+                                        "被控端为旧版本：已自动通过 4:2:0 与帧率重协商降流；升级被控端后可解锁精准 20M 码率封顶与 Tailscale 防分片。",
+                                    );
+                                }
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("总物理带宽上限（含音频与 FEC）")
+                                    .size(12.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                            ui.horizontal_wrapped(|ui| {
+                                for (profile, text) in [
+                                    (BandwidthProfile::Auto, "智能自动(20M)"),
+                                    (BandwidthProfile::Saver10M, "10M 弱网"),
+                                    (BandwidthProfile::Wan20M, "20M 均衡"),
+                                    (BandwidthProfile::Hd35M, "35M 高清"),
+                                    (BandwidthProfile::LanUnlimited, "局域网原画"),
+                                    (BandwidthProfile::Custom, "自定义"),
+                                ] {
+                                    if ui
+                                        .selectable_label(
+                                            self.cfg.bandwidth_profile == profile,
+                                            text,
+                                        )
+                                        .clicked()
+                                        && self.cfg.bandwidth_profile != profile
+                                    {
+                                        self.cfg.bandwidth_profile = profile;
+                                        bandwidth_changed = true;
+                                    }
+                                }
+                            });
+                            if self.cfg.bandwidth_profile == BandwidthProfile::Custom {
+                                let resp = ui.add(
+                                    egui::Slider::new(
+                                        &mut self.cfg.remote_bandwidth_cap_mbps,
+                                        MIN_REMOTE_BANDWIDTH_CAP_MBPS
+                                            ..=MAX_REMOTE_BANDWIDTH_CAP_MBPS,
+                                    )
+                                    .suffix(" Mbps"),
+                                );
+                                if resp.changed() {
+                                    bandwidth_changed = true;
+                                }
+                            }
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("色彩采样");
+                                if ui
+                                    .selectable_label(
+                                        self.cfg.wan_prefer_yuv420,
+                                        "流畅优先 (4:2:0)",
+                                    )
+                                    .clicked()
+                                    && !self.cfg.wan_prefer_yuv420
+                                {
+                                    self.cfg.wan_prefer_yuv420 = true;
+                                    bandwidth_changed = true;
+                                }
+                                if ui
+                                    .selectable_label(
+                                        !self.cfg.wan_prefer_yuv420,
+                                        "办公真彩 (4:4:4)",
+                                    )
+                                    .clicked()
+                                    && self.cfg.wan_prefer_yuv420
+                                {
+                                    self.cfg.wan_prefer_yuv420 = false;
+                                    bandwidth_changed = true;
+                                }
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("最高帧率");
+                                for fps in [30_u16, 60, 120] {
+                                    if ui
+                                        .selectable_label(
+                                            self.cfg.max_fps == fps,
+                                            format!("{fps} fps"),
+                                        )
+                                        .clicked()
+                                        && self.cfg.max_fps != fps
+                                    {
+                                        self.cfg.max_fps = fps;
+                                        bandwidth_changed = true;
+                                    }
+                                }
+                            });
                         }
                         SessionPopover::Display => {
                             ui.set_width(360.0);
@@ -841,6 +999,14 @@ impl DesktopApp {
         }
         if let Some(power_cmd) = fire_power {
             self.send_target_control(ControlMessage::Power(power_cmd));
+        }
+        if bandwidth_changed {
+            self.save_config();
+            for viewer in &self.sessions {
+                viewer
+                    .remote
+                    .refresh_bandwidth_control(&self.cfg, viewer.audio_enabled, true);
+            }
         }
     }
 

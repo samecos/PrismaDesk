@@ -342,6 +342,54 @@ impl SessionLaunchMode {
     }
 }
 
+/// 远控总带宽上限策略（控制端 -> 被控端实时下发）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BandwidthProfile {
+    /// 智能感知：Tailscale / 打洞 / 中继 / RTT≥12ms 自动锁定 20 Mbps + 60fps；物理局域网不限流。
+    #[default]
+    Auto,
+    /// 弱网省流模式（10 Mbps 总物理带宽上限）。
+    Saver10M,
+    /// 广域网均衡推荐（20 Mbps 总物理带宽上限）。
+    Wan20M,
+    /// 广域网高清（35 Mbps 总物理带宽上限）。
+    Hd35M,
+    /// 局域网原画（不限流，使用宿主机高码率默认）。
+    LanUnlimited,
+    /// 自定义总物理带宽上限（`remote_bandwidth_cap_mbps`）。
+    Custom,
+}
+
+impl BandwidthProfile {
+    /// 按界面展示顺序返回全部可选档位。
+    pub const ALL: [Self; 6] = [
+        Self::Auto,
+        Self::Saver10M,
+        Self::Wan20M,
+        Self::Hd35M,
+        Self::LanUnlimited,
+        Self::Custom,
+    ];
+
+    /// 返回简洁中文标签。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "智能自动（广域网 20M）",
+            Self::Saver10M => "10 Mbps 弱网省流",
+            Self::Wan20M => "20 Mbps 广域网推荐",
+            Self::Hd35M => "35 Mbps 广域网高清",
+            Self::LanUnlimited => "局域网原画（不限流）",
+            Self::Custom => "自定义上限",
+        }
+    }
+}
+
+/// Minimum configurable controller-side total wire bandwidth cap (Mbps).
+pub const MIN_REMOTE_BANDWIDTH_CAP_MBPS: u16 = 3;
+/// Maximum configurable controller-side total wire bandwidth cap (Mbps).
+pub const MAX_REMOTE_BANDWIDTH_CAP_MBPS: u16 = 300;
+
 /// Desktop client configuration persisted to `client.json`.
 ///
 /// Missing JSON fields deserialize from [`AppConfig::default`] because of `#[serde(default)]`,
@@ -429,6 +477,12 @@ pub struct AppConfig {
     /// Maximum video bitrate per track in kbps; clamped to
     /// `MIN_SUPPORTED_BITRATE_KBPS..=MAX_SUPPORTED_BITRATE_KBPS` when loaded.
     pub max_bitrate_kbps: u32,
+    /// Controller-side total physical bandwidth budget policy sent to controlled hosts.
+    pub bandwidth_profile: BandwidthProfile,
+    /// Custom controller-side total wire bandwidth cap in Mbps when `bandwidth_profile == Custom`.
+    pub remote_bandwidth_cap_mbps: u16,
+    /// Prefer 4:2:0 chroma subsampling over 4:4:4 on bandwidth-constrained WAN/tunnel paths.
+    pub wan_prefer_yuv420: bool,
     /// UDP port of the host side's direct-LAN listener; defaults to [`DEFAULT_DIRECT_PORT`].
     ///
     /// Separate instances on one machine need different ports; the `--direct-port`
@@ -470,6 +524,9 @@ impl Default for AppConfig {
             quality: "444".into(),
             max_fps: 160,
             max_bitrate_kbps: 120_000,
+            bandwidth_profile: BandwidthProfile::Auto,
+            remote_bandwidth_cap_mbps: 20,
+            wan_prefer_yuv420: true,
             direct_port: DEFAULT_DIRECT_PORT,
             ffmpeg: String::new(),
         }
@@ -705,6 +762,9 @@ pub fn load_or_create_at(override_path: Option<&std::path::Path>) -> (AppConfig,
                 cfg.max_bitrate_kbps = cfg
                     .max_bitrate_kbps
                     .clamp(MIN_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_BITRATE_KBPS);
+                cfg.remote_bandwidth_cap_mbps = cfg
+                    .remote_bandwidth_cap_mbps
+                    .clamp(MIN_REMOTE_BANDWIDTH_CAP_MBPS, MAX_REMOTE_BANDWIDTH_CAP_MBPS);
                 if cfg.role_mode == RoleMode::ControllerOnly {
                     cfg.allow_incoming = false;
                 }

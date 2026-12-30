@@ -27,6 +27,10 @@ pub const DISPLAY_RECONCILE_CAPABILITY_TOKEN: &str = "DisplayReconcileV1";
 /// `VideoFeedback::ClientCodecCapabilitiesV2`.
 pub const CLIENT_CODEC_CAPS_V2_MARKER: &str = ";caps=420v2";
 
+/// Capability marker appended to `AuthResult.host_gpu_name` by hosts that accept
+/// `VideoFeedback::StreamControl`.
+pub const STREAM_CONTROL_V1_MARKER: &str = ";caps=streamctrlv1";
+
 /// Appends [`DISPLAY_RECONCILE_CAPABILITY_SUFFIX`] to `gpu_name` to advertise reconciliation
 /// support.
 ///
@@ -37,12 +41,11 @@ pub fn with_display_reconcile_capability(gpu_name: &str) -> String {
 
 /// Builds the capability-tagged `AuthResult.host_gpu_name` value.
 ///
-/// The [`CLIENT_CODEC_CAPS_V2_MARKER`] token comes first while
-/// [`DISPLAY_RECONCILE_CAPABILITY_SUFFIX`] stays at the very end for older clients that detect
-/// it with `ends_with`. With `display_reconciliation` disabled the result is
-/// `"{gpu_name};caps=420v2"`.
+/// Capability markers come first while [`DISPLAY_RECONCILE_CAPABILITY_SUFFIX`] stays at the very
+/// end for older clients that detect it with `ends_with`. With `display_reconciliation` disabled
+/// the result is `"{gpu_name};caps=420v2;caps=streamctrlv1"`.
 pub fn with_host_capabilities(gpu_name: &str, display_reconciliation: bool) -> String {
-    let mut tagged = format!("{gpu_name}{CLIENT_CODEC_CAPS_V2_MARKER}");
+    let mut tagged = format!("{gpu_name}{CLIENT_CODEC_CAPS_V2_MARKER}{STREAM_CONTROL_V1_MARKER}");
     if display_reconciliation {
         tagged.push_str(DISPLAY_RECONCILE_CAPABILITY_SUFFIX);
     }
@@ -64,6 +67,14 @@ pub fn host_supports_display_reconciliation(host_gpu_name: &str) -> bool {
 /// Returns whether `host_gpu_name` carries the exact `caps=420v2` capability token.
 pub fn host_supports_client_codec_caps_v2(host_gpu_name: &str) -> bool {
     let Some(token) = CLIENT_CODEC_CAPS_V2_MARKER.strip_prefix(';') else {
+        return false;
+    };
+    host_capability_tokens(host_gpu_name).any(|candidate| candidate == token)
+}
+
+/// Returns whether `host_gpu_name` carries the exact `caps=streamctrlv1` capability token.
+pub fn host_supports_stream_control_v1(host_gpu_name: &str) -> bool {
+    let Some(token) = STREAM_CONTROL_V1_MARKER.strip_prefix(';') else {
         return false;
     };
     host_capability_tokens(host_gpu_name).any(|candidate| candidate == token)
@@ -399,33 +410,42 @@ mod tests {
 
         let gpu = "NVIDIA GeForce RTX 4090";
         let full = with_host_capabilities(gpu, true);
-        assert_eq!(full, format!("{gpu};caps=420v2 + DisplayReconcileV1"));
+        assert_eq!(
+            full,
+            format!("{gpu};caps=420v2;caps=streamctrlv1 + DisplayReconcileV1")
+        );
         assert!(full.ends_with(DISPLAY_RECONCILE_CAPABILITY_SUFFIX));
         assert!(host_supports_display_reconciliation(&full));
         assert!(host_supports_client_codec_caps_v2(&full));
+        assert!(host_supports_stream_control_v1(&full));
 
         // Marker in the opposite order is still recognized by both parsers.
-        let marker_after_suffix = format!("{gpu} + DisplayReconcileV1;caps=420v2");
+        let marker_after_suffix = format!("{gpu} + DisplayReconcileV1;caps=420v2;caps=streamctrlv1");
         assert!(host_supports_display_reconciliation(&marker_after_suffix));
         assert!(host_supports_client_codec_caps_v2(&marker_after_suffix));
+        assert!(host_supports_stream_control_v1(&marker_after_suffix));
 
-        // Without display reconciliation only the V2 marker is advertised.
+        // Without display reconciliation only the V2 and StreamControl markers are advertised.
         let v2_only = with_host_capabilities(gpu, false);
-        assert_eq!(v2_only, format!("{gpu};caps=420v2"));
+        assert_eq!(v2_only, format!("{gpu};caps=420v2;caps=streamctrlv1"));
         assert!(!host_supports_display_reconciliation(&v2_only));
         assert!(host_supports_client_codec_caps_v2(&v2_only));
+        assert!(host_supports_stream_control_v1(&v2_only));
 
         // Legacy reconciliation-only hosts remain recognized.
         let legacy = with_display_reconcile_capability(gpu);
         assert_eq!(legacy, format!("{gpu} + DisplayReconcileV1"));
         assert!(host_supports_display_reconciliation(&legacy));
         assert!(!host_supports_client_codec_caps_v2(&legacy));
+        assert!(!host_supports_stream_control_v1(&legacy));
 
-        // Plain GPU names advertise neither capability.
+        // Plain GPU names advertise no capability.
         assert!(!host_supports_display_reconciliation(gpu));
         assert!(!host_supports_client_codec_caps_v2(gpu));
+        assert!(!host_supports_stream_control_v1(gpu));
         assert!(!host_supports_display_reconciliation(""));
         assert!(!host_supports_client_codec_caps_v2(""));
+        assert!(!host_supports_stream_control_v1(""));
     }
 
     #[test]
@@ -461,6 +481,18 @@ mod tests {
         assert!(!host_supports_display_reconciliation(
             "NVIDIA DisplayReconcileV10"
         ));
+        for capability in [
+            "caps=streamctrlv10",
+            "caps=streamctrlv1-beta",
+            "streamctrlv1",
+            "notcaps=streamctrlv1",
+        ] {
+            let tagged = format!("{gpu};{capability}");
+            assert!(
+                !host_supports_stream_control_v1(&tagged),
+                "unexpected streamctrl match: {tagged}"
+            );
+        }
         assert!(!host_supports_client_codec_caps_v2(
             "NVIDIA GeForce RTX 4090 420v2"
         ));

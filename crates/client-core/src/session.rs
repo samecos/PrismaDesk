@@ -1450,6 +1450,53 @@ async fn run_outbound_writer_with_pointer_slot<T: OutboundTransport>(
     }
 }
 
+/// Dynamic stream bitrate, frame-rate, and quality budget requested by the controller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamControlSpec {
+    /// Total net video encoder bitrate budget across active tracks in kbps (`0` = host default).
+    pub max_total_bitrate_kbps: u32,
+    /// Target maximum frame rate in Hz (`15..=360`).
+    pub target_fps: u16,
+    /// Requested encode quality tier.
+    pub quality_mode: prismadesk_proto::EncodeQualityMode,
+    /// Prefer 4:2:0 chroma subsampling over 4:4:4 to maximize motion smoothness at low bitrates.
+    pub prefer_yuv420: bool,
+}
+
+/// Converts `base_capabilities` and `spec` into either `StreamControl` (for hosts advertising
+/// `;caps=streamctrlv1`) or adjusted legacy/V2 capability feedback for older hosts.
+fn build_stream_control_messages(
+    host_gpu_name: &str,
+    base_capabilities: ClientCodecCapabilitiesSpec,
+    spec: StreamControlSpec,
+) -> Vec<ControlMessage> {
+    if prismadesk_proto::host_supports_stream_control_v1(host_gpu_name) {
+        return vec![ControlMessage::VideoFeedback(
+            VideoFeedback::StreamControl {
+                max_total_bitrate_kbps: spec.max_total_bitrate_kbps,
+                target_fps: spec.target_fps,
+                quality_mode: spec.quality_mode,
+                prefer_yuv420: spec.prefer_yuv420,
+            },
+        )];
+    }
+    let mut adjusted = base_capabilities;
+    if spec.target_fps > 0 {
+        adjusted.max_refresh_hz = spec
+            .target_fps
+            .clamp(15, base_capabilities.max_refresh_hz.max(15));
+    }
+    if spec.prefer_yuv420 || spec.quality_mode == prismadesk_proto::EncodeQualityMode::AdaptiveWan {
+        adjusted.supports_hevc_444_hw = false;
+        adjusted.supports_av1_444_hw = false;
+        adjusted.supports_dual_nv12_shader = false;
+    }
+    capability_feedback_sequence_after_auth(true, host_gpu_name, adjusted)
+        .into_iter()
+        .map(ControlMessage::VideoFeedback)
+        .collect()
+}
+
 /// Active PrismaDesk controller session.
 ///
 /// Owns the connected [`HybridSessionTransport`], the multi-track FEC video demuxer, session
@@ -1476,6 +1523,8 @@ pub struct ClientSession {
     /// Host X25519 identity public key negotiated or verified during connection setup;
     /// exposed read-only via [`ClientSession::host_pubkey_x25519`] for TOFU pinning.
     host_pubkey_x25519: Option<[u8; 32]>,
+    /// Original client decoder capabilities used as the base when falling back on older hosts.
+    base_capabilities: ClientCodecCapabilitiesSpec,
     /// Most recently received host display topology.
     topology: Arc<RwLock<Option<DisplayTopology>>>,
     /// Most recently accepted display-mapping reconciliation report.
@@ -2630,6 +2679,7 @@ impl ClientSession {
             stats,
             seamless,
             host_pubkey_x25519,
+            base_capabilities: capabilities,
             topology,
             display_mapping,
             clipboard_policy,
@@ -3274,6 +3324,28 @@ impl ClientSession {
     /// Returns the most recently accepted display-mapping reconciliation report, if any.
     pub fn display_mapping_report(&self) -> Option<DisplayMappingReport> {
         self.display_mapping.read().clone()
+    }
+
+    /// Returns `true` when the host advertised `StreamControl` (`;caps=streamctrlv1`).
+    pub fn supports_stream_control(&self) -> bool {
+        prismadesk_proto::host_supports_stream_control_v1(&self.stats.read().host_gpu_name)
+    }
+
+    /// Requests a dynamic bitrate, frame-rate, and chroma budget update from the host.
+    ///
+    /// Hosts advertising `;caps=streamctrlv1` receive `VideoFeedback::StreamControl`. Older
+    /// hosts never receive the unknown enum variant; instead they receive adjusted
+    /// `ClientCodecCapabilities` (and `V2` when advertised) carrying the capped refresh rate and
+    /// 4:2:0 preference.
+    pub fn apply_stream_control(&self, spec: StreamControlSpec) -> Result<(), ClientError> {
+        if !self.accepts_outbound() {
+            return Err(ClientError::Disconnected);
+        }
+        let host_gpu_name = self.stats.read().host_gpu_name.clone();
+        let messages = build_stream_control_messages(&host_gpu_name, self.base_capabilities, spec);
+        self.tx_cmd
+            .send(OutboundSessionCmd::ControlBatch(messages))
+            .map_err(|_| ClientError::Disconnected)
     }
 
     /// Returns `true` when the host advertised display reconciliation in `AuthResult`.
@@ -5659,5 +5731,79 @@ fn dispatch_inbound_control(
         running.store(false, Ordering::SeqCst);
         drop(tx_cmd);
         let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
+    }
+
+    #[test]
+    fn stream_control_targets_new_hosts_and_falls_back_on_legacy_hosts() {
+        let base = ClientCodecCapabilitiesSpec {
+            supports_hevc_444_hw: true,
+            supports_av1_444_hw: false,
+            supports_dual_nv12_shader: true,
+            supports_hdr10: false,
+            max_refresh_hz: 160,
+            supports_420: Some(Chroma420Caps {
+                h264: true,
+                hevc: true,
+                av1: true,
+            }),
+        };
+        let spec = StreamControlSpec {
+            max_total_bitrate_kbps: 14_787,
+            target_fps: 60,
+            quality_mode: prismadesk_proto::EncodeQualityMode::AdaptiveWan,
+            prefer_yuv420: true,
+        };
+
+        let modern = build_stream_control_messages(
+            "RTX 5070 Ti;caps=420v2;caps=streamctrlv1 + DisplayReconcileV1",
+            base,
+            spec,
+        );
+        assert_eq!(
+            modern,
+            vec![ControlMessage::VideoFeedback(
+                VideoFeedback::StreamControl {
+                    max_total_bitrate_kbps: 14_787,
+                    target_fps: 60,
+                    quality_mode: prismadesk_proto::EncodeQualityMode::AdaptiveWan,
+                    prefer_yuv420: true,
+                }
+            )]
+        );
+
+        let v2_legacy = build_stream_control_messages("RTX 5070 Ti;caps=420v2", base, spec);
+        assert_eq!(v2_legacy.len(), 2);
+        assert!(matches!(
+            v2_legacy[0],
+            ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilities {
+                supports_hevc_444_hw: false,
+                supports_av1_444_hw: false,
+                supports_dual_nv12_shader: false,
+                max_refresh_hz: 60,
+                ..
+            })
+        ));
+        assert!(matches!(
+            v2_legacy[1],
+            ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilitiesV2 {
+                supports_hevc_444_hw: false,
+                supports_av1_444_hw: false,
+                supports_dual_nv12_shader: false,
+                max_refresh_hz: 60,
+                ..
+            })
+        ));
+
+        let old_legacy = build_stream_control_messages("RTX 5070 Ti", base, spec);
+        assert_eq!(old_legacy.len(), 1);
+        assert!(matches!(
+            old_legacy[0],
+            ControlMessage::VideoFeedback(VideoFeedback::ClientCodecCapabilities {
+                supports_hevc_444_hw: false,
+                supports_dual_nv12_shader: false,
+                max_refresh_hz: 60,
+                ..
+            })
+        ));
     }
 }

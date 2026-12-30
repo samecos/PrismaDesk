@@ -177,6 +177,17 @@ impl FecVideoPacketizer {
         }
     }
 
+    /// Creates a packetizer bounded to `udp_mtu` bytes per outer encrypted UDP datagram
+    /// (e.g. [`prismadesk_proto::TUNNEL_SAFE_UDP_MTU`] on Tailscale/WireGuard paths).
+    pub fn with_udp_mtu(fec_overhead_percent: u8, udp_mtu: usize) -> Self {
+        let clamped_mtu = udp_mtu.clamp(512, MAX_SAFE_UDP_MTU);
+        let max_shard_payload = clamped_mtu - WireHeader::LEN - 16 - VideoShardHeader::LEN;
+        Self {
+            max_shard_payload,
+            fec_overhead_percent: fec_overhead_percent.min(50),
+        }
+    }
+
     /// Splits a frame into data and parity shards with `capture_pts_us` set to `0`.
     ///
     /// Convenience wrapper around [`Self::packetize_frame_with_pts`] for callers that do not
@@ -1104,5 +1115,39 @@ mod tests {
             );
         }
         assert_eq!(assembler.buffered_shard_bytes(), 4 * 1_282);
+    }
+
+    #[test]
+    fn tunnel_safe_mtu_packetizer_bounds_datagram_size_and_recovers_loss() {
+        let mtu = prismadesk_proto::TUNNEL_SAFE_UDP_MTU;
+        let overhead = WireHeader::LEN + 16 + VideoShardHeader::LEN;
+        let packetizer = FecVideoPacketizer::with_udp_mtu(10, mtu);
+        let frame: Vec<u8> = (0..18_000).map(|i| ((i * 29 + 3) & 0xFF) as u8).collect();
+        let shards = packetizer
+            .packetize_frame_with_pts(3, 0, 42, true, false, 1200, 0x10, 999_000, &frame)
+            .expect("packetize under tunnel MTU");
+        assert!(shards.iter().any(|s| s.header.is_parity()));
+        for shard in &shards {
+            assert!(
+                overhead + shard.payload.len() <= mtu,
+                "outer datagram {} exceeds tunnel MTU {mtu}",
+                overhead + shard.payload.len()
+            );
+        }
+
+        // Drop one data shard and verify GF(256) parity recovers the exact frame.
+        let mut assembler = FecFrameAssembler::new(8);
+        let mut recovered = None;
+        for shard in shards.into_iter().filter(|s| s.header.shard_index != 2) {
+            if let Some(done) = assembler
+                .push_shard(shard.header, shard.payload)
+                .expect("push shard")
+            {
+                recovered = Some(done);
+                break;
+            }
+        }
+        let assembled = recovered.expect("tunnel-MTU frame recovered");
+        assert_eq!(&assembled[..frame.len()], &frame[..]);
     }
 }

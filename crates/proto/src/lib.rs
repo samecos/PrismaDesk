@@ -57,6 +57,28 @@ pub const DEFAULT_LAN_DISCOVERY_PORT: u16 = 21120;
 
 /// Maximum safe UDP payload size in bytes across PPPoE/IPv6/VPN paths without IP fragmentation.
 pub const MAX_SAFE_UDP_MTU: usize = 1360;
+/// Safe UDP payload size in bytes across Tailscale / WireGuard / VPN tunnels (1280-byte IP MTU)
+/// without IP-layer fragmentation under IPv4 or IPv6 headers.
+pub const TUNNEL_SAFE_UDP_MTU: usize = 1180;
+
+/// Returns `true` when `ip` belongs to an overlay/VPN tunnel address range (such as Tailscale
+/// CGNAT `100.64.0.0/10`, its IPv4-mapped IPv6 form `::ffff:100.64.0.0/10`, or Tailscale IPv6
+/// ULA `fd7a:115c:a1e0::/48`) that should be treated as a WAN-constrained tunnel path.
+pub fn is_overlay_or_tunnel_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            oct[0] == 100 && (oct[1] & 0xC0) == 64
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_overlay_or_tunnel_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            seg[0] == 0xfd7a && seg[1] == 0x115c && seg[2] == 0xa1e0
+        }
+    }
+}
 
 /// Errors produced when encoding, decoding, or validating wire-protocol data.
 #[derive(Debug, Error)]
@@ -369,5 +391,23 @@ mod tests {
         let encoded = encode_bincode(&msg).expect("encode control");
         let decoded: ControlMessage = decode_bincode(&encoded).expect("decode control");
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn overlay_and_tunnel_ip_detection_covers_tailscale_v4_mapped_and_v6() {
+        use std::net::IpAddr;
+        assert!(is_overlay_or_tunnel_ip("100.64.0.1".parse::<IpAddr>().unwrap()));
+        assert!(is_overlay_or_tunnel_ip("100.127.255.254".parse::<IpAddr>().unwrap()));
+        assert!(is_overlay_or_tunnel_ip(
+            "::ffff:100.100.100.100".parse::<IpAddr>().unwrap()
+        ));
+        assert!(is_overlay_or_tunnel_ip(
+            "fd7a:115c:a1e0::1234".parse::<IpAddr>().unwrap()
+        ));
+        assert!(!is_overlay_or_tunnel_ip("100.63.255.255".parse::<IpAddr>().unwrap()));
+        assert!(!is_overlay_or_tunnel_ip("100.128.0.1".parse::<IpAddr>().unwrap()));
+        assert!(!is_overlay_or_tunnel_ip("192.168.1.10".parse::<IpAddr>().unwrap()));
+        assert!(!is_overlay_or_tunnel_ip("10.0.0.5".parse::<IpAddr>().unwrap()));
+        assert!(!is_overlay_or_tunnel_ip("fd00::1".parse::<IpAddr>().unwrap()));
     }
 }

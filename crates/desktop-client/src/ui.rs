@@ -3025,6 +3025,9 @@ impl DesktopApp {
                 sample_rate_hz: 48_000,
                 channels: 2,
             });
+            // Recompute net video bitrate budget so muting immediately reallocates 1.66 Mbps PCM
+            // headroom back to video (and unmuting reserves it back).
+            v.remote.refresh_bandwidth_control(&self.cfg, enabled, true);
         }
     }
 
@@ -4660,6 +4663,11 @@ impl DesktopApp {
                 // In `Displaying`, ticking resets the automatic-retry budget only after the
                 // first valid frame has stayed stable for the required interval.
                 let _ = viewer.remote.recovery.tick(Instant::now());
+            }
+            if snapshot.state == SessionConnectionState::Connected {
+                viewer
+                    .remote
+                    .poll_bandwidth_control(&self.cfg, viewer.audio_enabled, switch_now);
             }
         }
 
