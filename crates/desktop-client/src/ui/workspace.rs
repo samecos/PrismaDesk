@@ -566,6 +566,7 @@ impl DesktopApp {
                     let need_one_time_auth = should_prompt_rdp_handoff_auth(
                         true,
                         self.rdp_handoff_ready,
+                        self.rdp_handoff_legacy,
                         self.windows_service_running,
                         is_local_rdp_session_without_software_override(),
                     );
@@ -727,7 +728,7 @@ impl DesktopApp {
             theme::card_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(
-                    RichText::new("RDP 待连接自动切换与可选无人值守服务")
+                    RichText::new("高权限窗口控制（任务管理器）与独占踢断 RDP 助手")
                         .size(15.0)
                         .strong(),
                 );
@@ -735,35 +736,48 @@ impl DesktopApp {
                 if self.rdp_handoff_ready {
                     ui.colored_label(
                         theme::STATUS_ONLINE,
-                        "● 自动断 RDP 切换助手已就绪（零后台常驻 · 平时不干扰正常 RDP，仅在远端验密连入时自动切回物理显卡）",
+                        "● 高权限输入与独占切换助手已就绪（零后台常驻 · 支持控制任务管理器/管理员窗口，远端登录自动踢掉所有 RDP 及旧远控连接）",
                     );
                     ui.add_space(4.0);
-                    if ui.small_button("撤销自动断 RDP 切换授权").clicked() {
+                    if ui.small_button("撤销助手授权").clicked() {
                         match prismadesk_host::uninstall_handoff_helper("--uninstall-rdp-handoff") {
                             Ok(()) => {
                                 self.rdp_handoff_ready = prismadesk_host::is_handoff_ready();
+                                self.rdp_handoff_legacy = prismadesk_host::is_legacy_handoff_installed();
                                 self.rdp_handoff_ready_atomic
                                     .store(self.rdp_handoff_ready, std::sync::atomic::Ordering::Release);
-                                self.notify("已移除按需控制台切换助手", false);
+                                self.rdp_handoff_legacy_atomic
+                                    .store(self.rdp_handoff_legacy, std::sync::atomic::Ordering::Release);
+                                self.notify("已移除按需控制台与高权限输入助手", false);
                             }
                             Err(err) => self.notify(err, true),
                         }
                     }
                 } else {
-                    ui.label(
-                        RichText::new(
-                            "推荐：仅需一次授权，即可在远程 RDP 会话中直接开启待连接，远端连入验密通过时自动断掉 RDP 切回物理显卡（平时 0 后台进程、不锁程序文件、不影响正常 RDP 使用）。",
-                        )
-                        .color(theme::TEXT_SECONDARY)
-                        .size(12.5),
-                    );
+                    if self.rdp_handoff_legacy {
+                        ui.colored_label(
+                            theme::STATUS_WARN,
+                            "⚠ 检测到旧版切换助手：请点击下方按钮升级一次，即可解锁「任务管理器 / 管理员窗口」键鼠控制与全远程会话踢除。",
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "推荐：仅需一次授权（平时 0 后台进程、不锁程序文件、不影响正常 RDP），即可在远控时操控任务管理器与管理员窗口，并在登录时自动踢掉 RDP 及其它所有远程连接。",
+                            )
+                            .color(theme::TEXT_SECONDARY)
+                            .size(12.5),
+                        );
+                    }
                     ui.add_space(6.0);
-                    if theme::primary_button(ui, "一键授权自动断 RDP 切换（零后台常驻）", true)
-                        .clicked()
-                    {
+                    let action_text = if self.rdp_handoff_legacy {
+                        "一键升级高权限控制与自动断 RDP 助手（零后台常驻）"
+                    } else {
+                        "一键授权高权限控制与自动断 RDP 切换（零后台常驻）"
+                    };
+                    if theme::primary_button(ui, action_text, true).clicked() {
                         match self.authorize_rdp_handoff_helper() {
                             Ok(()) => self.notify(
-                                "已完成自动断 RDP 切换授权！现在可在 RDP 中随时开启待连接",
+                                "已完成高权限输入与自动断 RDP 助手授权！现在可流畅控制任务管理器并独占接管桌面",
                                 false,
                             ),
                             Err(err) => self.notify(err, true),
@@ -1176,6 +1190,7 @@ impl DesktopApp {
                                 && should_prompt_rdp_handoff_auth(
                                     next.is_hosting_enabled(),
                                     self.rdp_handoff_ready,
+                                    self.rdp_handoff_legacy,
                                     self.windows_service_running,
                                     is_local_rdp_session_without_software_override(),
                                 );

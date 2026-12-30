@@ -16,7 +16,7 @@ mod audio_clock;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -118,34 +118,69 @@ const RETRANSMIT_QUEUE_CAPACITY: usize = 64;
 /// concurrent sessions can never capture the same displays. The newest authenticated session
 /// therefore preempts every older one ("newest operator wins"), which also releases stale
 /// duplications immediately instead of waiting for the 15 s peer-silence timeout.
-static ACTIVE_SESSIONS: Mutex<BTreeMap<u64, Arc<AtomicBool>>> = Mutex::new(BTreeMap::new());
-/// Session currently allowed to stream physical displays (`0` = none).
-static STREAM_OWNER: AtomicU64 = AtomicU64::new(0);
+/// Process-wide registry of live **authenticated** inbound sessions per host `device_id`
+/// (`host_device_id -> (session_id -> preempt flag)`).
+static ACTIVE_SESSIONS: Mutex<BTreeMap<String, BTreeMap<u64, Arc<AtomicBool>>>> =
+    Mutex::new(BTreeMap::new());
+/// Session currently allowed to stream physical displays per host `device_id` (`0`/absent = none).
+static STREAM_OWNER: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
 
-/// Registers `session_id` in the live-session registry (returns this session's preempt flag).
-fn register_session(session_id: u64) -> Arc<AtomicBool> {
+/// Reason sent to an older authenticated controller when a newer PrismaDesk login takes exclusive
+/// control of the host. Avoids words like `"auth"` / `"password"` so the displaced client
+/// classifies it as a non-retrying `HostFailure` termination instead of auto-reconnecting and
+/// fighting back.
+const SUPERSEDED_SESSION_REASON: &str =
+    "superseded by a newer remote session: 该主机已由新的控制端登录接管，当前连接已自动断开";
+
+/// Registers an authenticated `session_id` under `host_device_id` (returns its preempt flag).
+fn register_session(host_device_id: &str, session_id: u64) -> Arc<AtomicBool> {
     let preempt = Arc::new(AtomicBool::new(false));
     ACTIVE_SESSIONS
         .lock()
+        .entry(host_device_id.to_string())
+        .or_default()
         .insert(session_id, Arc::clone(&preempt));
     preempt
 }
 
-/// Claims exclusive physical-display ownership for an **authenticated** session: preempts every
-/// older live session (releasing its DXGI duplications) and becomes the only video streamer.
-fn claim_display_ownership(session_id: u64) {
-    STREAM_OWNER.store(session_id, Ordering::Release);
-    for (other_id, flag) in ACTIVE_SESSIONS.lock().iter() {
-        if *other_id != session_id {
-            flag.store(true, Ordering::Release);
+/// Claims exclusive physical-display ownership for an **authenticated** session on
+/// `host_device_id`: preempts every older live session on that host and returns how many older
+/// sessions were flagged for eviction.
+fn claim_display_ownership(host_device_id: &str, session_id: u64) -> usize {
+    STREAM_OWNER
+        .lock()
+        .insert(host_device_id.to_string(), session_id);
+    let mut evicted = 0usize;
+    if let Some(bucket) = ACTIVE_SESSIONS.lock().get(host_device_id) {
+        for (other_id, flag) in bucket.iter() {
+            if *other_id != session_id && !flag.swap(true, Ordering::AcqRel) {
+                evicted += 1;
+            }
         }
+    }
+    evicted
+}
+
+/// Returns whether `session_id` is allowed to stream physical displays for `host_device_id`.
+fn is_stream_owner_or_unclaimed(host_device_id: &str, session_id: u64) -> bool {
+    match STREAM_OWNER.lock().get(host_device_id).copied() {
+        None | Some(0) => true,
+        Some(owner) => owner == session_id,
     }
 }
 
-/// Removes `session_id` from the registry and frees display ownership when it was the owner.
+/// Removes `session_id` from every host registry bucket and frees display ownership when it was
+/// the owner.
 fn unregister_session(session_id: u64) {
-    ACTIVE_SESSIONS.lock().remove(&session_id);
-    let _ = STREAM_OWNER.compare_exchange(session_id, 0, Ordering::AcqRel, Ordering::Relaxed);
+    {
+        let mut all = ACTIVE_SESSIONS.lock();
+        all.retain(|_, bucket| {
+            bucket.remove(&session_id);
+            !bucket.is_empty()
+        });
+    }
+    let mut owners = STREAM_OWNER.lock();
+    owners.retain(|_, owner| *owner != session_id);
 }
 
 /// Failed authentications tolerated per observed direct peer IP inside [`AUTH_FAILURE_WINDOW`]
@@ -2025,7 +2060,6 @@ async fn await_authenticated_entry(
     settings: &HostSettings,
     transport: &HybridSessionTransport,
     source: &mut DatagramSource,
-    preempted: &AtomicBool,
     started: Instant,
     last_inbound: &mut Instant,
 ) -> Result<InboundMediaEvent, String> {
@@ -2034,9 +2068,6 @@ async fn await_authenticated_entry(
     check.tick().await;
 
     loop {
-        if preempted.load(Ordering::Acquire) {
-            return Err("superseded by a newer remote session".to_string());
-        }
         if started.elapsed() > AUTH_TIMEOUT {
             return Err("peer never authenticated".to_string());
         }
@@ -2049,9 +2080,6 @@ async fn await_authenticated_entry(
             _ = check.tick() => {
                 if started.elapsed() > AUTH_TIMEOUT {
                     return Err("peer never authenticated".to_string());
-                }
-                if preempted.load(Ordering::Acquire) {
-                    return Err("superseded by a newer remote session".to_string());
                 }
             }
             received = tokio::time::timeout(wait_limit, recv) => {
@@ -2160,26 +2188,40 @@ async fn run_inner(
     transport: &Arc<HybridSessionTransport>,
     source: &mut DatagramSource,
 ) -> Result<(), String> {
-    // Newest session wins the physical displays: preempt every older live session so its DXGI
-    // Desktop Duplication objects are released before this session binds its own.
-    let preempted = register_session(params.session_id);
-    let session_guard = SessionGuard(params.session_id);
-
     let settings = Arc::clone(&params.settings);
     let started = Instant::now();
     let mut last_inbound = started;
 
-    // Gate backend creation and RDP-to-console handoff strictly behind a verified `Authenticate`.
+    // Gate backend creation, live-session registration, and RDP-to-console handoff strictly behind
+    // a verified `Authenticate`.
     let verified_auth_event = await_authenticated_entry(
         params,
         &settings,
         transport,
         source,
-        &preempted,
         started,
         &mut last_inbound,
     )
     .await?;
+
+    let preempted = register_session(&settings.device_id, params.session_id);
+    let session_guard = SessionGuard(params.session_id);
+
+    // Immediately evict any older PrismaDesk sessions on this host *before* spawning the new media
+    // backend so their DXGI Desktop Duplication handles are released and the older viewers are
+    // notified right away without colliding on `DuplicateOutput`.
+    if claim_display_ownership(&settings.device_id, params.session_id) > 0 {
+        tokio::time::sleep(Duration::from_millis(220)).await;
+    }
+    if preempted.load(Ordering::Acquire) {
+        let delivered = deliver_pre_egress_rejection(
+            transport,
+            source,
+            SUPERSEDED_SESSION_REASON.to_string(),
+        )
+        .await;
+        return Err(delivered);
+    }
 
     let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
     // Control ordering and reliable events (including key releases) are never dropped. Video,
@@ -2301,6 +2343,21 @@ async fn run_inner(
             return Err(reason);
         }
     };
+    if preempted.load(Ordering::Acquire) {
+        let _ = media_tx.send(MediaCmd::Shutdown);
+        drop(media_tx);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = media_thread.join();
+        })
+        .await;
+        let delivered = deliver_pre_egress_rejection(
+            transport,
+            source,
+            SUPERSEDED_SESSION_REASON.to_string(),
+        )
+        .await;
+        return Err(delivered);
+    }
     info!(session_id = params.session_id, backend = %info.name, displays = info.topology.displays.len(), "host backend ready");
 
     // Single sender: control, flush barriers, 0ms cursor fast-path, audio, and retransmits take
@@ -2449,9 +2506,13 @@ async fn run_inner(
     } else {
         loop {
         if preempted.load(Ordering::Acquire) {
-            break Err(SessionFailure::failed(
-                "superseded by a newer remote session",
-            ));
+            let _ = ctl_tx.send(ControlMessage::AuthResult {
+                accepted: false,
+                reason: SUPERSEDED_SESSION_REASON.to_string(),
+                host_gpu_name: String::new(),
+                topology: None,
+            });
+            break Err(SessionFailure::rejected(SUPERSEDED_SESSION_REASON));
         }
         let silence_left = PEER_SILENCE_TIMEOUT.saturating_sub(last_inbound.elapsed());
         let recv = recv_from_source(transport, source);
@@ -2472,7 +2533,13 @@ async fn run_inner(
                     break Err(SessionFailure::failed("peer never authenticated"));
                 }
                 if preempted.load(Ordering::Acquire) {
-                    break Err(SessionFailure::failed("superseded by a newer remote session"));
+                    let _ = ctl_tx.send(ControlMessage::AuthResult {
+                        accepted: false,
+                        reason: SUPERSEDED_SESSION_REASON.to_string(),
+                        host_gpu_name: String::new(),
+                        topology: None,
+                    });
+                    break Err(SessionFailure::rejected(SUPERSEDED_SESSION_REASON));
                 }
                 if let Err(failure) = state.absorb_terminal_track_failures(&ctl_tx) {
                     break Err(failure);
@@ -2504,13 +2571,13 @@ async fn run_inner(
                 {
                     break Err(failure);
                 }
-                // When no authenticated session owns the displays yet (`0`), any authenticated
-                // session with an active path may stream; once an owner is set, only it may.
-                let is_owner = STREAM_OWNER.load(Ordering::Acquire) == params.session_id;
+                // When no authenticated session owns the displays yet, any authenticated session
+                // with an active path may stream; once an owner is set for this host, only it may.
+                let can_own = is_stream_owner_or_unclaimed(&settings.device_id, params.session_id);
                 let want = state.authenticated
                     && state.capabilities_ready
                     && transport.active_path().is_some()
-                    && (is_owner || STREAM_OWNER.load(Ordering::Acquire) == 0);
+                    && can_own;
                 if want != state.streaming {
                     state.streaming = want;
                     state.update_streaming(&media_tx, settings.target_fps);
@@ -3244,7 +3311,7 @@ async fn handle_event_with_fast_input<S: ControlSend + Sync>(
                 state.peer_device_id = Some(device_id.clone());
                 // Newest authenticated session wins the physical displays: preempt older live
                 // sessions so their DXGI Desktop Duplication objects are released immediately.
-                claim_display_ownership(params.session_id);
+                let _ = claim_display_ownership(&settings.device_id, params.session_id);
                 state.view_mode = requested_mode;
                 state.capabilities_ready = false;
                 state.awaiting_v2 = false;
@@ -6279,7 +6346,7 @@ mod tests {
 
     fn test_params(session_id: u64, password: &str) -> (SessionParams, BackendInfo) {
         let settings = Arc::new(HostSettings {
-            device_id: "desktop-host-test".into(),
+            device_id: format!("desktop-host-test-{session_id:x}"),
             device_name: "PrismaDesk Host Test".into(),
             password: Some(password.into()),
             quality: EncodeQualityMode::VisualLossless444,
@@ -8834,6 +8901,33 @@ mod tests {
     #[tokio::test]
     async fn f06_backend_init_failure_rejection_is_reliably_delivered_fed() {
         assert_backend_init_failure_delivered(true, 0xF06B_0002).await;
+    }
+
+    #[test]
+    fn display_ownership_evicts_every_older_session_on_same_host_without_touching_other_hosts() {
+        let host_a = "exclusive-host-alpha";
+        let host_b = "exclusive-host-beta";
+        let old_flag = register_session(host_a, 0xAA01);
+        let mid_flag = register_session(host_a, 0xAA02);
+        let other_host_flag = register_session(host_b, 0xBB01);
+        let new_flag = register_session(host_a, 0xAA03);
+
+        let evicted = claim_display_ownership(host_a, 0xAA03);
+        assert_eq!(evicted, 2, "both older sessions on host_a must be evicted");
+        assert!(old_flag.load(Ordering::Acquire));
+        assert!(mid_flag.load(Ordering::Acquire));
+        assert!(!new_flag.load(Ordering::Acquire));
+        assert!(
+            !other_host_flag.load(Ordering::Acquire),
+            "sessions on another host bucket must stay untouched"
+        );
+        assert!(!is_stream_owner_or_unclaimed(host_a, 0xAA01));
+        assert!(is_stream_owner_or_unclaimed(host_a, 0xAA03));
+
+        unregister_session(0xAA01);
+        unregister_session(0xAA02);
+        unregister_session(0xAA03);
+        unregister_session(0xBB01);
     }
 
     #[tokio::test]

@@ -3912,7 +3912,9 @@ impl HostSessionEngine {
             use windows::core::Interface;
 
             let mut did_console_handoff = false;
-            if crate::console_handoff::needs_console_handoff() {
+            if crate::console_handoff::needs_console_handoff()
+                || crate::console_handoff::has_other_active_sessions()
+            {
                 match crate::console_handoff::handoff_current_session_to_console() {
                     Ok(switched) => {
                         did_console_handoff = switched;
@@ -6037,17 +6039,22 @@ fn register_host_session(device_id: &str, session_id: u64) -> Arc<std::sync::ato
 ///
 /// Every other live session of the same host device has its preemption flag set, so its control
 /// loop exits and releases its DXGI duplication objects without waiting for the silence timeout.
-fn claim_host_display_ownership(device_id: &str, session_id: u64) {
+const SUPERSEDED_HOST_SESSION_REASON: &str =
+    "superseded by a newer remote session: 该主机已由新的控制端登录接管，当前连接已自动断开";
+
+fn claim_host_display_ownership(device_id: &str, session_id: u64) -> usize {
     STREAM_OWNER
         .lock()
         .insert(device_id.to_string(), session_id);
+    let mut evicted = 0usize;
     if let Some(sessions) = ACTIVE_SESSIONS.lock().get(device_id) {
         for (other_id, flag) in sessions.iter() {
-            if *other_id != session_id {
-                flag.store(true, std::sync::atomic::Ordering::Release);
+            if *other_id != session_id && !flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                evicted += 1;
             }
         }
     }
+    evicted
 }
 
 /// RAII guard that removes a session from the active-session registries on drop.
@@ -7470,9 +7477,9 @@ async fn run_peer_session(
         device_id: host_device_id.clone(),
         session_id,
     };
-    // Ownership is claimed only after authentication so an unauthenticated peer cannot preempt
-    // a live session, wake monitors, or disconnect an active Windows RDP session.
-    let mut ownership_claimed = false;
+    // Ownership is claimed right after `Authenticate` passes pre-verification so older PrismaDesk
+    // sessions release their DXGI duplication handles and disconnect before the new capture engine
+    // initializes, while unauthenticated probes can never preempt a live session.
     let Some(verified_auth_event) = await_verified_authenticate_before_engine_init(
         &config,
         session_id,
@@ -7483,6 +7490,10 @@ async fn run_peer_session(
     else {
         return Ok(());
     };
+    let mut ownership_claimed = true;
+    if claim_host_display_ownership(&host_device_id, session_id) > 0 {
+        tokio::time::sleep(Duration::from_millis(220)).await;
+    }
 
     let mut replay_events = std::collections::VecDeque::<InboundMediaEvent>::new();
     replay_events.push_back(verified_auth_event);
@@ -7785,6 +7796,19 @@ async fn run_peer_session(
         let mut physical_poll_queued = false;
         loop {
             if preempted.load(std::sync::atomic::Ordering::Acquire) {
+                let _ = control_tx.send(EgressItem::Control(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason: SUPERSEDED_HOST_SESSION_REASON.to_string(),
+                    host_gpu_name: String::new(),
+                    topology: None,
+                }));
+                let outcome = flush_egress_pumping_inbound(
+                    &transport,
+                    &control_tx,
+                    EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE,
+                )
+                .await;
+                log_egress_flush_outcome(&outcome, "superseded session eviction flush");
                 info!(
                     session_id,
                     "superseded by a newer remote session; ending session"
@@ -7951,7 +7975,9 @@ async fn run_peer_session(
                         }
                         if !ownership_claimed && guard.is_authenticated() {
                             ownership_claimed = true;
-                            claim_host_display_ownership(&host_device_id, session_id);
+                            let _ = claim_host_display_ownership(&host_device_id, session_id);
+                            authenticated_now = true;
+                        } else if guard.is_authenticated() && banner_guard.is_none() {
                             authenticated_now = true;
                         }
                         // Only this control loop advances the video epoch. Audio has an independent
@@ -8025,6 +8051,19 @@ async fn run_peer_session(
                 }
                 ControlStep::Timeout => {
                     if preempted.load(std::sync::atomic::Ordering::Acquire) {
+                        let _ = control_tx.send(EgressItem::Control(ControlMessage::AuthResult {
+                            accepted: false,
+                            reason: SUPERSEDED_HOST_SESSION_REASON.to_string(),
+                            host_gpu_name: String::new(),
+                            topology: None,
+                        }));
+                        let outcome = flush_egress_pumping_inbound(
+                            &transport,
+                            &control_tx,
+                            EGRESS_FLUSH_TIMEOUT + EGRESS_FLUSH_GRACE,
+                        )
+                        .await;
+                        log_egress_flush_outcome(&outcome, "superseded session eviction flush");
                         info!(
                             session_id,
                             "superseded by a newer remote session; ending session"

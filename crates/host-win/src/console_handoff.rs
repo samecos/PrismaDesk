@@ -1,52 +1,178 @@
-//! On-demand, zero-daemon Windows console handoff helper (`PrismaDeskConsoleHandoff`).
+//! On-demand, zero-daemon Windows console handoff & session-scoped UIPI input helper
+//! (`PrismaDeskConsoleHandoff`, capability generation `v2`).
 //!
-//! When a user launches PrismaDesk inside a Windows Remote Desktop (RDP) session and enables
-//! incoming hosting, the network plane (signaling registration, LAN discovery beacon, and UDP
-//! direct/hole-punch listeners) runs directly inside the normal user process with zero background
-//! polling and zero interference with normal RDP usage, reconnects, or lock-screen privacy.
+//! This module solves two Windows kernel security boundaries **without** running any always-on
+//! background daemon, **without** polling WTS sessions during normal RDP usage, and **without**
+//! locking the user's `prismadesk-desktop.exe` binary:
 //!
-//! Physical GPU DXGI Desktop Duplication cannot run against the Microsoft Remote Display indirect
-//! adapter (`rdpidd`), and standard or elevated `Administrator` processes on Windows 10/11 cannot
-//! execute passwordless `tscon.exe <sid> /dest:console` (`Access is denied`, Win32 error 5) — only
-//! `NT AUTHORITY\SYSTEM` holds the kernel session-rerouting privilege without requiring the user's
-//! plaintext Windows password.
+//! 1. **Authenticated RDP-to-Physical-Console Handoff (`tscon`)**:
+//!    Physical GPU DXGI Desktop Duplication cannot capture the Microsoft Remote Display indirect
+//!    adapter (`rdpidd`), and Windows 10/11 blocks passwordless `tscon.exe <sid> /dest:console`
+//!    even for elevated `Administrators` (`Access is denied`, error 5) — only `NT AUTHORITY\SYSTEM`
+//!    can re-route an active or disconnected RDP session back to the physical GPU console without
+//!    the user's plaintext Windows password.
 //!
-//! Instead of running an always-on Session-0 daemon that constantly polls WTS sessions or locks the
-//! main application binary, this module registers a `SERVICE_DEMAND_START` (manual, never
-//! auto-started, `0` background processes when idle) one-shot SCM service backed by an isolated,
-//! ACL-locked binary copy under `%ProgramData%\PrismaDesk\handoff\prismadesk-console-handoff.exe`:
-//! - Its service DACL grants `Interactive Users` (`IU`) `SERVICE_QUERY_CONFIG |
-//!   SERVICE_QUERY_STATUS | SERVICE_START` (`(A;;CCLCRP;;;IU)`), allowing an unprivileged logged-in
-//!   host process to trigger it on demand **only after** an inbound PrismaDesk peer passes
-//!   `Authenticate` password and rate-limit verification.
-//! - When triggered, the one-shot `ServiceMain` runs in Session 0 as `LocalSystem`, verifies that
-//!   no *other* local user is currently logged into the physical console, runs
-//!   `%SystemRoot%\System32\tscon.exe <target_sid> /dest:console` to disconnect RDP and reattach
-//!   the active user desktop directly onto the physical GPU console, immediately reports
-//!   `SERVICE_STOPPED`, and exits within ~200 ms.
+//! 2. **Session-Scoped UIPI High-Integrity Input Bridge (`Taskmgr.exe` / Admin Windows / UAC)**:
+//!    When `prismadesk-desktop.exe` is launched normally (Medium Integrity), Windows User Interface
+//!    Privilege Isolation (UIPI) silently drops `SendInput` mouse and keyboard events whenever an
+//!    elevated window such as Task Manager (`Taskmgr.exe`), an Administrator terminal, `regedit`,
+//!    or an installer takes foreground focus, while DXGI Desktop Duplication continues refreshing
+//!    the screen normally.
+//!
+//! Architecture:
+//! - One `SERVICE_DEMAND_START` (manual, never auto-started at boot, `0` processes when idle) SCM
+//!   service `PrismaDeskConsoleHandoff` points to an isolated, ACL-locked binary copy at
+//!   `%ProgramData%\PrismaDesk\handoff\prismadesk-console-handoff.exe`.
+//! - Its service DACL grants `Interactive Users` (`IU`) `(A;;CCLCRP;;;IU)` (`QUERY_CONFIG |
+//!   QUERY_STATUS | SERVICE_START`).
+//! - For RDP handoff: triggered with `[ "<session_id>" ]` **only after** an inbound peer passes
+//!   `Authenticate`; runs `tscon.exe` in Session 0 and exits in ~200 ms.
+//! - For UIPI input injection: when a non-elevated host session starts injecting input on the
+//!   physical console, it creates an exclusive outbound named pipe
+//!   `\\.\pipe\PrismaDeskInput_<pid>_<128bit_nonce>` (`FILE_FLAG_FIRST_PIPE_INSTANCE |
+//!   PIPE_REJECT_REMOTE_CLIENTS`, `nMaxInstances = 1`) and triggers `PrismaDeskConsoleHandoff`
+//!   with `["input", "<sid>", "<pid>", "<nonce>"]`. The one-shot service validates the caller PID,
+//!   console session, and executable name, spawns `--session-input-helper-pid <pid>
+//!   --session-input-helper-nonce <nonce>` in that console session using `winlogon.exe`'s `SYSTEM`
+//!   token, and immediately stops the Session-0 service. The session helper verifies
+//!   `GetNamedPipeServerProcessId == pid` and watches the parent `SYNCHRONIZE` handle so the
+//!   moment the remote session disconnects (or the host app exits/crashes), the pipe closes and the
+//!   helper process terminates within 1 ms — returning the machine to `0` background processes.
 
 use std::time::Duration;
 
-/// SCM service name of the on-demand one-shot console handoff helper.
+/// SCM service name of the on-demand one-shot console handoff & UIPI input helper.
 pub const HANDOFF_SERVICE_NAME: &str = "PrismaDeskConsoleHandoff";
 
-/// SDDL ACE granting Interactive Users (`IU`) read/query status and on-demand start rights on the
-/// one-shot handoff service, without granting configuration-change (`DC`) or write-DAC (`WD`)
-/// permissions.
+/// Capability marker embedded in the service description so upgraded clients detect pre-v2
+/// `tscon`-only installations and prompt a one-click helper refresh.
+pub const HANDOFF_CAPABILITY_MARKER: &str = "[handoff-v2:tscon+uipi-input]";
+
+/// SDDL ACE granting Interactive Users (`IU`) read/query config, query status, and on-demand start
+/// rights on the one-shot handoff service, without granting configuration-change (`DC`) or
+/// write-DAC (`WD`) permissions.
 pub const INTERACTIVE_START_SERVICE_ACE: &str = "(A;;CCLCRP;;;IU)";
 
 /// Fallback complete service DACL SDDL used only if querying the OS default DACL fails.
 pub const FALLBACK_SERVICE_DACL_SDDL: &str = "D:(A;;CCLCSWRPWPDTLOCRRC;;;SY)(A;;CCDCLCSWRPWPDTLOCRSDRCWDWO;;;BA)(A;;CCLCSWRPLOCRRC;;;IU)(A;;CCLCSWLOCRRC;;;SU)";
 
 /// Directory DACL locking `%ProgramData%\PrismaDesk\handoff` strictly to `LocalSystem` and
-/// `Builtin Administrators` (`PROTECTED_DACL`, inheritance disabled) so unprivileged users can
-/// never replace or tamper with the helper executable.
+/// `Builtin Administrators` (`PROTECTED_DACL`, inheritance disabled).
 pub const HANDOFF_DIR_DACL_SDDL: &str = "D:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
 
 /// WTS session connect state: active interactive session (`WTSActive`).
 pub const WTS_STATE_ACTIVE: i32 = 0;
 /// WTS session connect state: disconnected interactive session (`WTSDisconnected`).
 pub const WTS_STATE_DISCONNECTED: i32 = 4;
+
+/// 2-byte frame magic prefix on the local UIPI input named pipe.
+pub const WIRE_INPUT_FRAME_MAGIC: [u8; 2] = *b"PI";
+/// Fixed byte width of one serialized [`WireInputRecord`].
+pub const WIRE_INPUT_RECORD_LEN: usize = 24;
+/// Maximum number of [`WireInputRecord`] items per pipe frame (`12 KiB` payload per chunk).
+pub const WIRE_INPUT_MAX_BATCH: usize = 512;
+
+/// Platform-neutral representation of one synthesized mouse or keyboard Win32 `INPUT` item sent
+/// across the local session-scoped UIPI input pipe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireInputKind {
+    /// Win32 `INPUT_MOUSE`.
+    Mouse = 0,
+    /// Win32 `INPUT_KEYBOARD`.
+    Keyboard = 1,
+}
+
+/// Fixed 24-byte wire record describing one atomic `SendInput` entry without relying on C union
+/// padding across compiler versions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireInputRecord {
+    /// Discriminant (`Mouse` or `Keyboard`).
+    pub kind: WireInputKind,
+    /// Virtual-key code (`KEYBDINPUT.wVk`), `0` for mouse or scancode/unicode-only key events.
+    pub w_vk: u16,
+    /// Hardware scancode or UTF-16 code unit (`KEYBDINPUT.wScan`), `0` for mouse events.
+    pub w_scan: u16,
+    /// Mouse X coordinate (`MOUSEINPUT.dx`), `0` for keyboard events.
+    pub dx: i32,
+    /// Mouse Y coordinate (`MOUSEINPUT.dy`), `0` for keyboard events.
+    pub dy: i32,
+    /// Win32 event flags (`MOUSEINPUT.dwFlags` or `KEYBDINPUT.dwFlags`).
+    pub dw_flags: u32,
+    /// Wheel delta or X-button selector (`MOUSEINPUT.mouseData`), `0` for keyboard events.
+    pub mouse_data: u32,
+}
+
+impl WireInputRecord {
+    /// Encodes this record into its canonical 24-byte little-endian layout.
+    pub fn to_bytes(self) -> [u8; WIRE_INPUT_RECORD_LEN] {
+        let mut buf = [0u8; WIRE_INPUT_RECORD_LEN];
+        buf[0] = self.kind as u8;
+        buf[2..4].copy_from_slice(&self.w_vk.to_le_bytes());
+        buf[4..6].copy_from_slice(&self.w_scan.to_le_bytes());
+        buf[8..12].copy_from_slice(&self.dx.to_le_bytes());
+        buf[12..16].copy_from_slice(&self.dy.to_le_bytes());
+        buf[16..20].copy_from_slice(&self.dw_flags.to_le_bytes());
+        buf[20..24].copy_from_slice(&self.mouse_data.to_le_bytes());
+        buf
+    }
+
+    /// Decodes one 24-byte record, returning `None` if `kind` is unknown.
+    pub fn from_bytes(buf: &[u8; WIRE_INPUT_RECORD_LEN]) -> Option<Self> {
+        let kind = match buf[0] {
+            0 => WireInputKind::Mouse,
+            1 => WireInputKind::Keyboard,
+            _ => return None,
+        };
+        Some(Self {
+            kind,
+            w_vk: u16::from_le_bytes([buf[2], buf[3]]),
+            w_scan: u16::from_le_bytes([buf[4], buf[5]]),
+            dx: i32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            dy: i32::from_le_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            dw_flags: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
+            mouse_data: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
+        })
+    }
+}
+
+/// Encodes `1..=WIRE_INPUT_MAX_BATCH` records into a single framed pipe packet.
+pub fn encode_wire_input_frame(records: &[WireInputRecord]) -> Option<Vec<u8>> {
+    if records.is_empty() || records.len() > WIRE_INPUT_MAX_BATCH {
+        return None;
+    }
+    let count = records.len() as u16;
+    let mut out = Vec::with_capacity(4 + records.len() * WIRE_INPUT_RECORD_LEN);
+    out.extend_from_slice(&WIRE_INPUT_FRAME_MAGIC);
+    out.extend_from_slice(&count.to_le_bytes());
+    for rec in records {
+        out.extend_from_slice(&rec.to_bytes());
+    }
+    Some(out)
+}
+
+/// Decodes a framed pipe packet header (`[b'P', b'I', count_lo, count_hi]`), returning the record
+/// count when valid (`1..=WIRE_INPUT_MAX_BATCH`).
+pub fn decode_wire_input_frame_header(header: &[u8; 4]) -> Option<usize> {
+    if header[0..2] != WIRE_INPUT_FRAME_MAGIC {
+        return None;
+    }
+    let count = u16::from_le_bytes([header[2], header[3]]) as usize;
+    (1..=WIRE_INPUT_MAX_BATCH).contains(&count).then_some(count)
+}
+
+/// Decodes `count` contiguous 24-byte records from `payload`.
+pub fn decode_wire_input_records(payload: &[u8], count: usize) -> Option<Vec<WireInputRecord>> {
+    if count == 0 || count > WIRE_INPUT_MAX_BATCH || payload.len() != count * WIRE_INPUT_RECORD_LEN
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(count);
+    for chunk in payload.chunks_exact(WIRE_INPUT_RECORD_LEN) {
+        let arr: &[u8; WIRE_INPUT_RECORD_LEN] = chunk.try_into().ok()?;
+        out.push(WireInputRecord::from_bytes(arr)?);
+    }
+    Some(out)
+}
 
 /// Snapshot of one WTS session considered for physical console reattachment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -91,9 +217,6 @@ impl std::fmt::Display for HandoffPolicyError {
 }
 
 /// Appends [`INTERACTIVE_START_SERVICE_ACE`] idempotently to a service DACL SDDL string.
-///
-/// If `base_dacl_sddl` does not begin with `"D:"`, returns [`FALLBACK_SERVICE_DACL_SDDL`]. If an
-/// `"S:"` SACL section is present, inserts the ACE at the end of the `"D:"` section before `"S:"`.
 pub fn append_interactive_start_ace_to_dacl_sddl(base_dacl_sddl: &str) -> String {
     let trimmed = base_dacl_sddl.trim();
     if trimmed.is_empty() || !trimmed[..2.min(trimmed.len())].eq_ignore_ascii_case("D:") {
@@ -117,8 +240,6 @@ pub fn append_interactive_start_ace_to_dacl_sddl(base_dacl_sddl: &str) -> String
 }
 
 /// Parses the optional numeric `session_id` argument passed to `ServiceMain` via `StartServiceW`.
-///
-/// Session `0` (services) and `0xFFFF_FFFF` (`INVALID_SESSION_ID`) are rejected.
 pub fn parse_requested_session_arg(arg: &str) -> Option<u32> {
     let trimmed = arg.trim();
     if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
@@ -128,26 +249,49 @@ pub fn parse_requested_session_arg(arg: &str) -> Option<u32> {
     (sid != 0 && sid != u32::MAX).then_some(sid)
 }
 
+/// Strictly validates the 32-character lowercase hex nonce used to name a single-use UIPI input
+/// named pipe (`128` bits of entropy; zero special characters, spaces or path separators).
+pub fn is_valid_pipe_nonce(nonce: &str) -> bool {
+    nonce.len() == 32
+        && nonce
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Parses and validates `["input", session_id, caller_pid, pipe_nonce]` arguments passed to
+/// `PrismaDeskConsoleHandoff`.
+pub fn parse_input_helper_service_args(
+    sid_arg: &str,
+    pid_arg: &str,
+    nonce_arg: &str,
+) -> Option<(u32, u32, String)> {
+    let sid = parse_requested_session_arg(sid_arg)?;
+    let pid_trimmed = pid_arg.trim();
+    if pid_trimmed.is_empty() || !pid_trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let pid = pid_trimmed.parse::<u32>().ok()?;
+    if pid == 0 {
+        return None;
+    }
+    let nonce = nonce_arg.trim();
+    if !is_valid_pipe_nonce(nonce) {
+        return None;
+    }
+    Some((sid, pid, nonce.to_string()))
+}
+
 /// Pure policy selector deciding which user session (if any) should be reattached to `/dest:console`.
 ///
-/// Rules:
-/// 1. Session `0` is never eligible.
-/// 2. If `requested_sid` already equals `console_sid` (and is not in an RDP protocol state), returns
-///    `Ok(None)` (already on physical console; no-op).
-/// 3. If the physical console already has a logged-in user whose name differs (case-insensitively)
-///    from the target session's user, returns [`HandoffPolicyError::ConsoleOccupiedByOtherUser`].
-/// 4. When `requested_sid` is provided, only that exact session in `candidates` (which must be
-///    `WTS_STATE_ACTIVE` or `WTS_STATE_DISCONNECTED` with a non-empty username) may be selected.
-/// 5. When `requested_sid` is `None`, prefers sessions running PrismaDesk and `WTS_STATE_ACTIVE`
-///    over `WTS_STATE_DISCONNECTED`.
+/// Exclusive takeover policy: once an operator authenticates via PrismaDesk, their target host
+/// session claims the physical GPU console (kicking off RDP and displacing any other session from
+/// the console), while all other active remote sessions on the machine are disconnected.
 pub fn select_handoff_target_session(
     requested_sid: Option<u32>,
     console_sid: Option<u32>,
-    console_user: Option<&str>,
+    _console_user: Option<&str>,
     candidates: &[SessionCandidate],
 ) -> Result<Option<u32>, HandoffPolicyError> {
-    let console_user_clean = console_user.map(str::trim).filter(|s| !s.is_empty());
-
     if let Some(req) = requested_sid {
         if req == 0 || req == u32::MAX {
             return Err(HandoffPolicyError::RequestedSessionIneligible(req));
@@ -164,22 +308,7 @@ pub fn select_handoff_target_session(
         }) else {
             return Err(HandoffPolicyError::RequestedSessionIneligible(req));
         };
-        if let Some(cu) = console_user_clean
-            && !cu.eq_ignore_ascii_case(matched.username.trim())
-        {
-            return Err(HandoffPolicyError::ConsoleOccupiedByOtherUser {
-                console_session_id: console_sid.unwrap_or(0),
-                console_user: cu.to_string(),
-            });
-        }
         return Ok(Some(matched.session_id));
-    }
-
-    if let Some(cu) = console_user_clean {
-        return Err(HandoffPolicyError::ConsoleOccupiedByOtherUser {
-            console_session_id: console_sid.unwrap_or(0),
-            console_user: cu.to_string(),
-        });
     }
 
     let mut eligible: Vec<&SessionCandidate> = candidates
@@ -203,9 +332,32 @@ pub fn select_handoff_target_session(
     Ok(eligible.first().map(|c| c.session_id))
 }
 
+/// Pure selector returning every *other* connected/active WTS session ID that must be disconnected
+/// (`WTSDisconnectSession`) once `keep_session_id` takes exclusive control.
+///
+/// Session `0` (Windows services) and `keep_session_id` itself are never disconnected; every other
+/// session in `WTS_STATE_ACTIVE` (`0`) or `WTSConnected` (`1`) is evicted.
+pub fn select_other_active_sessions_to_evict(
+    keep_session_id: u32,
+    all_sessions: &[(u32, i32)],
+) -> Vec<u32> {
+    const WTS_STATE_CONNECTED: i32 = 1;
+    all_sessions
+        .iter()
+        .filter_map(|&(sid, state)| {
+            (sid != 0
+                && sid != u32::MAX
+                && sid != keep_session_id
+                && (state == WTS_STATE_ACTIVE || state == WTS_STATE_CONNECTED))
+                .then_some(sid)
+        })
+        .collect()
+}
+
 #[cfg(windows)]
 mod win_impl {
     use super::*;
+    use sha2::{Digest, Sha256};
     use std::ffi::{OsStr, OsString, c_void};
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
@@ -213,17 +365,24 @@ mod win_impl {
     use std::path::{Path, PathBuf};
     use std::process::Command;
     use std::ptr;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::thread;
-    use std::time::Instant;
-    use tracing::{info, warn};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use tracing::{debug, info, warn};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT, INPUT_MOUSE, KEYBD_EVENT_FLAGS, MOUSE_EVENT_FLAGS,
+    };
 
     #[allow(non_camel_case_types)]
     type BOOL = i32;
     #[allow(non_camel_case_types)]
     type DWORD = u32;
     #[allow(non_camel_case_types)]
+    type WORD = u16;
+    #[allow(non_camel_case_types)]
     type LPVOID = *mut c_void;
+    #[allow(non_camel_case_types)]
+    type LPCVOID = *const c_void;
     #[allow(non_camel_case_types)]
     type HANDLE = *mut c_void;
     #[allow(non_camel_case_types)]
@@ -242,11 +401,12 @@ mod win_impl {
     type ServiceMainFn = Option<unsafe extern "system" fn(DWORD, *mut LPWSTR)>;
     type HandlerExFn = Option<unsafe extern "system" fn(DWORD, DWORD, LPVOID, LPVOID) -> DWORD>;
 
-    const HANDOFF_SERVICE_DISPLAY_NAME: &str = "PrismaDesk Console Handoff Helper";
-    const HANDOFF_SERVICE_DESCRIPTION: &str = "PrismaDesk on-demand one-shot RDP-to-physical-console handoff helper (zero background process when idle)";
+    const HANDOFF_SERVICE_DISPLAY_NAME: &str = "PrismaDesk Console & UIPI Input Helper";
+    const HANDOFF_SERVICE_DESCRIPTION: &str = "PrismaDesk on-demand one-shot RDP console handoff and session-scoped UIPI input helper (zero background process when idle) [handoff-v2:tscon+uipi-input]";
 
     const SC_MANAGER_CONNECT: DWORD = 0x0001;
     const SC_MANAGER_ALL_ACCESS: DWORD = 0x000F_003F;
+    const SERVICE_QUERY_CONFIG: DWORD = 0x0001;
     const SERVICE_QUERY_STATUS: DWORD = 0x0004;
     const SERVICE_START: DWORD = 0x0010;
     const SERVICE_STOP: DWORD = 0x0020;
@@ -264,8 +424,12 @@ mod win_impl {
     const SERVICE_CONTROL_INTERROGATE: DWORD = 0x0000_0004;
 
     const NO_ERROR: DWORD = 0;
+    const ERROR_BROKEN_PIPE: DWORD = 109;
     const ERROR_CALL_NOT_IMPLEMENTED: DWORD = 120;
     const ERROR_INSUFFICIENT_BUFFER: DWORD = 122;
+    const ERROR_PIPE_NOT_CONNECTED: DWORD = 233;
+    const ERROR_PIPE_CONNECTED: DWORD = 535;
+    const ERROR_IO_PENDING: DWORD = 997;
     const ERROR_SERVICE_ALREADY_RUNNING: DWORD = 1056;
     const ERROR_SERVICE_DOES_NOT_EXIST: DWORD = 1060;
     const ERROR_SERVICE_NOT_ACTIVE: DWORD = 1062;
@@ -276,8 +440,18 @@ mod win_impl {
     const SDDL_REVISION_1: DWORD = 1;
     const SE_FILE_OBJECT: u32 = 1;
 
+    const PROCESS_QUERY_INFORMATION: DWORD = 0x0400;
+    const PROCESS_QUERY_LIMITED_INFORMATION: DWORD = 0x1000;
+    const SYNCHRONIZE_RIGHT: DWORD = 0x0010_0000;
+
+    const TOKEN_ASSIGN_PRIMARY: DWORD = 0x0001;
+    const TOKEN_DUPLICATE: DWORD = 0x0002;
     const TOKEN_QUERY: DWORD = 0x0008;
+    const MAXIMUM_ALLOWED: DWORD = 0x0200_0000;
+    const SECURITY_IMPERSONATION: DWORD = 2;
+    const TOKEN_PRIMARY: DWORD = 1;
     const TOKEN_USER_CLASS: DWORD = 1;
+    const TOKEN_SESSION_ID: DWORD = 12;
     const TOKEN_ELEVATION_CLASS: DWORD = 20;
     const WIN_LOCAL_SYSTEM_SID: u32 = 22;
 
@@ -292,7 +466,23 @@ mod win_impl {
     const TH32CS_SNAPPROCESS: DWORD = 0x0000_0002;
     const MAX_PATH: usize = 260;
     const CREATE_NO_WINDOW: DWORD = 0x0800_0000;
+    const CREATE_UNICODE_ENVIRONMENT: DWORD = 0x0000_0400;
+    const STARTF_USESHOWWINDOW: DWORD = 0x0000_0001;
+    const SW_HIDE: WORD = 0;
     const SW_HIDE_I32: i32 = 0;
+
+    // Named pipe & I/O constants
+    const PIPE_ACCESS_OUTBOUND: DWORD = 0x0000_0002;
+    const FILE_FLAG_FIRST_PIPE_INSTANCE: DWORD = 0x0008_0000;
+    const FILE_FLAG_OVERLAPPED: DWORD = 0x4000_0000;
+    const PIPE_TYPE_BYTE: DWORD = 0x0000_0000;
+    const PIPE_READMODE_BYTE: DWORD = 0x0000_0000;
+    const PIPE_WAIT: DWORD = 0x0000_0000;
+    const PIPE_REJECT_REMOTE_CLIENTS: DWORD = 0x0000_0008;
+    const GENERIC_READ_RIGHT: DWORD = 0x8000_0000;
+    const OPEN_EXISTING: DWORD = 3;
+    const WAIT_OBJECT_0: DWORD = 0x0000_0000;
+    const INFINITE: DWORD = 0xFFFF_FFFF;
 
     #[repr(C)]
     struct SERVICE_TABLE_ENTRYW {
@@ -353,6 +543,45 @@ mod win_impl {
         sz_exe_file: [u16; MAX_PATH],
     }
 
+    #[repr(C)]
+    struct STARTUPINFOW {
+        cb: DWORD,
+        lp_reserved: LPWSTR,
+        lp_desktop: LPWSTR,
+        lp_title: LPWSTR,
+        dw_x: DWORD,
+        dw_y: DWORD,
+        dw_x_size: DWORD,
+        dw_y_size: DWORD,
+        dw_x_count_chars: DWORD,
+        dw_y_count_chars: DWORD,
+        dw_fill_attribute: DWORD,
+        dw_flags: DWORD,
+        w_show_window: WORD,
+        cb_reserved2: WORD,
+        lp_reserved2: *mut u8,
+        h_std_input: HANDLE,
+        h_std_output: HANDLE,
+        h_std_error: HANDLE,
+    }
+
+    #[repr(C)]
+    struct PROCESS_INFORMATION {
+        h_process: HANDLE,
+        h_thread: HANDLE,
+        dw_process_id: DWORD,
+        dw_thread_id: DWORD,
+    }
+
+    #[repr(C)]
+    struct OVERLAPPED {
+        internal: usize,
+        internal_high: usize,
+        offset: DWORD,
+        offset_high: DWORD,
+        h_event: HANDLE,
+    }
+
     #[link(name = "advapi32")]
     unsafe extern "system" {
         fn OpenSCManagerW(
@@ -397,6 +626,13 @@ mod win_impl {
             h_service: SC_HANDLE,
             dw_info_level: DWORD,
             lp_info: *const c_void,
+        ) -> BOOL;
+        fn QueryServiceConfig2W(
+            h_service: SC_HANDLE,
+            dw_info_level: DWORD,
+            lp_buffer: *mut u8,
+            cb_buf_size: DWORD,
+            pcb_bytes_needed: *mut DWORD,
         ) -> BOOL;
         fn StartServiceW(
             h_service: SC_HANDLE,
@@ -470,6 +706,14 @@ mod win_impl {
             desired_access: DWORD,
             token_handle: *mut HANDLE,
         ) -> BOOL;
+        fn DuplicateTokenEx(
+            h_existing_token: HANDLE,
+            dw_desired_access: DWORD,
+            lp_token_attributes: LPCVOID,
+            impersonation_level: DWORD,
+            token_type: DWORD,
+            ph_new_token: *mut HANDLE,
+        ) -> BOOL;
         fn GetTokenInformation(
             token_handle: HANDLE,
             token_information_class: DWORD,
@@ -477,7 +721,38 @@ mod win_impl {
             token_information_length: DWORD,
             return_length: *mut DWORD,
         ) -> BOOL;
+        fn SetTokenInformation(
+            token_handle: HANDLE,
+            token_information_class: DWORD,
+            token_information: LPCVOID,
+            token_information_length: DWORD,
+        ) -> BOOL;
         fn IsWellKnownSid(p_sid: LPVOID, well_known_sid_type: u32) -> BOOL;
+        fn CreateProcessAsUserW(
+            h_token: HANDLE,
+            lp_application_name: LPCWSTR,
+            lp_command_line: LPWSTR,
+            lp_process_attributes: LPCVOID,
+            lp_thread_attributes: LPCVOID,
+            b_inherit_handles: BOOL,
+            dw_creation_flags: DWORD,
+            lp_environment: LPVOID,
+            lp_current_directory: LPCWSTR,
+            lp_startup_info: *const STARTUPINFOW,
+            lp_process_information: *mut PROCESS_INFORMATION,
+        ) -> BOOL;
+        /// `RtlGenRandom` (`SystemFunction036`): OS CSPRNG available on every Windows release.
+        fn SystemFunction036(random_buffer: *mut u8, random_buffer_length: u32) -> u8;
+    }
+
+    #[link(name = "userenv")]
+    unsafe extern "system" {
+        fn CreateEnvironmentBlock(
+            lp_environment: *mut LPVOID,
+            h_token: HANDLE,
+            b_inherit: BOOL,
+        ) -> BOOL;
+        fn DestroyEnvironmentBlock(lp_environment: LPVOID) -> BOOL;
     }
 
     #[link(name = "wtsapi32")]
@@ -496,6 +771,7 @@ mod win_impl {
             pp_buffer: *mut LPVOID,
             p_bytes_returned: *mut DWORD,
         ) -> BOOL;
+        fn WTSDisconnectSession(h_server: HANDLE, session_id: DWORD, b_wait: BOOL) -> BOOL;
         fn WTSFreeMemory(p_memory: LPVOID);
     }
 
@@ -504,6 +780,18 @@ mod win_impl {
         fn GetLastError() -> DWORD;
         fn GetCurrentProcess() -> HANDLE;
         fn GetCurrentProcessId() -> DWORD;
+        fn GetCurrentThreadId() -> DWORD;
+        fn OpenProcess(
+            dw_desired_access: DWORD,
+            b_inherit_handle: BOOL,
+            dw_process_id: DWORD,
+        ) -> HANDLE;
+        fn QueryFullProcessImageNameW(
+            h_process: HANDLE,
+            dw_flags: DWORD,
+            lp_exe_name: LPWSTR,
+            lpdw_size: *mut DWORD,
+        ) -> BOOL;
         fn ProcessIdToSessionId(dw_process_id: DWORD, p_session_id: *mut DWORD) -> BOOL;
         fn WTSGetActiveConsoleSessionId() -> DWORD;
         fn CloseHandle(h_object: HANDLE) -> BOOL;
@@ -512,6 +800,59 @@ mod win_impl {
         fn CreateToolhelp32Snapshot(dw_flags: DWORD, th32_process_id: DWORD) -> HANDLE;
         fn Process32FirstW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
         fn Process32NextW(h_snapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> BOOL;
+
+        fn CreateNamedPipeW(
+            lp_name: LPCWSTR,
+            dw_open_mode: DWORD,
+            dw_pipe_mode: DWORD,
+            n_max_instances: DWORD,
+            n_out_buffer_size: DWORD,
+            n_in_buffer_size: DWORD,
+            n_default_time_out: DWORD,
+            lp_security_attributes: LPCVOID,
+        ) -> HANDLE;
+        fn ConnectNamedPipe(h_named_pipe: HANDLE, lp_overlapped: *mut OVERLAPPED) -> BOOL;
+        fn DisconnectNamedPipe(h_named_pipe: HANDLE) -> BOOL;
+        fn GetNamedPipeServerProcessId(pipe: HANDLE, server_process_id: *mut DWORD) -> BOOL;
+        fn GetNamedPipeClientProcessId(pipe: HANDLE, client_process_id: *mut DWORD) -> BOOL;
+        fn CreateFileW(
+            lp_file_name: LPCWSTR,
+            dw_desired_access: DWORD,
+            dw_share_mode: DWORD,
+            lp_security_attributes: LPCVOID,
+            dw_creation_disposition: DWORD,
+            dw_flags_and_attributes: DWORD,
+            h_template_file: HANDLE,
+        ) -> HANDLE;
+        fn ReadFile(
+            h_file: HANDLE,
+            lp_buffer: *mut u8,
+            n_number_of_bytes_to_read: DWORD,
+            lp_number_of_bytes_read: *mut DWORD,
+            lp_overlapped: *mut OVERLAPPED,
+        ) -> BOOL;
+        fn WriteFile(
+            h_file: HANDLE,
+            lp_buffer: *const u8,
+            n_number_of_bytes_to_write: DWORD,
+            lp_number_of_bytes_written: *mut DWORD,
+            lp_overlapped: *mut OVERLAPPED,
+        ) -> BOOL;
+        fn CreateEventW(
+            lp_event_attributes: LPCVOID,
+            b_manual_reset: BOOL,
+            b_initial_state: BOOL,
+            lp_name: LPCWSTR,
+        ) -> HANDLE;
+        fn ResetEvent(h_event: HANDLE) -> BOOL;
+        fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: DWORD) -> DWORD;
+        fn GetOverlappedResult(
+            h_file: HANDLE,
+            lp_overlapped: *const OVERLAPPED,
+            lp_number_of_bytes_transferred: *mut DWORD,
+            b_wait: BOOL,
+        ) -> BOOL;
+        fn CancelIo(h_file: HANDLE) -> BOOL;
     }
 
     #[link(name = "shell32")]
@@ -565,6 +906,17 @@ mod win_impl {
             if !self.0.is_null() {
                 unsafe {
                     LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    struct EnvBlockGuard(LPVOID);
+    impl Drop for EnvBlockGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    DestroyEnvironmentBlock(self.0);
                 }
             }
         }
@@ -742,10 +1094,6 @@ mod win_impl {
 
     /// Returns whether the calling interactive host process needs to hand its session back to the
     /// physical GPU console before DXGI Desktop Duplication can initialize.
-    ///
-    /// Covers both an actively connected RDP session (`WTS_PROTOCOL_RDP` / `SM_REMOTESESSION`) and
-    /// a session that the user just disconnected from RDP (`my_sid != active_console_sid`).
-    /// Session 0 (non-interactive services) always returns `false`.
     pub fn needs_console_handoff() -> bool {
         let Some(my_sid) = current_process_session_id() else {
             return false;
@@ -765,6 +1113,67 @@ mod win_impl {
         }
     }
 
+    /// Returns whether any *other* active/connected WTS session (for example another concurrent
+    /// RDP connection) exists on this machine besides Session 0 and the calling process's session.
+    pub fn has_other_active_sessions() -> bool {
+        let Some(my_sid) = current_process_session_id() else {
+            return false;
+        };
+        if my_sid == 0 {
+            return false;
+        }
+        unsafe {
+            let mut info_ptr: *mut WTS_SESSION_INFOW = ptr::null_mut();
+            let mut count: DWORD = 0;
+            if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info_ptr, &mut count)
+                == 0
+                || info_ptr.is_null()
+            {
+                return false;
+            }
+            let _guard = WtsMemGuard(info_ptr.cast());
+            let raw: Vec<(u32, i32)> = std::slice::from_raw_parts(info_ptr, count as usize)
+                .iter()
+                .map(|s| (s.session_id, s.state))
+                .collect();
+            !select_other_active_sessions_to_evict(my_sid, &raw).is_empty()
+        }
+    }
+
+    fn disconnect_other_active_sessions(keep_sid: u32) {
+        unsafe {
+            let mut info_ptr: *mut WTS_SESSION_INFOW = ptr::null_mut();
+            let mut count: DWORD = 0;
+            if WTSEnumerateSessionsW(WTS_CURRENT_SERVER_HANDLE, 0, 1, &mut info_ptr, &mut count)
+                == 0
+                || info_ptr.is_null()
+            {
+                return;
+            }
+            let _guard = WtsMemGuard(info_ptr.cast());
+            let raw: Vec<(u32, i32)> = std::slice::from_raw_parts(info_ptr, count as usize)
+                .iter()
+                .map(|s| (s.session_id, s.state))
+                .collect();
+            for evict_sid in select_other_active_sessions_to_evict(keep_sid, &raw) {
+                if WTSDisconnectSession(WTS_CURRENT_SERVER_HANDLE, evict_sid, 0) != 0 {
+                    info!(
+                        keep_sid,
+                        evicted_sid = evict_sid,
+                        "evicted other active remote/WTS session for exclusive PrismaDesk takeover"
+                    );
+                } else {
+                    debug!(
+                        keep_sid,
+                        evicted_sid = evict_sid,
+                        err = GetLastError(),
+                        "WTSDisconnectSession skipped or failed for other session"
+                    );
+                }
+            }
+        }
+    }
+
     /// Returns whether `session_id` is currently attached directly to the physical GPU console.
     pub fn is_session_on_physical_console(session_id: u32) -> bool {
         session_id != 0
@@ -772,9 +1181,43 @@ mod win_impl {
             && wts_client_protocol_type(session_id) == Some(WTS_PROTOCOL_CONSOLE)
     }
 
+    unsafe fn query_service_description(svc: SC_HANDLE) -> Option<String> {
+        let mut needed: DWORD = 0;
+        let _ = unsafe {
+            QueryServiceConfig2W(
+                svc,
+                SERVICE_CONFIG_DESCRIPTION,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if needed == 0 {
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        if unsafe {
+            QueryServiceConfig2W(
+                svc,
+                SERVICE_CONFIG_DESCRIPTION,
+                buf.as_mut_ptr(),
+                needed,
+                &mut needed,
+            )
+        } == 0
+        {
+            return None;
+        }
+        let desc = unsafe { &*(buf.as_ptr() as *const SERVICE_DESCRIPTIONW) };
+        if desc.lp_description.is_null() {
+            return None;
+        }
+        Some(unsafe { wide_ptr_to_string(desc.lp_description) })
+    }
+
     /// Fast, non-elevated check (`< 0.2 ms`, zero subprocesses) verifying that either this process
-    /// already runs as `LocalSystem` or the on-demand `PrismaDeskConsoleHandoff` service is
-    /// installed and grants `SERVICE_START` to the current user token.
+    /// already runs as `LocalSystem` or the `v2` on-demand `PrismaDeskConsoleHandoff` helper (with
+    /// both `tscon` handoff and UIPI elevated input support) is installed and startable.
     pub fn is_handoff_ready() -> bool {
         if is_current_process_system() {
             return true;
@@ -786,12 +1229,44 @@ mod win_impl {
             }
             let _scm_guard = ScHandleGuard(scm);
             let name_w = to_wide(HANDOFF_SERVICE_NAME);
-            let svc = OpenServiceW(scm, name_w.as_ptr(), SERVICE_START | SERVICE_QUERY_STATUS);
+            let svc = OpenServiceW(
+                scm,
+                name_w.as_ptr(),
+                SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+            );
             if svc.is_null() {
                 return false;
             }
             let _svc_guard = ScHandleGuard(svc);
-            true
+            query_service_description(svc)
+                .is_some_and(|desc| desc.contains(HANDOFF_CAPABILITY_MARKER))
+        }
+    }
+
+    /// Returns `true` when an older `v1` (`tscon`-only) `PrismaDeskConsoleHandoff` helper is
+    /// installed and needs a one-click refresh to unlock Task Manager / UIPI input control.
+    pub fn is_legacy_handoff_installed() -> bool {
+        if is_current_process_system() {
+            return false;
+        }
+        unsafe {
+            let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
+            if scm.is_null() {
+                return false;
+            }
+            let _scm_guard = ScHandleGuard(scm);
+            let name_w = to_wide(HANDOFF_SERVICE_NAME);
+            let svc = OpenServiceW(
+                scm,
+                name_w.as_ptr(),
+                SERVICE_START | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG,
+            );
+            if svc.is_null() {
+                return false;
+            }
+            let _svc_guard = ScHandleGuard(svc);
+            !query_service_description(svc)
+                .is_some_and(|desc| desc.contains(HANDOFF_CAPABILITY_MARKER))
         }
     }
 
@@ -963,6 +1438,49 @@ mod win_impl {
         }
     }
 
+    /// Terminates any active `--session-input-helper-pid` child processes before updating or
+    /// uninstalling `prismadesk-console-handoff.exe` so the file copy never hits a sharing lock.
+    fn terminate_existing_handoff_helpers() {
+        unsafe {
+            let self_pid = GetCurrentProcessId();
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return;
+            }
+            let _guard = HandleGuard(snap);
+            let mut pe: PROCESSENTRY32W = zeroed();
+            pe.dw_size = size_of::<PROCESSENTRY32W>() as DWORD;
+            if Process32FirstW(snap, &mut pe) == 0 {
+                return;
+            }
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn TerminateProcess(h_process: HANDLE, u_exit_code: u32) -> BOOL;
+            }
+            loop {
+                let len = pe
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.sz_exe_file.len());
+                let exe = OsString::from_wide(&pe.sz_exe_file[..len])
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                if exe == "prismadesk-console-handoff.exe" && pe.th32_process_id != self_pid {
+                    let proc = OpenProcess(0x0001 | SYNCHRONIZE_RIGHT, 0, pe.th32_process_id);
+                    if !proc.is_null() {
+                        let _p_guard = HandleGuard(proc);
+                        let _ = TerminateProcess(proc, 0);
+                        let _ = WaitForSingleObject(proc, 1_500);
+                    }
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
     fn elevate_self(params: &str) -> Result<(), String> {
         let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
         let verb_w = to_wide("runas");
@@ -987,13 +1505,7 @@ mod win_impl {
         Ok(())
     }
 
-    /// Installs or updates the zero-daemon on-demand `PrismaDeskConsoleHandoff` helper.
-    ///
-    /// Copies the current executable into the ACL-locked
-    /// `%ProgramData%\PrismaDesk\handoff\prismadesk-console-handoff.exe` path (so the caller's
-    /// working binary is never locked), registers `PrismaDeskConsoleHandoff` as
-    /// `SERVICE_DEMAND_START` (never auto-started at boot, `0` background processes when idle),
-    /// and grants `Interactive Users` (`IU`) permission to trigger it on demand.
+    /// Installs or upgrades the zero-daemon on-demand `PrismaDeskConsoleHandoff` (`v2`) helper.
     pub fn install_handoff_helper(elevate_flag: &str) -> Result<(), String> {
         if !is_elevated() {
             elevate_self(elevate_flag)?;
@@ -1005,7 +1517,7 @@ mod win_impl {
                 thread::sleep(Duration::from_millis(200));
             }
             return Err(format!(
-                "等待按需控制台切换助手 ({HANDOFF_SERVICE_NAME}) 授权生效超时"
+                "等待按需控制台与高权限输入助手 ({HANDOFF_SERVICE_NAME}) 授权生效超时"
             ));
         }
 
@@ -1034,6 +1546,7 @@ mod win_impl {
                 stop_service_if_running(existing, Duration::from_secs(3));
                 CloseServiceHandle(existing);
             }
+            terminate_existing_handoff_helpers();
 
             if current_exe != target_exe {
                 std::fs::copy(&current_exe, &target_exe).map_err(|e| {
@@ -1128,7 +1641,7 @@ mod win_impl {
             elevate_self(elevate_flag)?;
             let deadline = Instant::now() + Duration::from_secs(15);
             while Instant::now() < deadline {
-                if !is_handoff_ready() {
+                if !is_handoff_ready() && !is_legacy_handoff_installed() {
                     return Ok(());
                 }
                 thread::sleep(Duration::from_millis(200));
@@ -1136,6 +1649,7 @@ mod win_impl {
             return Err(format!("等待移除 {HANDOFF_SERVICE_NAME} 超时"));
         }
 
+        terminate_existing_handoff_helpers();
         unsafe {
             let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
             if scm.is_null() {
@@ -1271,6 +1785,7 @@ mod win_impl {
         if let Some(req) = requested_sid
             && is_session_on_physical_console(req)
         {
+            disconnect_other_active_sessions(req);
             return Ok(());
         }
         let console_user = console_sid.and_then(wts_session_username);
@@ -1281,73 +1796,24 @@ mod win_impl {
             console_user.as_deref(),
             &candidates,
         ) {
-            Ok(Some(target_sid)) => execute_tscon_to_console(target_sid),
-            Ok(None) => Ok(()),
+            Ok(Some(target_sid)) => {
+                execute_tscon_to_console(target_sid)?;
+                disconnect_other_active_sessions(target_sid);
+                Ok(())
+            }
+            Ok(None) => {
+                if let Some(keep) = requested_sid.or(console_sid) {
+                    disconnect_other_active_sessions(keep);
+                }
+                Ok(())
+            }
             Err(policy_err) => Err(policy_err.to_string()),
         }
     }
 
-    /// Triggers an immediate handoff of the current interactive user session from RDP (or
-    /// `WTSDisconnected`) back to the physical GPU console and waits up to 3.5 seconds for the WTS
-    /// protocol stack to report `WTS_PROTOCOL_CONSOLE` (`0`).
-    pub fn handoff_current_session_to_console() -> Result<bool, String> {
-        if !needs_console_handoff() {
-            return Ok(false);
-        }
-        let my_sid = current_process_session_id()
-            .ok_or_else(|| "无法查询当前进程的 Windows 会话 ID".to_string())?;
-        if my_sid == 0 {
-            return Ok(false);
-        }
-
-        // Pre-validate local console occupancy before invoking the service so multi-user conflicts
-        // report a clear deterministic message immediately.
-        let console_sid = active_console_session_id();
-        if let Some(csid) = console_sid
-            && csid != my_sid
-            && let Some(console_user) = wts_session_username(csid)
-        {
-            let my_user = wts_session_username(my_sid).unwrap_or_default();
-            if !console_user.eq_ignore_ascii_case(my_user.trim()) {
-                return Err(HandoffPolicyError::ConsoleOccupiedByOtherUser {
-                    console_session_id: csid,
-                    console_user,
-                }
-                .to_string());
-            }
-        }
-
-        if is_current_process_system() {
-            execute_tscon_to_console(my_sid)?;
-        } else {
-            trigger_oneshot_handoff_service(my_sid)?;
-        }
-
-        // Wait for LSM / Win32k to finish detaching `rdpidd` and binding `my_sid` onto the
-        // physical console before DXGI output enumeration runs.
-        let settle_deadline = Instant::now() + Duration::from_millis(3_500);
-        while Instant::now() < settle_deadline {
-            if is_session_on_physical_console(my_sid) {
-                // Brief extra cushion so WDDM / DWM output arrival settles cleanly.
-                thread::sleep(Duration::from_millis(150));
-                return Ok(true);
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-
-        if active_console_session_id() == Some(my_sid)
-            && !crate::capture_dxgi_wgc::is_remote_desktop_session()
-        {
-            return Ok(true);
-        }
-
-        Err(
-            "当前处于 Windows 远程桌面 (RDP) 会话，控制台切换命令已触发但物理显卡控制台未在超时内完成接管"
-                .to_string(),
-        )
-    }
-
-    fn trigger_oneshot_handoff_service(my_sid: u32) -> Result<(), String> {
+    /// Starts the one-shot `PrismaDeskConsoleHandoff` service with `args`, waiting first if a
+    /// previous ~200 ms invocation is still transitioning back to `SERVICE_STOPPED`.
+    fn invoke_oneshot_service_with_args(args: &[&str], timeout: Duration) -> Result<(), String> {
         unsafe {
             let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
             if scm.is_null() {
@@ -1366,11 +1832,42 @@ mod win_impl {
             }
             let _svc_guard = ScHandleGuard(svc);
 
-            let sid_arg = to_wide(&my_sid.to_string());
-            let args = [sid_arg.as_ptr()];
-            if StartServiceW(svc, 1, args.as_ptr()) == 0 {
+            let deadline = Instant::now() + timeout;
+            // Ensure any just-completed one-shot run has settled into `SERVICE_STOPPED` so the
+            // new argument vector is guaranteed to be delivered to a fresh `ServiceMain`.
+            while Instant::now() < deadline {
+                let mut st: SERVICE_STATUS = zeroed();
+                if QueryServiceStatus(svc, &mut st) == 0 || st.dw_current_state == SERVICE_STOPPED {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+
+            let wide_args: Vec<Vec<u16>> = args.iter().map(|s| to_wide(s)).collect();
+            let arg_ptrs: Vec<LPCWSTR> = wide_args.iter().map(|w| w.as_ptr()).collect();
+
+            if StartServiceW(svc, arg_ptrs.len() as DWORD, arg_ptrs.as_ptr()) == 0 {
                 let err = GetLastError();
-                if err != ERROR_SERVICE_ALREADY_RUNNING {
+                if err == ERROR_SERVICE_ALREADY_RUNNING {
+                    while Instant::now() < deadline {
+                        let mut st: SERVICE_STATUS = zeroed();
+                        if QueryServiceStatus(svc, &mut st) == 0
+                            || st.dw_current_state == SERVICE_STOPPED
+                        {
+                            break;
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                    }
+                    if StartServiceW(svc, arg_ptrs.len() as DWORD, arg_ptrs.as_ptr()) == 0 {
+                        let retry_err = GetLastError();
+                        if retry_err != ERROR_SERVICE_ALREADY_RUNNING {
+                            return Err(format!(
+                                "{} (StartServiceW retry error {retry_err})",
+                                crate::capture_dxgi_wgc::RDP_SESSION_GUIDANCE
+                            ));
+                        }
+                    }
+                } else {
                     return Err(format!(
                         "{} (StartServiceW error {err})",
                         crate::capture_dxgi_wgc::RDP_SESSION_GUIDANCE
@@ -1378,8 +1875,7 @@ mod win_impl {
                 }
             }
 
-            let wait_deadline = Instant::now() + Duration::from_secs(3);
-            while Instant::now() < wait_deadline {
+            while Instant::now() < deadline {
                 let mut status: SERVICE_STATUS = zeroed();
                 if QueryServiceStatus(svc, &mut status) == 0 {
                     break;
@@ -1393,10 +1889,674 @@ mod win_impl {
                     }
                     break;
                 }
-                thread::sleep(Duration::from_millis(40));
+                thread::sleep(Duration::from_millis(30));
             }
             Ok(())
         }
+    }
+
+    /// Ensures exclusive physical-console ownership for the calling host session upon PrismaDesk
+    /// authentication:
+    /// 1. If this session is in RDP (or `WTSDisconnected`), hands it back to the physical GPU
+    ///    console via `tscon.exe <my_sid> /dest:console` (kicking off the RDP viewer) and waits
+    ///    up to 3.5 seconds for `WTS_PROTOCOL_CONSOLE` (`0`).
+    /// 2. Disconnects every *other* active remote/WTS session on the machine (`WTSDisconnectSession`)
+    ///    so no secondary RDP viewer remains connected.
+    pub fn handoff_current_session_to_console() -> Result<bool, String> {
+        let need_handoff = needs_console_handoff();
+        let other_active = has_other_active_sessions();
+        if !need_handoff && !other_active {
+            return Ok(false);
+        }
+        let my_sid = current_process_session_id()
+            .ok_or_else(|| "无法查询当前进程的 Windows 会话 ID".to_string())?;
+        if my_sid == 0 {
+            return Ok(false);
+        }
+
+        if is_current_process_system() {
+            if need_handoff {
+                execute_tscon_to_console(my_sid)?;
+            }
+            disconnect_other_active_sessions(my_sid);
+        } else if need_handoff {
+            let sid_str = my_sid.to_string();
+            invoke_oneshot_service_with_args(&[&sid_str], Duration::from_secs(3))?;
+        } else if other_active && is_handoff_ready() {
+            // Best-effort eviction of secondary remote sessions when we are already on console.
+            let sid_str = my_sid.to_string();
+            let _ = invoke_oneshot_service_with_args(&[&sid_str], Duration::from_secs(2));
+        } else {
+            return Ok(false);
+        }
+
+        if !need_handoff {
+            return Ok(false);
+        }
+
+        let settle_deadline = Instant::now() + Duration::from_millis(3_500);
+        while Instant::now() < settle_deadline {
+            if is_session_on_physical_console(my_sid) {
+                thread::sleep(Duration::from_millis(150));
+                return Ok(true);
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        if active_console_session_id() == Some(my_sid)
+            && !crate::capture_dxgi_wgc::is_remote_desktop_session()
+        {
+            return Ok(true);
+        }
+
+        Err(
+            "当前处于 Windows 远程桌面 (RDP) 会话，控制台切换命令已触发但物理显卡控制台未在超时内完成接管"
+                .to_string(),
+        )
+    }
+
+    // -----------------------------------------------------------------------
+    // Session-Scoped UIPI Input Bridge (`ElevatedInputBridge` & helper worker)
+    // -----------------------------------------------------------------------
+
+    static PIPE_NONCE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn generate_pipe_nonce_hex() -> String {
+        let mut raw = [0u8; 16];
+        let csprng_ok = unsafe { SystemFunction036(raw.as_mut_ptr(), raw.len() as u32) != 0 };
+        let mut hasher = Sha256::new();
+        hasher.update(raw);
+        hasher.update(unsafe { GetCurrentProcessId() }.to_le_bytes());
+        hasher.update(unsafe { GetCurrentThreadId() }.to_le_bytes());
+        hasher.update(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .to_le_bytes(),
+        );
+        hasher.update(PIPE_NONCE_SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+        let digest = hasher.finalize();
+        let bytes = if csprng_ok {
+            let mut mixed = [0u8; 16];
+            for i in 0..16 {
+                mixed[i] = raw[i] ^ digest[i];
+            }
+            mixed
+        } else {
+            let mut fallback = [0u8; 16];
+            fallback.copy_from_slice(&digest[..16]);
+            fallback
+        };
+        let mut out = String::with_capacity(32);
+        for b in bytes {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        out
+    }
+
+    fn build_input_pipe_name(caller_pid: u32, nonce: &str) -> String {
+        format!(r"\\.\pipe\PrismaDeskInput_{caller_pid}_{nonce}")
+    }
+
+    fn win32_input_to_wire(inp: &INPUT) -> WireInputRecord {
+        unsafe {
+            if inp.r#type == INPUT_MOUSE {
+                WireInputRecord {
+                    kind: WireInputKind::Mouse,
+                    w_vk: 0,
+                    w_scan: 0,
+                    dx: inp.Anonymous.mi.dx,
+                    dy: inp.Anonymous.mi.dy,
+                    dw_flags: inp.Anonymous.mi.dwFlags.0,
+                    mouse_data: inp.Anonymous.mi.mouseData,
+                }
+            } else {
+                WireInputRecord {
+                    kind: WireInputKind::Keyboard,
+                    w_vk: inp.Anonymous.ki.wVk.0,
+                    w_scan: inp.Anonymous.ki.wScan,
+                    dx: 0,
+                    dy: 0,
+                    dw_flags: inp.Anonymous.ki.dwFlags.0,
+                    mouse_data: 0,
+                }
+            }
+        }
+    }
+
+    fn wire_to_win32_input(rec: WireInputRecord) -> INPUT {
+        match rec.kind {
+            WireInputKind::Mouse => crate::input_power::windows_input::make_mouse_input(
+                rec.dx,
+                rec.dy,
+                rec.mouse_data,
+                MOUSE_EVENT_FLAGS(rec.dw_flags),
+            ),
+            WireInputKind::Keyboard => crate::input_power::windows_input::make_keybd_input(
+                rec.w_vk,
+                rec.w_scan,
+                KEYBD_EVENT_FLAGS(rec.dw_flags),
+            ),
+        }
+    }
+
+    /// Outbound named-pipe bridge owned by a single remote-control session's `Win32InputInjector`.
+    ///
+    /// Dropping this struct disconnects and closes the pipe handle, which immediately terminates
+    /// the companion `--session-input-helper` child process (`0` lingering background processes).
+    pub struct ElevatedInputBridge {
+        pipe: HandleGuard,
+        event: HandleGuard,
+    }
+
+    // SAFETY: `ElevatedInputBridge` owns exclusive Win32 kernel handles (`pipe` and `event`) and
+    // is only accessed under the mutex serializing `Win32InputInjector`.
+    unsafe impl Send for ElevatedInputBridge {}
+
+    impl Drop for ElevatedInputBridge {
+        fn drop(&mut self) {
+            if !self.pipe.0.is_null() && self.pipe.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    let _ = DisconnectNamedPipe(self.pipe.0);
+                }
+            }
+        }
+    }
+
+    impl ElevatedInputBridge {
+        /// Establishes a session-scoped `SYSTEM` input helper connected to a fresh single-instance
+        /// local named pipe.
+        pub fn connect() -> Result<Self, String> {
+            let my_sid = current_process_session_id()
+                .ok_or_else(|| "cannot resolve current session ID".to_string())?;
+            if my_sid == 0 {
+                return Err("session 0 does not use interactive input bridge".into());
+            }
+            let my_pid = unsafe { GetCurrentProcessId() };
+            let nonce = generate_pipe_nonce_hex();
+            let pipe_name = build_input_pipe_name(my_pid, &nonce);
+            let pipe_name_w = to_wide(&pipe_name);
+
+            unsafe {
+                let raw_pipe = CreateNamedPipeW(
+                    pipe_name_w.as_ptr(),
+                    PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                    PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                    1,
+                    65_536,
+                    0,
+                    250,
+                    ptr::null(),
+                );
+                if raw_pipe.is_null() || raw_pipe == INVALID_HANDLE_VALUE {
+                    return Err(format!(
+                        "CreateNamedPipeW failed (Win32 error {})",
+                        GetLastError()
+                    ));
+                }
+                let pipe = HandleGuard(raw_pipe);
+
+                let raw_event = CreateEventW(ptr::null(), 1, 0, ptr::null());
+                if raw_event.is_null() {
+                    return Err(format!(
+                        "CreateEventW failed (Win32 error {})",
+                        GetLastError()
+                    ));
+                }
+                let event = HandleGuard(raw_event);
+
+                let mut ov: OVERLAPPED = zeroed();
+                ov.h_event = event.0;
+                let connected_immediately = if ConnectNamedPipe(pipe.0, &mut ov) != 0 {
+                    true
+                } else {
+                    match GetLastError() {
+                        ERROR_PIPE_CONNECTED => true,
+                        ERROR_IO_PENDING => false,
+                        err => {
+                            return Err(format!("ConnectNamedPipe failed (Win32 error {err})"));
+                        }
+                    }
+                };
+
+                let sid_str = my_sid.to_string();
+                let pid_str = my_pid.to_string();
+                if let Err(err) = invoke_oneshot_service_with_args(
+                    &["input", &sid_str, &pid_str, &nonce],
+                    Duration::from_millis(2_500),
+                ) {
+                    let _ = CancelIo(pipe.0);
+                    return Err(err);
+                }
+
+                if !connected_immediately {
+                    let wait_rc = WaitForSingleObject(event.0, 2_000);
+                    if wait_rc != WAIT_OBJECT_0 {
+                        let _ = CancelIo(pipe.0);
+                        return Err(
+                            "timed out waiting for session UIPI input helper to connect".into()
+                        );
+                    }
+                    let mut transferred: DWORD = 0;
+                    if GetOverlappedResult(pipe.0, &ov, &mut transferred, 0) == 0 {
+                        let err = GetLastError();
+                        let _ = CancelIo(pipe.0);
+                        return Err(format!(
+                            "ConnectNamedPipe overlapped failed (Win32 error {err})"
+                        ));
+                    }
+                }
+
+                let mut helper_pid: DWORD = 0;
+                let _ = GetNamedPipeClientProcessId(pipe.0, &mut helper_pid);
+                info!(
+                    session_id = my_sid,
+                    helper_pid,
+                    "connected session-scoped UIPI elevated input bridge (Task Manager & admin windows unlocked)"
+                );
+
+                Ok(Self { pipe, event })
+            }
+        }
+
+        /// Sends a slice of Win32 `INPUT` structs across the pipe in bounded atomic chunks.
+        pub fn send_inputs(&mut self, inputs: &[INPUT]) -> Result<(), String> {
+            if inputs.is_empty() {
+                return Ok(());
+            }
+            for chunk in inputs.chunks(WIRE_INPUT_MAX_BATCH) {
+                let records: Vec<WireInputRecord> = chunk.iter().map(win32_input_to_wire).collect();
+                let frame = encode_wire_input_frame(&records)
+                    .ok_or_else(|| "failed to encode wire input frame".to_string())?;
+                self.write_all_bounded(&frame)?;
+            }
+            Ok(())
+        }
+
+        fn write_all_bounded(&mut self, mut data: &[u8]) -> Result<(), String> {
+            unsafe {
+                while !data.is_empty() {
+                    let _ = ResetEvent(self.event.0);
+                    let mut ov: OVERLAPPED = zeroed();
+                    ov.h_event = self.event.0;
+                    let mut written: DWORD = 0;
+                    let ok = WriteFile(
+                        self.pipe.0,
+                        data.as_ptr(),
+                        data.len() as DWORD,
+                        &mut written,
+                        &mut ov,
+                    );
+                    if ok == 0 {
+                        let err = GetLastError();
+                        if err != ERROR_IO_PENDING {
+                            return Err(format!("UIPI input pipe WriteFile error {err}"));
+                        }
+                        if WaitForSingleObject(self.event.0, 250) != WAIT_OBJECT_0 {
+                            let _ = CancelIo(self.pipe.0);
+                            return Err("UIPI input pipe write timed out".into());
+                        }
+                        if GetOverlappedResult(self.pipe.0, &ov, &mut written, 0) == 0 {
+                            return Err(format!(
+                                "UIPI input pipe GetOverlappedResult error {}",
+                                GetLastError()
+                            ));
+                        }
+                    }
+                    if written == 0 {
+                        return Err("UIPI input pipe wrote 0 bytes".into());
+                    }
+                    data = &data[(written as usize)..];
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn verify_caller_is_prismadesk_binary(caller_pid: u32) -> bool {
+        unsafe {
+            let proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, caller_pid);
+            if proc.is_null() {
+                return false;
+            }
+            let _guard = HandleGuard(proc);
+            let mut buf = vec![0u16; 1024];
+            let mut len = buf.len() as DWORD;
+            if QueryFullProcessImageNameW(proc, 0, buf.as_mut_ptr(), &mut len) == 0 || len == 0 {
+                return false;
+            }
+            let full_path = PathBuf::from(OsString::from_wide(&buf[..(len as usize)]));
+            let Some(file_name) = full_path.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            file_name.eq_ignore_ascii_case("prismadesk-desktop.exe")
+                || file_name.eq_ignore_ascii_case("prismadesk-host.exe")
+                || file_name.eq_ignore_ascii_case("prismadesk-console-handoff.exe")
+        }
+    }
+
+    fn find_winlogon_pid(target_session_id: u32) -> Option<u32> {
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+                return None;
+            }
+            let _snap_guard = HandleGuard(snap);
+            let mut pe: PROCESSENTRY32W = zeroed();
+            pe.dw_size = size_of::<PROCESSENTRY32W>() as DWORD;
+            if Process32FirstW(snap, &mut pe) == 0 {
+                return None;
+            }
+            loop {
+                let len = pe
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(pe.sz_exe_file.len());
+                let exe_name = OsString::from_wide(&pe.sz_exe_file[..len]);
+                if exe_name
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case("winlogon.exe")
+                {
+                    let mut sid: DWORD = INVALID_SESSION_ID;
+                    if ProcessIdToSessionId(pe.th32_process_id, &mut sid) != 0
+                        && sid == target_session_id
+                    {
+                        return Some(pe.th32_process_id);
+                    }
+                }
+                if Process32NextW(snap, &mut pe) == 0 {
+                    break;
+                }
+            }
+            None
+        }
+    }
+
+    fn spawn_session_input_helper_in_console(
+        target_sid: u32,
+        caller_pid: u32,
+        nonce: &str,
+    ) -> Result<(), String> {
+        if active_console_session_id() != Some(target_sid) {
+            return Err(format!(
+                "refusing UIPI input helper for non-console session {target_sid}"
+            ));
+        }
+        let mut actual_caller_sid: DWORD = INVALID_SESSION_ID;
+        let pid_sid_ok = unsafe { ProcessIdToSessionId(caller_pid, &mut actual_caller_sid) != 0 };
+        if !pid_sid_ok || actual_caller_sid != target_sid {
+            return Err(format!(
+                "caller pid {caller_pid} does not belong to session {target_sid}"
+            ));
+        }
+        if !verify_caller_is_prismadesk_binary(caller_pid) {
+            return Err(format!(
+                "caller pid {caller_pid} is not a recognized PrismaDesk executable"
+            ));
+        }
+
+        let winlogon_pid = find_winlogon_pid(target_sid)
+            .ok_or_else(|| format!("winlogon.exe not found in session {target_sid}"))?;
+
+        let helper_exe = std::env::current_exe().unwrap_or_else(|_| handoff_binary_path());
+        let helper_exe_str = helper_exe.to_string_lossy();
+        let cmd_line = format!(
+            "{} --session-input-helper-pid {} --session-input-helper-nonce {}",
+            quote_win_arg(&helper_exe_str),
+            caller_pid,
+            nonce
+        );
+        let mut cmd_line_w = to_wide(&cmd_line);
+        let mut desktop_w = to_wide(r"winsta0\default");
+        let work_dir_w = helper_exe.parent().map(|p| os_to_wide(p.as_os_str()));
+
+        unsafe {
+            let mut winlogon_proc = OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_QUERY_INFORMATION,
+                0,
+                winlogon_pid,
+            );
+            if winlogon_proc.is_null() {
+                winlogon_proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, winlogon_pid);
+            }
+            if winlogon_proc.is_null() {
+                return Err(format!(
+                    "OpenProcess(winlogon) failed (Win32 error {})",
+                    GetLastError()
+                ));
+            }
+            let _proc_guard = HandleGuard(winlogon_proc);
+
+            let mut raw_token: HANDLE = ptr::null_mut();
+            if OpenProcessToken(
+                winlogon_proc,
+                TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY,
+                &mut raw_token,
+            ) == 0
+                && OpenProcessToken(winlogon_proc, TOKEN_DUPLICATE | TOKEN_QUERY, &mut raw_token)
+                    == 0
+            {
+                return Err(format!(
+                    "OpenProcessToken(winlogon) failed (Win32 error {})",
+                    GetLastError()
+                ));
+            }
+            let _tok_guard = HandleGuard(raw_token);
+
+            let mut dup_token: HANDLE = ptr::null_mut();
+            if DuplicateTokenEx(
+                raw_token,
+                MAXIMUM_ALLOWED,
+                ptr::null(),
+                SECURITY_IMPERSONATION,
+                TOKEN_PRIMARY,
+                &mut dup_token,
+            ) == 0
+            {
+                return Err(format!(
+                    "DuplicateTokenEx failed (Win32 error {})",
+                    GetLastError()
+                ));
+            }
+            let _dup_guard = HandleGuard(dup_token);
+
+            if SetTokenInformation(
+                dup_token,
+                TOKEN_SESSION_ID,
+                (&target_sid as *const DWORD).cast(),
+                size_of::<DWORD>() as DWORD,
+            ) == 0
+            {
+                return Err(format!(
+                    "SetTokenInformation(TokenSessionId) failed (Win32 error {})",
+                    GetLastError()
+                ));
+            }
+
+            let mut env_block: LPVOID = ptr::null_mut();
+            if CreateEnvironmentBlock(&mut env_block, dup_token, 0) == 0 {
+                env_block = ptr::null_mut();
+            }
+            let _env_guard = EnvBlockGuard(env_block);
+
+            let mut si: STARTUPINFOW = zeroed();
+            si.cb = size_of::<STARTUPINFOW>() as DWORD;
+            si.lp_desktop = desktop_w.as_mut_ptr();
+            si.dw_flags = STARTF_USESHOWWINDOW;
+            si.w_show_window = SW_HIDE;
+
+            let mut pi: PROCESS_INFORMATION = zeroed();
+            let creation_flags = CREATE_NO_WINDOW
+                | if env_block.is_null() {
+                    0
+                } else {
+                    CREATE_UNICODE_ENVIRONMENT
+                };
+            let work_dir_ptr = work_dir_w.as_ref().map_or(ptr::null(), |v| v.as_ptr());
+
+            if CreateProcessAsUserW(
+                dup_token,
+                ptr::null(),
+                cmd_line_w.as_mut_ptr(),
+                ptr::null(),
+                ptr::null(),
+                0,
+                creation_flags,
+                env_block,
+                work_dir_ptr,
+                &si,
+                &mut pi,
+            ) == 0
+            {
+                return Err(format!(
+                    "CreateProcessAsUserW(input-helper) failed (Win32 error {})",
+                    GetLastError()
+                ));
+            }
+            let _child_proc = HandleGuard(pi.h_process);
+            let _child_thread = HandleGuard(pi.h_thread);
+            info!(
+                target_sid,
+                caller_pid,
+                helper_pid = pi.dw_process_id,
+                "spawned session-scoped UIPI input helper"
+            );
+            Ok(())
+        }
+    }
+
+    fn read_pipe_exact(pipe: HANDLE, mut buf: &mut [u8]) -> Result<bool, String> {
+        let mut first_read = true;
+        unsafe {
+            while !buf.is_empty() {
+                let mut got: DWORD = 0;
+                let ok = ReadFile(
+                    pipe,
+                    buf.as_mut_ptr(),
+                    buf.len() as DWORD,
+                    &mut got,
+                    ptr::null_mut(),
+                );
+                if ok == 0 {
+                    let err = GetLastError();
+                    if err == ERROR_BROKEN_PIPE || err == ERROR_PIPE_NOT_CONNECTED {
+                        return if first_read {
+                            Ok(false)
+                        } else {
+                            Err("truncated frame before pipe EOF".into())
+                        };
+                    }
+                    return Err(format!("ReadFile failed (Win32 error {err})"));
+                }
+                if got == 0 {
+                    return if first_read {
+                        Ok(false)
+                    } else {
+                        Err("unexpected 0-byte read mid-frame".into())
+                    };
+                }
+                first_read = false;
+                buf = &mut buf[(got as usize)..];
+            }
+            Ok(true)
+        }
+    }
+
+    /// Runs the session-scoped `SYSTEM` input helper process (`--session-input-helper-pid <pid>
+    /// --session-input-helper-nonce <nonce>`).
+    ///
+    /// Connects to the caller's outbound named pipe, verifies `GetNamedPipeServerProcessId ==
+    /// caller_pid`, spawns a parent-exit watchdog on `SYNCHRONIZE`, and dispatches atomic
+    /// `SendInput` batches on the active input desktop (`WinSta0\Default` or `WinSta0\Winlogon`)
+    /// until the pipe closes or the parent process exits.
+    pub fn run_session_input_helper(caller_pid: u32, nonce: &str) -> Result<(), String> {
+        if caller_pid == 0 || !is_valid_pipe_nonce(nonce) {
+            return Err("invalid session input helper arguments".into());
+        }
+
+        unsafe {
+            let parent_watch = OpenProcess(SYNCHRONIZE_RIGHT, 0, caller_pid);
+            if parent_watch.is_null() {
+                return Ok(());
+            }
+            let parent_addr = parent_watch as usize;
+            let _ = thread::Builder::new()
+                .name("prisma-input-parent-watch".into())
+                .spawn(move || {
+                    let handle = parent_addr as HANDLE;
+                    let _ = WaitForSingleObject(handle, INFINITE);
+                    let _ = CloseHandle(handle);
+                    std::process::exit(0);
+                });
+
+            let pipe_name = build_input_pipe_name(caller_pid, nonce);
+            let pipe_name_w = to_wide(&pipe_name);
+            let raw_pipe = CreateFileW(
+                pipe_name_w.as_ptr(),
+                GENERIC_READ_RIGHT,
+                0,
+                ptr::null(),
+                OPEN_EXISTING,
+                0,
+                ptr::null_mut(),
+            );
+            if raw_pipe.is_null() || raw_pipe == INVALID_HANDLE_VALUE {
+                return Err(format!(
+                    "CreateFileW(input pipe) failed (Win32 error {})",
+                    GetLastError()
+                ));
+            }
+            let pipe = HandleGuard(raw_pipe);
+
+            let mut server_pid: DWORD = 0;
+            if GetNamedPipeServerProcessId(pipe.0, &mut server_pid) == 0 || server_pid != caller_pid
+            {
+                return Err(format!(
+                    "pipe server PID mismatch (expected {caller_pid}, got {server_pid})"
+                ));
+            }
+
+            let mut header = [0u8; 4];
+            let mut payload = vec![0u8; WIRE_INPUT_MAX_BATCH * WIRE_INPUT_RECORD_LEN];
+            let mut win_inputs = Vec::<INPUT>::with_capacity(64);
+
+            loop {
+                match read_pipe_exact(pipe.0, &mut header) {
+                    Ok(false) => break,
+                    Ok(true) => {}
+                    Err(err) => {
+                        debug!("UIPI input helper exiting on header read: {err}");
+                        break;
+                    }
+                }
+                let Some(count) = decode_wire_input_frame_header(&header) else {
+                    warn!("UIPI input helper received malformed frame header; exiting");
+                    break;
+                };
+                let byte_len = count * WIRE_INPUT_RECORD_LEN;
+                match read_pipe_exact(pipe.0, &mut payload[..byte_len]) {
+                    Ok(true) => {}
+                    _ => break,
+                }
+                let Some(records) = decode_wire_input_records(&payload[..byte_len], count) else {
+                    warn!("UIPI input helper received invalid record payload; exiting");
+                    break;
+                };
+
+                win_inputs.clear();
+                win_inputs.extend(records.into_iter().map(wire_to_win32_input));
+                crate::input_power::windows_input::sync_thread_to_input_desktop();
+                if let Err(err) =
+                    crate::input_power::windows_input::dispatch_atomic_inputs(&win_inputs)
+                {
+                    debug!("UIPI input helper SendInput warning: {err}");
+                }
+            }
+        }
+        Ok(())
     }
 
     // -----------------------------------------------------------------------
@@ -1456,31 +2616,51 @@ mod win_impl {
         report_oneshot_status(SERVICE_START_PENDING, NO_ERROR, 1);
         report_oneshot_status(SERVICE_RUNNING, NO_ERROR, 0);
 
-        let requested_sid = if argc >= 2 && !argv.is_null() {
-            let arg1_ptr = unsafe { *argv.add(1) };
-            let raw_arg = unsafe { wide_ptr_to_string(arg1_ptr) };
-            parse_requested_session_arg(&raw_arg)
-        } else {
-            None
-        };
+        let mut args = Vec::<String>::new();
+        if !argv.is_null() {
+            for idx in 1..(argc as usize) {
+                let ptr = unsafe { *argv.add(idx) };
+                args.push(unsafe { wide_ptr_to_string(ptr) });
+            }
+        }
 
-        let exit_code =
-            match std::panic::catch_unwind(|| perform_system_console_handoff(requested_sid)) {
-                Ok(Ok(())) => NO_ERROR,
-                Ok(Err(err)) => {
-                    warn!("PrismaDeskConsoleHandoff failed: {err}");
-                    1
+        let action_res = std::panic::catch_unwind(|| {
+            if args
+                .first()
+                .is_some_and(|a| a.eq_ignore_ascii_case("input"))
+            {
+                if args.len() < 4 {
+                    return Err("missing arguments for input helper launch".to_string());
                 }
-                Err(_) => {
-                    warn!("PrismaDeskConsoleHandoff panicked");
-                    2
-                }
-            };
+                let Some((sid, pid, nonce)) =
+                    parse_input_helper_service_args(&args[1], &args[2], &args[3])
+                else {
+                    return Err("rejected malformed input helper arguments".to_string());
+                };
+                spawn_session_input_helper_in_console(sid, pid, &nonce)
+            } else {
+                let requested_sid = args.first().and_then(|s| parse_requested_session_arg(s));
+                perform_system_console_handoff(requested_sid)
+            }
+        });
+
+        let exit_code = match action_res {
+            Ok(Ok(())) => NO_ERROR,
+            Ok(Err(err)) => {
+                warn!("PrismaDeskConsoleHandoff failed: {err}");
+                1
+            }
+            Err(_) => {
+                warn!("PrismaDeskConsoleHandoff panicked");
+                2
+            }
+        };
 
         report_oneshot_status(SERVICE_STOPPED, exit_code, 0);
     }
 
-    /// Entry point for `--rdp-handoff-service`: runs one `tscon` handoff in Session 0 and exits.
+    /// Entry point for `--rdp-handoff-service`: runs one `tscon` handoff or spawns one session
+    /// UIPI input helper in Session 0 and exits immediately.
     pub fn run_oneshot_handoff_service_dispatcher() -> Result<(), String> {
         ONESHOT_STATUS_HANDLE.store(0, Ordering::SeqCst);
         let mut name_w = to_wide(HANDOFF_SERVICE_NAME);
@@ -1507,11 +2687,18 @@ mod win_impl {
 
 #[cfg(windows)]
 pub use win_impl::{
-    active_console_session_id, current_process_session_id, handoff_current_session_to_console,
-    install_handoff_helper, is_current_process_system, is_elevated, is_handoff_ready,
+    ElevatedInputBridge, active_console_session_id, current_process_session_id,
+    handoff_current_session_to_console, has_other_active_sessions, install_handoff_helper,
+    is_current_process_system, is_elevated, is_handoff_ready, is_legacy_handoff_installed,
     is_session_on_physical_console, needs_console_handoff, run_oneshot_handoff_service_dispatcher,
-    uninstall_handoff_helper, wts_client_protocol_type, wts_session_username,
+    run_session_input_helper, uninstall_handoff_helper, wts_client_protocol_type,
+    wts_session_username,
 };
+
+#[cfg(not(windows))]
+pub fn has_other_active_sessions() -> bool {
+    false
+}
 
 #[cfg(not(windows))]
 pub fn needs_console_handoff() -> bool {
@@ -1521,6 +2708,11 @@ pub fn needs_console_handoff() -> bool {
 #[cfg(not(windows))]
 pub fn is_handoff_ready() -> bool {
     true
+}
+
+#[cfg(not(windows))]
+pub fn is_legacy_handoff_installed() -> bool {
+    false
 }
 
 #[cfg(not(windows))]
@@ -1571,7 +2763,69 @@ mod tests {
     }
 
     #[test]
-    fn policy_selector_protects_other_console_users_and_prioritizes_active_prismadesk_rdp() {
+    fn input_helper_service_args_enforce_strict_hex_nonce_and_nonzero_ids() {
+        let valid_nonce = "0123456789abcdef0123456789abcdef";
+        assert_eq!(
+            parse_input_helper_service_args("2", "14520", valid_nonce),
+            Some((2, 14520, valid_nonce.to_string()))
+        );
+        // Uppercase, wrong length, injection characters, or zero session/pid must all fail.
+        assert_eq!(
+            parse_input_helper_service_args("0", "14520", valid_nonce),
+            None
+        );
+        assert_eq!(parse_input_helper_service_args("2", "0", valid_nonce), None);
+        assert_eq!(
+            parse_input_helper_service_args("2", "14520", "0123456789ABCDEF0123456789abcdef"),
+            None
+        );
+        assert_eq!(
+            parse_input_helper_service_args("2", "14520", "0123456789abcdef"),
+            None
+        );
+        assert_eq!(
+            parse_input_helper_service_args("2", "14520", "0123456789abcdef0123456789abcde!"),
+            None
+        );
+    }
+
+    #[test]
+    fn wire_input_frame_roundtrips_mouse_and_keyboard_batches_accurately() {
+        let records = vec![
+            WireInputRecord {
+                kind: WireInputKind::Mouse,
+                w_vk: 0,
+                w_scan: 0,
+                dx: 32_768,
+                dy: -1024,
+                dw_flags: 0x8001,
+                mouse_data: 120,
+            },
+            WireInputRecord {
+                kind: WireInputKind::Keyboard,
+                w_vk: 0x1B,
+                w_scan: 0x01,
+                dx: 0,
+                dy: 0,
+                dw_flags: 0x0008,
+                mouse_data: 0,
+            },
+        ];
+        let encoded = encode_wire_input_frame(&records).expect("encode batch");
+        assert_eq!(encoded.len(), 4 + 2 * WIRE_INPUT_RECORD_LEN);
+        let header: [u8; 4] = encoded[..4].try_into().unwrap();
+        let count = decode_wire_input_frame_header(&header).expect("valid header");
+        assert_eq!(count, 2);
+        let decoded = decode_wire_input_records(&encoded[4..], count).expect("valid records");
+        assert_eq!(decoded, records);
+
+        assert!(encode_wire_input_frame(&[]).is_none());
+        assert!(decode_wire_input_frame_header(&[b'X', b'X', 1, 0]).is_none());
+        assert!(decode_wire_input_frame_header(&[b'P', b'I', 0, 0]).is_none());
+    }
+
+    #[test]
+    fn policy_selector_enforces_exclusive_takeover_and_evicts_all_other_active_sessions() {
         let candidates = vec![
             SessionCandidate {
                 session_id: 2,
@@ -1587,7 +2841,6 @@ mod tests {
             },
         ];
 
-        // Standard Windows single-user RDP state: physical console sits on empty Winlogon session 3.
         assert_eq!(
             select_handoff_target_session(Some(4), Some(3), None, &candidates),
             Ok(Some(4))
@@ -1596,20 +2849,27 @@ mod tests {
             select_handoff_target_session(None, Some(3), None, &candidates),
             Ok(Some(4))
         );
-
-        // Already on physical console -> clean no-op.
         assert_eq!(
             select_handoff_target_session(Some(3), Some(3), Some("Alice"), &candidates),
             Ok(None)
         );
-
-        // Multi-user server where Bob is physically sitting at the console -> must never evict Bob!
+        // Exclusive takeover: an authenticated PrismaDesk login claims the console even if another
+        // session previously occupied it, and disconnects every other active remote session.
         assert_eq!(
             select_handoff_target_session(Some(4), Some(3), Some("Bob"), &candidates),
-            Err(HandoffPolicyError::ConsoleOccupiedByOtherUser {
-                console_session_id: 3,
-                console_user: "Bob".into(),
-            })
+            Ok(Some(4))
+        );
+
+        let all_wts = vec![
+            (0, WTS_STATE_ACTIVE),       // Session 0 services -> never evict
+            (4, WTS_STATE_ACTIVE),       // Current PrismaDesk host session -> keep
+            (5, WTS_STATE_ACTIVE),       // Other active RDP session -> evict!
+            (6, 1 /* WTSConnected */),   // Connected listener/remote session -> evict!
+            (7, WTS_STATE_DISCONNECTED), // Already disconnected -> skip
+        ];
+        assert_eq!(
+            select_other_active_sessions_to_evict(4, &all_wts),
+            vec![5, 6]
         );
     }
 }

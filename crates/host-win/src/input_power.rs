@@ -385,6 +385,13 @@ pub struct Win32InputInjector {
     held_keys: BTreeSet<(u16, u16, bool)>,
     /// Currently depressed mouse buttons, including touch/stylus left-button synthesis.
     held_buttons: BTreeSet<OrderedMouseButton>,
+    /// Lazily connected session-scoped `SYSTEM` input pipe used when this process runs at Medium
+    /// Integrity so Task Manager (`Taskmgr.exe`) and elevated windows never block mouse/keyboard.
+    #[cfg(windows)]
+    elevated_bridge: Option<crate::console_handoff::ElevatedInputBridge>,
+    /// Timestamp of the last failed `ElevatedInputBridge::connect` attempt (5 s retry backoff).
+    #[cfg(windows)]
+    last_bridge_error_at: Option<std::time::Instant>,
 }
 
 impl Default for Win32InputInjector {
@@ -404,6 +411,10 @@ impl Win32InputInjector {
             last_events: Vec::new(),
             held_keys: BTreeSet::new(),
             held_buttons: BTreeSet::new(),
+            #[cfg(windows)]
+            elevated_bridge: None,
+            #[cfg(windows)]
+            last_bridge_error_at: None,
         }
     }
 
@@ -570,11 +581,10 @@ impl Win32InputInjector {
 
         #[cfg(windows)]
         {
-            windows_input::sync_thread_to_input_desktop();
             let mut all_inputs = Vec::with_capacity(released_total);
             windows_input::append_release_inputs(&keys, &buttons, &mut all_inputs);
             if !all_inputs.is_empty() {
-                windows_input::dispatch_atomic_inputs(&all_inputs)?;
+                self.dispatch_win32_inputs(&all_inputs)?;
                 self.atomic_send_calls += 1;
             }
         }
@@ -642,7 +652,7 @@ impl Win32InputInjector {
                 }
             }
             if !all_inputs.is_empty() {
-                windows_input::dispatch_atomic_inputs(&all_inputs)?;
+                self.dispatch_win32_inputs(&all_inputs)?;
                 self.atomic_send_calls += 1;
             }
             Ok(events.len())
@@ -653,6 +663,56 @@ impl Win32InputInjector {
             self.injected_count += events.len() as u64;
             Ok(events.len())
         }
+    }
+
+    /// Dispatches `inputs` either directly in-process (when already running elevated or as
+    /// `LocalSystem`) or through the session-scoped `ElevatedInputBridge` so Task Manager and
+    /// other High-Integrity / `uiAccess` windows never drop mouse or keyboard control due to UIPI.
+    #[cfg(windows)]
+    fn dispatch_win32_inputs(
+        &mut self,
+        inputs: &[windows::Win32::UI::Input::KeyboardAndMouse::INPUT],
+    ) -> Result<(), InputPowerError> {
+        static SELF_HAS_HIGH_OR_SYSTEM_INTEGRITY: std::sync::OnceLock<bool> =
+            std::sync::OnceLock::new();
+        let already_privileged = *SELF_HAS_HIGH_OR_SYSTEM_INTEGRITY.get_or_init(|| {
+            crate::console_handoff::is_elevated()
+                || crate::console_handoff::is_current_process_system()
+        });
+
+        if !already_privileged {
+            if self.elevated_bridge.is_none() {
+                let retry_allowed = self.last_bridge_error_at.is_none_or(|t| {
+                    t.elapsed() >= std::time::Duration::from_secs(5)
+                });
+                if retry_allowed && crate::console_handoff::is_handoff_ready() {
+                    match crate::console_handoff::ElevatedInputBridge::connect() {
+                        Ok(bridge) => {
+                            self.elevated_bridge = Some(bridge);
+                            self.last_bridge_error_at = None;
+                        }
+                        Err(err) => {
+                            tracing::warn!("UIPI elevated input bridge unavailable, falling back to in-process SendInput: {err}");
+                            self.last_bridge_error_at = Some(std::time::Instant::now());
+                        }
+                    }
+                }
+            }
+
+            if let Some(bridge) = self.elevated_bridge.as_mut() {
+                match bridge.send_inputs(inputs) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        tracing::warn!("UIPI elevated input bridge disconnected ({err}); falling back to in-process SendInput");
+                        self.elevated_bridge = None;
+                        self.last_bridge_error_at = Some(std::time::Instant::now());
+                    }
+                }
+            }
+        }
+
+        windows_input::sync_thread_to_input_desktop();
+        windows_input::dispatch_atomic_inputs(inputs)
     }
 
     /// Injects a single event through `inject_batch`.

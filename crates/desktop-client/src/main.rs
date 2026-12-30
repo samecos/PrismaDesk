@@ -177,6 +177,16 @@ struct Args {
     #[cfg(windows)]
     #[arg(long, hide = true)]
     rdp_handoff_service: bool,
+
+    /// (Windows internal) Parent PID watched by the session-scoped UIPI elevated input helper.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    session_input_helper_pid: Option<u32>,
+
+    /// (Windows internal) Pipe nonce connected by the session-scoped UIPI elevated input helper.
+    #[cfg(windows)]
+    #[arg(long, hide = true)]
+    session_input_helper_nonce: Option<String>,
 }
 
 impl Args {
@@ -335,6 +345,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if args.rdp_handoff_service {
             prismadesk_host::run_oneshot_handoff_service_dispatcher()?;
+            return Ok(());
+        }
+        if let (Some(caller_pid), Some(nonce)) = (
+            args.session_input_helper_pid,
+            args.session_input_helper_nonce.as_deref(),
+        ) {
+            prismadesk_host::run_session_input_helper(caller_pid, nonce)?;
             return Ok(());
         }
         if args.install_service {

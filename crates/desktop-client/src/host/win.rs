@@ -210,7 +210,10 @@ impl WinBackend {
             .trim()
             .to_ascii_lowercase();
         let mut did_console_handoff = false;
-        if mode != "software" && prismadesk_host::needs_console_handoff() {
+        if mode != "software"
+            && (prismadesk_host::needs_console_handoff()
+                || prismadesk_host::has_other_active_sessions())
+        {
             match prismadesk_host::handoff_current_session_to_console() {
                 Ok(switched) => {
                     did_console_handoff = switched;

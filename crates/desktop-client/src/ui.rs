@@ -1607,21 +1607,18 @@ fn has_rdp_auto_handoff_capability(
     rdp_handoff_ready || windows_service_running
 }
 
-/// Returns whether local in-process hosting in an active RDP session still needs one-time
-/// authorization for the on-demand console handoff helper.
-///
-/// Note: network standby (`HostAgent` + `Discovery`) is **never** blocked by this check; it only
-/// drives the one-time authorization prompt so an incoming authenticated connection can
-/// automatically disconnect RDP and switch to the physical GPU console.
+/// Returns whether local in-process hosting still needs one-time authorization (or a `v1 -> v2`
+/// refresh) for the zero-daemon console handoff & UIPI Task Manager input helper.
 fn should_prompt_rdp_handoff_auth(
     hosting_enabled: bool,
     rdp_handoff_ready: bool,
+    rdp_handoff_legacy: bool,
     windows_service_running: bool,
     local_rdp_active: bool,
 ) -> bool {
     hosting_enabled
         && !has_rdp_auto_handoff_capability(rdp_handoff_ready, windows_service_running)
-        && local_rdp_active
+        && (local_rdp_active || rdp_handoff_legacy)
 }
 
 /// Returns whether `route` points back to this machine itself (loopback IP or own `device_id`).
@@ -1792,14 +1789,20 @@ pub struct DesktopApp {
     os_clipboard: prismadesk_host::clipboard_win::WinClipboardManager,
     /// True on Windows when `PrismaDeskService` (Session-0 unattended console host) is active.
     windows_service_running: bool,
-    /// True when the zero-daemon on-demand `PrismaDeskConsoleHandoff` helper is authorized.
+    /// True when the zero-daemon on-demand `PrismaDeskConsoleHandoff` (`v2`) helper is authorized.
     rdp_handoff_ready: bool,
+    /// True when an older `v1` (`tscon`-only) helper is installed and needs a refresh for Task
+    /// Manager / UIPI input control.
+    rdp_handoff_legacy: bool,
     /// Latest Windows service running state populated asynchronously off the UI thread.
     #[cfg(windows)]
     windows_service_running_atomic: Arc<AtomicBool>,
     /// Latest on-demand console handoff readiness populated asynchronously off the UI thread.
     #[cfg(windows)]
     rdp_handoff_ready_atomic: Arc<AtomicBool>,
+    /// Latest legacy-helper presence populated asynchronously off the UI thread.
+    #[cfg(windows)]
+    rdp_handoff_legacy_atomic: Arc<AtomicBool>,
     /// Prevents overlapping background SCM status queries.
     #[cfg(windows)]
     service_poll_in_flight: Arc<AtomicBool>,
@@ -1990,10 +1993,13 @@ impl DesktopApp {
             os_clipboard: prismadesk_host::clipboard_win::WinClipboardManager::new(),
             windows_service_running: false,
             rdp_handoff_ready: !cfg!(windows),
+            rdp_handoff_legacy: false,
             #[cfg(windows)]
             windows_service_running_atomic: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             rdp_handoff_ready_atomic: Arc::new(AtomicBool::new(false)),
+            #[cfg(windows)]
+            rdp_handoff_legacy_atomic: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             service_poll_in_flight: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
@@ -2323,12 +2329,16 @@ impl DesktopApp {
             self.rdp_handoff_ready = prismadesk_host::is_handoff_ready();
             self.rdp_handoff_ready_atomic
                 .store(self.rdp_handoff_ready, Ordering::Release);
+            self.rdp_handoff_legacy = prismadesk_host::is_legacy_handoff_installed();
+            self.rdp_handoff_legacy_atomic
+                .store(self.rdp_handoff_legacy, Ordering::Release);
             self.last_service_poll = Some(Instant::now());
         }
         #[cfg(not(windows))]
         {
             self.windows_service_running = false;
             self.rdp_handoff_ready = true;
+            self.rdp_handoff_legacy = false;
         }
 
         let allow_incoming = self.cfg.is_hosting_enabled();
@@ -2392,6 +2402,7 @@ impl DesktopApp {
         let needs_handoff_auth = should_prompt_rdp_handoff_auth(
             self.cfg.is_hosting_enabled(),
             self.rdp_handoff_ready,
+            self.rdp_handoff_legacy,
             self.windows_service_running,
             is_local_rdp_session_without_software_override(),
         );
@@ -2408,14 +2419,17 @@ impl DesktopApp {
         }
     }
 
-    /// Runs the one-time UAC installation for the zero-daemon on-demand console handoff helper and
-    /// refreshes local readiness flags.
+    /// Runs the one-time UAC installation for the zero-daemon on-demand console handoff & UIPI
+    /// elevated input helper (`v2`) and refreshes local readiness flags.
     #[cfg(windows)]
     pub(super) fn authorize_rdp_handoff_helper(&mut self) -> Result<(), String> {
         prismadesk_host::install_handoff_helper("--install-rdp-handoff")?;
         self.rdp_handoff_ready = prismadesk_host::is_handoff_ready();
         self.rdp_handoff_ready_atomic
             .store(self.rdp_handoff_ready, Ordering::Release);
+        self.rdp_handoff_legacy = prismadesk_host::is_legacy_handoff_installed();
+        self.rdp_handoff_legacy_atomic
+            .store(self.rdp_handoff_legacy, Ordering::Release);
         if self.rdp_handoff_ready
             && self.rdp_block_dialog == Some(RdpBlockDialogKind::LocalHostNeedsHandoffAuth)
         {
@@ -3979,21 +3993,26 @@ impl DesktopApp {
                     self.last_service_poll = Some(Instant::now());
                     let state_atomic = Arc::clone(&self.windows_service_running_atomic);
                     let handoff_atomic = Arc::clone(&self.rdp_handoff_ready_atomic);
+                    let legacy_atomic = Arc::clone(&self.rdp_handoff_legacy_atomic);
                     let in_flight = Arc::clone(&self.service_poll_in_flight);
                     let repaint_ctx = self.ctx.clone();
                     self.runtime.spawn_blocking(move || {
                         let running = crate::service_win::query_status()
                             == crate::service_win::ServiceState::Running;
                         let handoff = prismadesk_host::is_handoff_ready();
+                        let legacy = !handoff && prismadesk_host::is_legacy_handoff_installed();
                         state_atomic.store(running, Ordering::Release);
                         handoff_atomic.store(handoff, Ordering::Release);
+                        legacy_atomic.store(legacy, Ordering::Release);
                         in_flight.store(false, Ordering::Release);
                         repaint_ctx.request_repaint();
                     });
                 }
                 let svc_now = self.windows_service_running_atomic.load(Ordering::Acquire);
                 let handoff_now = self.rdp_handoff_ready_atomic.load(Ordering::Acquire);
+                let legacy_now = self.rdp_handoff_legacy_atomic.load(Ordering::Acquire);
                 self.rdp_handoff_ready = handoff_now;
+                self.rdp_handoff_legacy = legacy_now;
                 if svc_now != self.windows_service_running {
                     self.start_services();
                 }
@@ -4906,30 +4925,36 @@ impl DesktopApp {
                         ui.set_max_width(520.0);
                         match &kind {
                             RdpBlockDialogKind::LocalHostNeedsHandoffAuth => {
+                                let title = if self.rdp_handoff_legacy {
+                                    "⚡ 升级助手授权：解锁「任务管理器控制」与「独占接管」"
+                                } else {
+                                    "⚡ 待连接已开启：请授权「高权限控制与自动断开 RDP」"
+                                };
                                 ui.heading(
-                                    egui::RichText::new(
-                                        "⚡ 待连接已开启：请授权「远端连入自动断开 RDP」",
-                                    )
-                                    .color(egui::Color32::from_rgb(255, 195, 110)),
+                                    egui::RichText::new(title)
+                                        .color(egui::Color32::from_rgb(255, 195, 110)),
                                 );
                                 ui.add_space(10.0);
-                                ui.label(
-                                    "本机当前处于 Windows 远程桌面 (RDP) 会话，网络待连接（信令与局域网监听）已正常启动。",
-                                );
-                                ui.add_space(8.0);
-                                ui.label(
-                                    "为在远端 PrismaDesk 连入并通过密码验证时自动断开 RDP、无缝切回物理显卡 DXGI 硬件编码，需完成一次按需控制台切换助手授权（平时 0 后台进程、不锁主程序、绝不干扰正常使用 RDP）。",
-                                );
+                                if self.rdp_handoff_legacy {
+                                    ui.label(
+                                        "检测到旧版按需切换助手，点击下方按钮完成一次升级（零后台常驻、不锁主程序），即可解锁对「任务管理器」及管理员高权限窗口的键鼠控制，并在登录时自动踢掉所有其它远程连接。",
+                                    );
+                                } else {
+                                    ui.label(
+                                        "本机网络待连接已正常启动。完成一次按需微助手授权（平时 0 后台进程、不锁主程序、绝不干扰正常 RDP），即可在远端 PrismaDesk 登录时自动踢掉 RDP 及其它远程会话，并支持直接操控任务管理器与管理员窗口。",
+                                    );
+                                }
                                 ui.add_space(14.0);
                                 ui.horizontal(|ui| {
-                                    if show_authorize_button
-                                        && ui
-                                            .button("一键授权自动断 RDP 切换（零后台常驻）")
-                                            .clicked()
-                                    {
+                                    let btn_label = if self.rdp_handoff_legacy {
+                                        "一键升级高权限控制与自动断 RDP 助手"
+                                    } else {
+                                        "一键授权高权限控制与自动断 RDP（零后台常驻）"
+                                    };
+                                    if show_authorize_button && ui.button(btn_label).clicked() {
                                         authorize_handoff_clicked = true;
                                     }
-                                    if ui.button("稍后授权").clicked() {
+                                    if ui.button("稍后处理").clicked() {
                                         close_clicked = true;
                                     }
                                 });
@@ -4990,7 +5015,7 @@ impl DesktopApp {
                 match self.authorize_rdp_handoff_helper() {
                     Ok(()) => {
                         self.notify(
-                            "已完成自动断 RDP 切换授权（零后台常驻）！远端连入验密通过后将自动断开 RDP 切回物理显卡",
+                            "已完成高权限输入与自动断 RDP 助手授权（零后台常驻）！任务管理器可自由操控，远端登录将自动踢掉其它远程连接",
                             false,
                         );
                     }
@@ -15315,12 +15340,28 @@ mod tests {
     }
 
     #[test]
-    fn rdp_local_handoff_prompt_respects_role_on_demand_helper_and_service() {
-        assert!(should_prompt_rdp_handoff_auth(true, false, false, true));
-        assert!(!should_prompt_rdp_handoff_auth(false, false, false, true));
-        assert!(!should_prompt_rdp_handoff_auth(true, true, false, true));
-        assert!(!should_prompt_rdp_handoff_auth(true, false, true, true));
-        assert!(!should_prompt_rdp_handoff_auth(true, false, false, false));
+    fn rdp_local_handoff_prompt_respects_role_on_demand_helper_legacy_and_service() {
+        assert!(should_prompt_rdp_handoff_auth(true, false, false, false, true));
+        assert!(should_prompt_rdp_handoff_auth(true, false, true, false, false));
+        assert!(!should_prompt_rdp_handoff_auth(false, false, true, false, true));
+        assert!(!should_prompt_rdp_handoff_auth(true, true, false, false, true));
+        assert!(!should_prompt_rdp_handoff_auth(true, false, true, true, true));
+        assert!(!should_prompt_rdp_handoff_auth(true, false, false, false, false));
+    }
+
+    #[test]
+    fn superseded_session_eviction_never_auto_retries_or_prompts_password() {
+        let detail = "Host terminated the session: superseded by a newer remote session: 该主机已由新的控制端登录接管，当前连接已自动断开";
+        let class = classify_failure(detail);
+        assert_eq!(class, FailureClass::HostFailure);
+        let now = Instant::now();
+        let mut recovery = RecoveryState::new("lan".into(), now);
+        recovery.fail(class, detail.to_string(), now);
+        assert_eq!(
+            recovery.retry_at(),
+            None,
+            "an evicted older viewer must never auto-reconnect and preempt the newer login"
+        );
     }
 
     #[test]
