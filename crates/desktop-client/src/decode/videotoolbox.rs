@@ -63,14 +63,16 @@ use objc2_video_toolbox::{
     kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
 };
 use prismadesk_proto::{ChromaFormat, VideoCodec};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::metal_csc::{ColorHint, MetalConverter};
 use super::{
-    DecodeGate, DecodedFrame, DualPairCache, FrameSlot, KeyframeCallback, RecvOutcome,
-    RunSubmissionTokens, ffmpeg, recv_allowed,
+    DecodeGate, DecodedFrame, DualPairCache, FrameSlot, KeyframeCallback, PeekableChunkReceiver,
+    RecvOutcome, RunSubmissionTokens, ffmpeg,
 };
-use crate::annexb::{annex_b_to_avcc, is_parameter_set, nal_type, parameter_sets};
+use crate::annexb::{
+    annex_b_to_avcc, is_aud_or_filler, is_parameter_set, nal_type, parameter_sets,
+};
 use crate::av1::{self, Av1SequenceInfo};
 use crate::viewer::EncodedChunk;
 
@@ -81,7 +83,19 @@ use crate::viewer::EncodedChunk;
 const TIMESCALE: i32 = 120_000;
 
 /// Minimum interval between keyframe recovery requests to avoid flooding the control channel.
-const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(250);
+const KEYFRAME_REQUEST_COOLDOWN: Duration = Duration::from_millis(120);
+
+/// Maximum consecutive non-keyframe decode errors tolerated before tearing down a single-stream
+/// `VTDecompressionSession`. Keeps the session alive across cross-network recovery RTT so RFI
+/// frames without parameter sets can still heal in place instead of causing a ~700 ms reset stall.
+const SINGLE_MAX_NON_KEYFRAME_ERRORS: u32 = 60;
+
+/// Maximum consecutive non-keyframe decode errors tolerated before rebuilding Dual-NV12 sessions.
+const DUAL_MAX_NON_KEYFRAME_ERRORS: u32 = 45;
+
+/// Maximum consecutive superseded intermediate frames decoded with `Frame_DoNotOutputFrame`
+/// before forcing a visible output frame.
+const MAX_CONSECUTIVE_SKIPPED_OUTPUTS: u32 = 3;
 
 /// Maximum number of unpaired Dual-NV12 callback images retained per substream.
 const DUAL_PAIR_CACHE_LIMIT: usize = 8;
@@ -554,8 +568,12 @@ impl VtStreamDecoder {
         bitstream: &[u8],
         is_keyframe: bool,
         submission: u64,
+        flags: VTDecodeFrameFlags,
     ) -> Result<Option<DecodedImage>, String> {
-        if !self.submit_sample(codec, bitstream, is_keyframe, submission)? {
+        if !self.submit_sample(codec, bitstream, is_keyframe, submission, flags)? {
+            return Ok(None);
+        }
+        if flags.contains(VTDecodeFrameFlags::Frame_DoNotOutputFrame) {
             return Ok(None);
         }
         let Some((tag, image)) = self.drain_callbacks()?.pop() else {
@@ -567,16 +585,15 @@ impl VtStreamDecoder {
         }))
     }
 
-    /// Submits one Dual-NV12 substream sample and returns every callback image delivered since
-    /// submission, each tagged with the shared submission token that produced it.
-    ///
-    /// A callback for one session may arrive after a later submission; returning every result
-    /// lets the caller pair outputs by shared token instead of discarding an unmatched image.
+    /// Submits one Dual-NV12 substream sample with explicit decode flags and returns every
+    /// callback image delivered since submission, each tagged with the shared submission token
+    /// that produced it.
     ///
     /// # Errors
     ///
     /// Returns an error when the sample buffer cannot be created, `decode_frame` returns a
     /// non-zero OSStatus, or a callback reported an error without delivering any image.
+    #[allow(dead_code)]
     fn decode_images_with_submission(
         &mut self,
         codec: VideoCodec,
@@ -584,7 +601,13 @@ impl VtStreamDecoder {
         is_keyframe: bool,
         submission: u64,
     ) -> Result<Vec<(u64, CFRetained<CVImageBuffer>)>, String> {
-        if !self.submit_sample(codec, bitstream, is_keyframe, submission)? {
+        if !self.submit_sample(
+            codec,
+            bitstream,
+            is_keyframe,
+            submission,
+            VTDecodeFrameFlags(0),
+        )? {
             return Ok(Vec::new());
         }
         self.drain_callbacks()
@@ -599,12 +622,14 @@ impl VtStreamDecoder {
         bitstream: &[u8],
         is_keyframe: bool,
         submission: u64,
+        flags: VTDecodeFrameFlags,
     ) -> Result<bool, String> {
         self.sample_scratch.clear();
         let converted = match codec {
             VideoCodec::H264 | VideoCodec::Hevc => {
                 annex_b_to_avcc(bitstream, &mut self.sample_scratch, |nal| {
-                    is_parameter_set(nal_type(nal, codec), codec)
+                    let nt = nal_type(nal, codec);
+                    is_parameter_set(nt, codec) || is_aud_or_filler(nt, codec)
                 })
             }
             VideoCodec::Av1 => av1::sanitize_sample_for_vt(bitstream, &mut self.sample_scratch),
@@ -626,12 +651,8 @@ impl VtStreamDecoder {
         // callback as an opaque tag without being dereferenced; the final null out pointer
         // disables info flags.
         let status = unsafe {
-            self.session.decode_frame(
-                &sample,
-                VTDecodeFrameFlags(0),
-                submission_tag,
-                ptr::null_mut(),
-            )
+            self.session
+                .decode_frame(&sample, flags, submission_tag, ptr::null_mut())
         };
         self.next_pts += 2_000; // 60 fps nominal step at TIMESCALE = 120_000
         if status != 0 {
@@ -1016,6 +1037,12 @@ fn fourcc_label(code: u32) -> String {
 /// Frames whose format the client did not declare decodable are dropped before any session is
 /// created. Blocks the calling decoder thread; receives with [`super::RECV_POLL`] timeouts so
 /// `stop` is honoured.
+/// Returns `true` when `candidate` is strictly newer than `reference` under wrapping `u32` order.
+#[inline]
+fn is_newer_frame_id(candidate: u32, reference: u32) -> bool {
+    candidate != reference && candidate.wrapping_sub(reference) < (u32::MAX / 2)
+}
+
 pub fn run(
     rx: impl Into<super::ChunkReceiver>,
     slot: Arc<FrameSlot>,
@@ -1024,7 +1051,7 @@ pub fn run(
     on_need_keyframe: Option<KeyframeCallback>,
     declared: Option<prismadesk_client_core::ClientCodecCapabilitiesSpec>,
 ) {
-    let rx = rx.into();
+    let mut rx = PeekableChunkReceiver::new(rx.into());
     let mut metal = match MetalConverter::new() {
         Ok(converter) => Some(converter),
         Err(err) => {
@@ -1044,6 +1071,9 @@ pub fn run(
     let mut consecutive_errors: u32 = 0;
     let mut keyframe_create_failures: u32 = 0;
     let mut last_kf_request: Option<Instant> = None;
+    let mut last_submitted_frame_id: Option<u32> = None;
+    let mut session_emitted_frame = false;
+    let mut skipped_outputs: u32 = 0;
 
     let request_kf = |track_id: u16, frame_id: u32, last_req: &mut Option<Instant>| {
         let should_send = last_req.is_none_or(|at| at.elapsed() >= KEYFRAME_REQUEST_COOLDOWN);
@@ -1057,7 +1087,7 @@ pub fn run(
 
     let mut gate = DecodeGate::from_capabilities(declared);
     loop {
-        let chunk = match recv_allowed(&rx, &stop, &mut gate) {
+        let chunk = match rx.recv_allowed(&stop, &mut gate) {
             RecvOutcome::Chunk(chunk) => chunk,
             RecvOutcome::Stopped | RecvOutcome::Disconnected => break,
         };
@@ -1109,6 +1139,9 @@ pub fn run(
                     dual_pairs.clear();
                     consecutive_errors = 0;
                     keyframe_create_failures = 0;
+                    last_submitted_frame_id = None;
+                    session_emitted_frame = false;
+                    skipped_outputs = 0;
                 }
                 Ok(None) => {
                     // Non-keyframe arrived before any parameter sets / sequence header: ask host for IDR!
@@ -1124,7 +1157,7 @@ pub fn run(
                     );
                     if ffmpeg_path.is_some() {
                         let primed = newest_keyframe.or(Some(chunk));
-                        ffmpeg::run(rx, slot, stop, ffmpeg_path, primed, declared);
+                        ffmpeg::run(rx.into_inner(), slot, stop, ffmpeg_path, primed, declared);
                         return;
                     } else {
                         slot.set_error(format!("{err}，且未安装 ffmpeg"));
@@ -1156,6 +1189,9 @@ pub fn run(
                     Ok(Some(fresh)) => {
                         aux = Some(fresh);
                         dual_pairs.clear();
+                        last_submitted_frame_id = None;
+                        session_emitted_frame = false;
+                        skipped_outputs = 0;
                     }
                     Ok(None) => {
                         if aux.is_none() {
@@ -1175,6 +1211,25 @@ pub fn run(
             continue;
         };
 
+        // Guard against stale non-keyframe chunks rewinding the active VT DPB reference chain.
+        if !chunk.is_keyframe
+            && chunk.frame_id != 0
+            && !need_primary_init
+            && last_submitted_frame_id
+                .is_some_and(|last| !is_newer_frame_id(chunk.frame_id, last))
+        {
+            debug!(
+                track_id = chunk.track_id,
+                frame_id = chunk.frame_id,
+                last_submitted = last_submitted_frame_id.unwrap_or(0),
+                "skipping stale non-keyframe chunk before VideoToolbox submission"
+            );
+            continue;
+        }
+        if chunk.frame_id != 0 {
+            last_submitted_frame_id = Some(chunk.frame_id);
+        }
+
         if is_dual {
             let Some(aux_dec) = aux.as_mut() else {
                 continue;
@@ -1186,18 +1241,37 @@ pub fn run(
             let frame_id = chunk.frame_id;
             let (width, height) = (chunk.width, chunk.height);
             let dual_submission = submission_tokens.allocate();
-            let primary_result = pri_dec.decode_images_with_submission(
+            // Submit primary asynchronously so both NV12 streams decode concurrently across the
+            // Apple Silicon media engines while aux runs synchronously on the calling thread.
+            let pri_submit = pri_dec.submit_sample(
                 chunk.codec,
                 &chunk.bitstream,
                 chunk.is_keyframe,
                 dual_submission,
+                VTDecodeFrameFlags::Frame_EnableAsynchronousDecompression,
             );
-            let aux_result = aux_dec.decode_images_with_submission(
+            let aux_submit = aux_dec.submit_sample(
                 chunk.codec,
                 aux_bytes,
                 chunk.is_keyframe,
                 dual_submission,
+                VTDecodeFrameFlags(0),
             );
+            let primary_result = match pri_submit {
+                Ok(true) => {
+                    // SAFETY: `pri_dec.session` is live; waits for the async primary decode
+                    // overlapped with `aux_submit` before draining its callback channel.
+                    unsafe { pri_dec.session.wait_for_asynchronous_frames() };
+                    pri_dec.drain_callbacks()
+                }
+                Ok(false) => Ok(Vec::new()),
+                Err(err) => Err(err),
+            };
+            let aux_result = match aux_submit {
+                Ok(true) => aux_dec.drain_callbacks(),
+                Ok(false) => Ok(Vec::new()),
+                Err(err) => Err(err),
+            };
             let mut decode_error = None;
             match primary_result {
                 Ok(images) => {
@@ -1217,12 +1291,32 @@ pub fn run(
             }
             if let Some(err) = decode_error {
                 consecutive_errors += 1;
-                warn!(consecutive_errors, "VideoToolbox Dual-NV12 decode failed: {err}");
+                let will_reset = chunk.is_keyframe || consecutive_errors >= DUAL_MAX_NON_KEYFRAME_ERRORS;
+                if consecutive_errors == 1 || will_reset {
+                    warn!(
+                        track_id,
+                        frame_id,
+                        consecutive_errors,
+                        is_keyframe = chunk.is_keyframe,
+                        will_reset,
+                        "VideoToolbox Dual-NV12 decode failed: {err}"
+                    );
+                } else {
+                    debug!(
+                        track_id,
+                        frame_id,
+                        consecutive_errors,
+                        "VideoToolbox Dual-NV12 decode failed while awaiting recovery: {err}"
+                    );
+                }
                 request_kf(track_id, frame_id, &mut last_kf_request);
-                if consecutive_errors >= 3 {
+                if will_reset {
                     primary = None;
                     aux = None;
                     dual_pairs.clear();
+                    last_submitted_frame_id = None;
+                    session_emitted_frame = false;
+                    skipped_outputs = 0;
                     continue;
                 }
             } else {
@@ -1246,13 +1340,28 @@ pub fn run(
                     (track_id, 0, 0)
                 };
                 let conv = metal.as_mut().expect("checked above");
-                match conv.convert_dual_nv12_color32(
-                    &pri_image,
-                    &aux_image,
-                    width,
-                    height,
-                ) {
-                    Ok(pixels) => {
+                let conv_res = if let Some(mut recycled) = slot.checkout_image(width, height) {
+                    conv.convert_dual_nv12_into_color32_slice(
+                        &pri_image,
+                        &aux_image,
+                        width,
+                        height,
+                        recycled.pixels_mut(),
+                    )
+                    .map(|()| recycled)
+                } else {
+                    let mut pixels = Vec::new();
+                    conv.convert_dual_nv12_into_color32(
+                        &pri_image,
+                        &aux_image,
+                        width,
+                        height,
+                        &mut pixels,
+                    )
+                    .map(|()| egui::ColorImage::new([width as usize, height as usize], pixels))
+                };
+                match conv_res {
+                    Ok(color_image) => {
                         let pf = fourcc_label(CVPixelBufferGetPixelFormatType(&pri_image));
                         slot.set_decoder_info(
                             format!(
@@ -1263,14 +1372,15 @@ pub fn run(
                             pf,
                         );
                         slot.record_decode_us(started.elapsed().as_micros() as u32);
-                        slot.publish_color32_with_meta(
+                        slot.publish_color_image_with_meta(
                             publish_track,
                             publish_frame,
                             capture_pts_us,
                             width,
                             height,
-                            pixels,
+                            color_image,
                         );
+                        session_emitted_frame = true;
                     }
                     Err(err) => {
                         warn!("Metal Dual-NV12 conversion failed: {err}");
@@ -1289,13 +1399,16 @@ pub fn run(
                 dual_pairs.clear();
                 primary = None;
                 aux = None;
+                last_submitted_frame_id = None;
+                session_emitted_frame = false;
+                skipped_outputs = 0;
                 dual_rebuilds = dual_rebuilds.saturating_add(1);
                 if dual_rebuilds > MAX_DUAL_REBUILDS {
                     let reason = "VideoToolbox Dual-NV12 两路输出持续无法配对";
                     if ffmpeg_path.is_some() {
                         warn!("{reason}; switching to FFmpeg");
                         let primed = newest_keyframe.or(Some(chunk));
-                        ffmpeg::run(rx, slot, stop, ffmpeg_path, primed, declared);
+                        ffmpeg::run(rx.into_inner(), slot, stop, ffmpeg_path, primed, declared);
                         return;
                     } else {
                         slot.set_error(format!("{reason}，且未安装 ffmpeg"));
@@ -1312,16 +1425,30 @@ pub fn run(
             continue;
         }
 
+        // Decode-All, Convert-Latest: when a newer decodable frame is already queued, decode this
+        // intermediate frame with `Frame_DoNotOutputFrame` so the hardware DPB stays intact while
+        // skipping redundant Metal CSC + GPU sync + 4K CPU copy.
+        let skip_output = session_emitted_frame
+            && !need_primary_init
+            && skipped_outputs < MAX_CONSECUTIVE_SKIPPED_OUTPUTS
+            && rx.has_pending_allowed(&mut gate);
+        let decode_flags = if skip_output {
+            VTDecodeFrameFlags::Frame_DoNotOutputFrame
+        } else {
+            VTDecodeFrameFlags(0)
+        };
         let single_submission = submission_tokens.allocate();
         match pri_dec.decode_image(
             chunk.codec,
             &chunk.bitstream,
             chunk.is_keyframe,
             single_submission,
+            decode_flags,
         ) {
             Ok(Some(decoded)) => {
                 consecutive_errors = 0;
                 keyframe_create_failures = 0;
+                skipped_outputs = 0;
                 let (publish_track, publish_frame, capture_pts_us) =
                     if decoded.from_current_submission {
                         (
@@ -1337,13 +1464,34 @@ pub fn run(
                 let img = decoded.image;
                 let pf_code = CVPixelBufferGetPixelFormatType(&img);
                 if let Some(conv) = metal.as_mut() {
-                    match conv.convert_single_color32(
-                        &img,
-                        chunk.width,
-                        chunk.height,
-                        pri_dec.color_hint,
-                    ) {
-                        Ok(pixels) => {
+                    let conv_res =
+                        if let Some(mut recycled) = slot.checkout_image(chunk.width, chunk.height) {
+                            conv.convert_single_into_color32_slice(
+                                &img,
+                                chunk.width,
+                                chunk.height,
+                                pri_dec.color_hint,
+                                recycled.pixels_mut(),
+                            )
+                            .map(|()| recycled)
+                        } else {
+                            let mut pixels = Vec::new();
+                            conv.convert_single_into_color32(
+                                &img,
+                                chunk.width,
+                                chunk.height,
+                                pri_dec.color_hint,
+                                &mut pixels,
+                            )
+                            .map(|()| {
+                                egui::ColorImage::new(
+                                    [chunk.width as usize, chunk.height as usize],
+                                    pixels,
+                                )
+                            })
+                        };
+                    match conv_res {
+                        Ok(color_image) => {
                             slot.set_decoder_info(
                                 format!(
                                     "VideoToolbox {} + Metal ({:?}/{:?})",
@@ -1355,51 +1503,77 @@ pub fn run(
                                 fourcc_label(pf_code),
                             );
                             slot.record_decode_us(started.elapsed().as_micros() as u32);
-                            slot.publish_color32_with_meta(
+                            slot.publish_color_image_with_meta(
                                 publish_track,
                                 publish_frame,
                                 capture_pts_us,
                                 chunk.width,
                                 chunk.height,
-                                pixels,
+                                color_image,
                             );
+                            session_emitted_frame = true;
                         }
                         Err(err) => {
                             warn!("Metal CSC failed ({err}); falling back to 32BGRA VT session");
                             metal = None;
                             primary = None;
+                            last_submitted_frame_id = None;
+                            session_emitted_frame = false;
+                            skipped_outputs = 0;
                             request_kf(chunk.track_id, chunk.frame_id, &mut last_kf_request);
                         }
                     }
                 } else if let Some(frame) = unsafe { copy_bgra_cpu(&img, chunk.width, chunk.height) } {
                     slot.record_decode_us(started.elapsed().as_micros() as u32);
                     slot.publish_with_meta(publish_track, publish_frame, capture_pts_us, frame);
+                    session_emitted_frame = true;
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if skip_output {
+                    skipped_outputs = skipped_outputs.saturating_add(1);
+                }
+            }
             Err(err) => {
                 consecutive_errors += 1;
                 if chunk.is_keyframe {
                     keyframe_create_failures += 1;
                 }
-                warn!(
-                    consecutive_errors,
-                    keyframe_create_failures,
-                    is_keyframe = chunk.is_keyframe,
-                    "VideoToolbox decode failed: {err}"
-                );
+                let will_reset =
+                    chunk.is_keyframe || consecutive_errors >= SINGLE_MAX_NON_KEYFRAME_ERRORS;
+                if consecutive_errors == 1 || chunk.is_keyframe || will_reset {
+                    warn!(
+                        track_id = chunk.track_id,
+                        frame_id = chunk.frame_id,
+                        consecutive_errors,
+                        keyframe_create_failures,
+                        is_keyframe = chunk.is_keyframe,
+                        will_reset,
+                        "VideoToolbox decode failed: {err}"
+                    );
+                } else {
+                    debug!(
+                        track_id = chunk.track_id,
+                        frame_id = chunk.frame_id,
+                        consecutive_errors,
+                        "VideoToolbox decode failed while awaiting recovery: {err}"
+                    );
+                }
                 // If even keyframes fail in VideoToolbox, hand the stream to FFmpeg immediately.
                 if keyframe_create_failures >= 2 && ffmpeg_path.is_some() {
                     warn!("VideoToolbox failed on keyframes repeatedly; switching to FFmpeg");
                     let primed = newest_keyframe.or(Some(chunk));
-                    ffmpeg::run(rx, slot, stop, ffmpeg_path, primed, declared);
+                    ffmpeg::run(rx.into_inner(), slot, stop, ffmpeg_path, primed, declared);
                     return;
                 }
                 request_kf(chunk.track_id, chunk.frame_id, &mut last_kf_request);
-                // Keep the session alive across single P-frame glitches on Intra-Refresh streams;
-                // only tear down after repeated consecutive errors.
-                if consecutive_errors >= 4 {
+                // Keep the session alive across non-keyframe errors so cross-network RFI recovery
+                // frames without repeated parameter sets can heal cleanly without a ~700 ms reset.
+                if will_reset {
                     primary = None;
+                    last_submitted_frame_id = None;
+                    session_emitted_frame = false;
+                    skipped_outputs = 0;
                 }
             }
         }
@@ -1553,6 +1727,75 @@ mod tests {
         assert!(info.hardware, "HEVC 4:4:4 lossless should use hardware VT");
 
         // Check 1px alternating Red / Blue stripes stay sharply separated (zero 4:2:0 chroma bleed!)
+        let decoded = ready.image.as_raw();
+        let red_px = &decoded[(10 * w as usize + 10) * 4..][..4];
+        let blue_px = &decoded[(10 * w as usize + 11) * 4..][..4];
+        assert!(
+            red_px[0] > 220 && red_px[2] < 40,
+            "1px even stripe must stay pure red, got {red_px:?}"
+        );
+        assert!(
+            blue_px[2] > 220 && blue_px[0] < 40,
+            "1px odd stripe must stay pure blue, got {blue_px:?}"
+        );
+    }
+
+    #[test]
+    fn videotoolbox_metal_decodes_hevc_444_with_trailing_fec_zeros_and_aud() {
+        let (w, h) = (128u32, 96u32);
+        let src = synthetic_rgba_pattern(w as usize, h as usize);
+        let Some(encoded) = encode_single_frame_with_ffmpeg(
+            &src,
+            w,
+            h,
+            &[
+                "-vf",
+                "scale=in_color_matrix=bt709:out_color_matrix=bt709,format=yuv444p",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "lossless=1:repeat-headers=1:aud=1",
+                "-f",
+                "hevc",
+            ],
+        ) else {
+            return;
+        };
+
+        // Prepend an explicit HEVC AUD and append 53 bytes of GF(256) FEC zero padding.
+        let mut bitstream = vec![0, 0, 0, 1, 0x46, 0x01, 0x50];
+        bitstream.extend_from_slice(&encoded);
+        bitstream.extend_from_slice(&[0u8; 53]);
+
+        let (tx, rx) = mpsc::channel();
+        let slot = FrameSlot::new(None);
+        let stop = Arc::new(AtomicBool::new(false));
+        tx.send(EncodedChunk {
+            track_id: 1,
+            frame_id: 1,
+            bitstream: Bytes::from(bitstream),
+            aux_chroma_bitstream: None,
+            width: w,
+            height: h,
+            is_keyframe: true,
+            is_intra_refresh: false,
+            codec: VideoCodec::Hevc,
+            chroma: ChromaFormat::Yuv444Native,
+        })
+        .unwrap();
+        drop(tx);
+
+        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None, None);
+        let ready = slot
+            .take()
+            .expect("HEVC 4:4:4 frame with AUD + FEC trailing zeros must decode cleanly");
+        assert!(slot.error().is_none());
         let decoded = ready.image.as_raw();
         let red_px = &decoded[(10 * w as usize + 10) * 4..][..4];
         let blue_px = &decoded[(10 * w as usize + 11) * 4..][..4];

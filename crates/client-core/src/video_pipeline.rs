@@ -252,6 +252,12 @@ fn pending_dual_bytes(pending: &BTreeMap<u32, PendingDualPair>) -> usize {
     pending.values().map(PendingDualPair::staged_bytes).sum()
 }
 
+/// Returns `true` when `candidate` is strictly newer than `reference` under wrapping `u32` order.
+#[inline]
+fn is_newer_frame_id(candidate: u32, reference: u32) -> bool {
+    candidate != reference && candidate.wrapping_sub(reference) < (u32::MAX / 2)
+}
+
 /// Per-track demuxing state: configuration, FEC assembler, in-flight tracking and frame ordering.
 struct TrackPipelineState {
     /// Host-assigned track identifier.
@@ -266,7 +272,10 @@ struct TrackPipelineState {
     dual_pending: BTreeMap<u32, PendingDualPair>,
     /// Highest `frame_id` observed on any substream, used to detect skipped frames.
     highest_seen_frame_id: Option<u32>,
-    /// Highest delivered frame id, reported as `last_good_frame_id` in RFI feedback.
+    /// Highest `frame_id` actually emitted downstream to prevent late out-of-order P-frames from
+    /// rewinding decoder reference state.
+    last_emitted_frame_id: Option<u32>,
+    /// Highest contiguous/trusted delivered frame id, reported as `last_good_frame_id` in RFI feedback.
     last_good_frame_id: u32,
     /// Dedup marker for the last completely-unreceived frame gap RFI emitted, preventing storms
     /// while subsequent frames keep arriving before the host recovers.
@@ -287,6 +296,7 @@ impl TrackPipelineState {
             in_flight: BTreeMap::new(),
             dual_pending: BTreeMap::new(),
             highest_seen_frame_id: None,
+            last_emitted_frame_id: None,
             last_good_frame_id: 0,
             last_gap_rfi_damaged_frame_id: None,
             has_good_frame: false,
@@ -478,6 +488,13 @@ impl MultiTrackVideoDemuxer {
                 None => TrackConfigurationUpdate::Started,
             },
         };
+        if update == TrackConfigurationUpdate::Restarted {
+            state.last_emitted_frame_id = None;
+            state.last_good_frame_id = 0;
+            state.has_good_frame = false;
+            state.highest_seen_frame_id = None;
+            state.last_gap_rfi_damaged_frame_id = None;
+        }
         state.config = Some(config);
         update
     }
@@ -836,40 +853,72 @@ impl MultiTrackVideoDemuxer {
             };
 
             if let Some(frame) = assembled_opt {
-                track.delivered_format =
-                    Some((frame.codec, frame.chroma, frame.width, frame.height));
-                if !track.has_good_frame || frame.frame_id >= track.last_good_frame_id {
-                    track.last_good_frame_id = frame.frame_id;
-                    track.has_good_frame = true;
-                    if track
-                        .last_gap_rfi_damaged_frame_id
-                        .is_some_and(|damaged| frame.frame_id >= damaged)
+                // Drop late out-of-order predicted frames (for example delayed NACK arrivals) that
+                // are not newer than the frame already emitted downstream, so decoder DPB state
+                // never rewinds. Keyframes always establish a fresh restart point.
+                let is_stale_non_keyframe = !frame.is_keyframe
+                    && track
+                        .last_emitted_frame_id
+                        .is_some_and(|last| !is_newer_frame_id(frame.frame_id, last));
+                if is_stale_non_keyframe {
+                    let keep_after = track
+                        .last_emitted_frame_id
+                        .unwrap_or(frame.frame_id)
+                        .saturating_sub(16);
+                    track.in_flight.retain(|&(_, fid), _| fid >= keep_after);
+                    track.dual_pending.retain(|&fid, _| fid >= keep_after);
+                } else {
+                    track.delivered_format =
+                        Some((frame.codec, frame.chroma, frame.width, frame.height));
+                    track.last_emitted_frame_id = Some(frame.frame_id);
+
+                    // Advance `last_good_frame_id` only on the first frame, on a keyframe, or when
+                    // this frame is strictly contiguous with no earlier incomplete primary substream.
+                    let has_earlier_incomplete_primary = track.has_good_frame
+                        && track.in_flight.iter().any(|(&(sub, fid), meta)| {
+                            sub == 0
+                                && !meta.completed
+                                && is_newer_frame_id(frame.frame_id, fid)
+                                && is_newer_frame_id(fid, track.last_good_frame_id)
+                        });
+                    let is_contiguous_next = track.has_good_frame
+                        && frame.frame_id == track.last_good_frame_id.wrapping_add(1);
+                    if !track.has_good_frame
+                        || frame.is_keyframe
+                        || (is_contiguous_next && !has_earlier_incomplete_primary)
                     {
-                        track.last_gap_rfi_damaged_frame_id = None;
+                        track.last_good_frame_id = frame.frame_id;
+                        track.has_good_frame = true;
+                        if track
+                            .last_gap_rfi_damaged_frame_id
+                            .is_some_and(|damaged| !is_newer_frame_id(damaged, frame.frame_id))
+                        {
+                            track.last_gap_rfi_damaged_frame_id = None;
+                        }
                     }
+                    // Prune older tracking entries for this track
+                    let keep_after = frame.frame_id.saturating_sub(16);
+                    track.in_flight.retain(|&(_, fid), _| fid >= keep_after);
+                    track.dual_pending.retain(|&fid, _| fid >= keep_after);
+
+                    let frame_bytes = frame.primary_bitstream.len()
+                        + frame.aux_chroma_bitstream.as_ref().map_or(0, |b| b.len())
+                        + frame.dirty_tile_payload.as_ref().map_or(0, |b| b.len());
+
+                    self.frames_delivered += 1;
+                    if frame.fec_recovered {
+                        self.fec_recovered_frames += 1;
+                    }
+                    self.last_codec = Some(frame.codec);
+                    self.last_chroma = Some(frame.chroma);
+                    self.last_host_encode_us = frame.host_encode_us;
+                    self.last_network_transit_us = frame.network_transit_us;
+                    // Charge at least the triggering shard payload so tiny frames never record zero
+                    // bytes.
+                    self.record_recent_frame(now, frame_bytes.max(payload_len));
+
+                    out.frames.push(frame);
                 }
-                // Prune older tracking entries for this track
-                let keep_after = frame.frame_id.saturating_sub(16);
-                track.in_flight.retain(|&(_, fid), _| fid >= keep_after);
-                track.dual_pending.retain(|&fid, _| fid >= keep_after);
-
-                let frame_bytes = frame.primary_bitstream.len()
-                    + frame.aux_chroma_bitstream.as_ref().map_or(0, |b| b.len())
-                    + frame.dirty_tile_payload.as_ref().map_or(0, |b| b.len());
-
-                self.frames_delivered += 1;
-                if frame.fec_recovered {
-                    self.fec_recovered_frames += 1;
-                }
-                self.last_codec = Some(frame.codec);
-                self.last_chroma = Some(frame.chroma);
-                self.last_host_encode_us = frame.host_encode_us;
-                self.last_network_transit_us = frame.network_transit_us;
-                // Charge at least the triggering shard payload so tiny frames never record zero
-                // bytes.
-                self.record_recent_frame(now, frame_bytes.max(payload_len));
-
-                out.frames.push(frame);
             }
         }
 
@@ -1262,5 +1311,83 @@ mod tests {
             }
         }
         assert_eq!(gap_rfis, 1, "missing frame 11 must not spam duplicate RFIs");
+    }
+
+    #[test]
+    fn late_non_keyframe_is_dropped_and_gap_keeps_last_good_frame_id() {
+        let mut demuxer = MultiTrackVideoDemuxer::with_timeouts(
+            Duration::from_millis(12),
+            Duration::from_millis(45),
+        );
+        let packetizer = FecVideoPacketizer::new(0);
+        let tag = encode_format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444Native);
+        demuxer.configure_track(native_config(1));
+
+        // Frame 10 (keyframe) establishes last_good_frame_id = 10.
+        assert_eq!(push_frame(&mut demuxer, &packetizer, 1, 10, &[0x11; 64]).len(), 1);
+
+        // Frame 11 arrives only partially (missing remaining shards).
+        let f11 = packetizer
+            .packetize_frame(1, 0, 11, false, false, 500, tag, &[0x22; 4000])
+            .unwrap();
+        assert!(f11.len() > 1);
+        let out11 = demuxer
+            .push_shard(1000, 1500, f11[0].header, f11[0].payload.clone())
+            .unwrap();
+        assert!(out11.frames.is_empty());
+
+        // Frame 12 (non-keyframe) arrives complete ahead of frame 11. It is delivered, but
+        // last_good_frame_id must stay anchored at 10 because frame 11 is still missing.
+        let f12 = packetizer
+            .packetize_frame(1, 0, 12, false, false, 500, tag, &[0x33; 64])
+            .unwrap();
+        let out12 = demuxer
+            .push_shard(1000, 1500, f12[0].header, f12[0].payload.clone())
+            .unwrap();
+        assert_eq!(out12.frames.len(), 1);
+        assert_eq!(out12.frames[0].frame_id, 12);
+
+        // Late completion of frame 11 must be dropped instead of rewinding the decoder.
+        let mut late_emitted = Vec::new();
+        for shard in &f11[1..] {
+            let out = demuxer
+                .push_shard(1000, 1500, shard.header, shard.payload.clone())
+                .unwrap();
+            late_emitted.extend(out.frames);
+        }
+        assert!(
+            late_emitted.is_empty(),
+            "late out-of-order P-frame 11 must not be emitted after frame 12"
+        );
+
+        // Missing frame 13 partially, then timing out must report last_good_frame_id == 10.
+        let f13 = packetizer
+            .packetize_frame(1, 0, 13, false, false, 500, tag, &[0x44; 4000])
+            .unwrap();
+        let _ = demuxer
+            .push_shard(1000, 1500, f13[0].header, f13[0].payload.clone())
+            .unwrap();
+        let fbs = demuxer.poll_timeouts(Instant::now() + Duration::from_millis(100));
+        assert!(fbs.iter().any(|fb| matches!(
+            fb,
+            VideoFeedback::InvalidateReferenceFrame {
+                track_id: 1,
+                damaged_frame_id: 13,
+                last_good_frame_id: 10,
+            }
+        )));
+
+        // Restarting the track resets frame-id ordering so a new keyframe/P-frame at id 1 works.
+        assert_eq!(
+            demuxer.configure_track(VideoTrackConfig {
+                width: 1280,
+                height: 720,
+                ..native_config(1)
+            }),
+            TrackConfigurationUpdate::Restarted
+        );
+        let restarted_kf = push_frame(&mut demuxer, &packetizer, 1, 1, &[0x55; 64]);
+        assert_eq!(restarted_kf.len(), 1);
+        assert_eq!(restarted_kf[0].frame_id, 1);
     }
 }

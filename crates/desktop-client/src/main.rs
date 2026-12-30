@@ -404,12 +404,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return smoke::connect(cfg, target, args.smoke_secs, args.smoke_input);
     }
 
-    let options = eframe::NativeOptions {
+    let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])
             .with_min_inner_size([860.0, 560.0]),
         ..Default::default()
     };
+    // macOS WindowServer already composites every window tear-free; disabling blocking
+    // NSOpenGLCPSwapInterval prevents `swap_buffers` from stalling the main input/UI thread
+    // for up to 8.3-16.6 ms per viewport while `eframe` stays event-driven (`ControlFlow::Wait`).
+    options.glow_options.vsync = !cfg!(target_os = "macos");
     eframe::run_native(
         "PrismaDesk",
         options,

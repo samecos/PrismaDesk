@@ -72,6 +72,130 @@ pub fn cursor_image_rect(
     egui::Rect::from_min_size(egui::pos2(pos_x, pos_y), egui::vec2(cur_w, cur_h))
 }
 
+/// Computes the native OS hardware cursor size in logical points for the current tile scale.
+///
+/// Mirrors the sizing floor in [`cursor_image_rect`] so the OS cursor matches the remote screen
+/// scale on 1x/2x Retina and downscaled 4K views, clamped to `1..=128` points per axis.
+pub fn hardware_cursor_point_size(
+    tile_image_rect: egui::Rect,
+    remote_width: u32,
+    remote_height: u32,
+    shape_width: u16,
+    shape_height: u16,
+    ppp: f32,
+) -> [u16; 2] {
+    let scale_x = if remote_width > 0 {
+        tile_image_rect.width() / remote_width as f32
+    } else {
+        1.0
+    };
+    let scale_y = if remote_height > 0 {
+        tile_image_rect.height() / remote_height as f32
+    } else {
+        1.0
+    };
+    let ppp = ppp.max(1.0);
+    let w = (f32::from(shape_width) * scale_x)
+        .max(f32::from(shape_width) / ppp)
+        .round()
+        .clamp(1.0, 128.0) as u16;
+    let h = (f32::from(shape_height) * scale_y)
+        .max(f32::from(shape_height) / ppp)
+        .round()
+        .clamp(1.0, 128.0) as u16;
+    [w, h]
+}
+
+/// Builds an OS-native [`egui::CustomCursorImage`] scaled to `(target_width_pts, target_height_pts)`.
+///
+/// Returns `None` for empty dimensions or truncated pixel buffers. When `premultiply_alpha` is
+/// `true` (used on macOS where `NSBitmapImageRep` defaults to premultiplied RGBA), RGB channels
+/// are premultiplied by alpha to avoid bright fringes on translucent cursor shadows.
+#[allow(clippy::too_many_arguments)]
+pub fn build_hardware_cursor_image(
+    shape_width: u16,
+    shape_height: u16,
+    hotspot_x: u16,
+    hotspot_y: u16,
+    rgba: &[u8],
+    target_width_pts: u16,
+    target_height_pts: u16,
+    premultiply_alpha: bool,
+) -> Option<egui::CustomCursorImage> {
+    let src_w = usize::from(shape_width);
+    let src_h = usize::from(shape_height);
+    let dst_w = usize::from(target_width_pts.clamp(1, 128));
+    let dst_h = usize::from(target_height_pts.clamp(1, 128));
+    if src_w == 0 || src_h == 0 {
+        return None;
+    }
+    let needed = src_w.checked_mul(src_h)?.checked_mul(4)?;
+    if rgba.len() < needed {
+        return None;
+    }
+
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+    if src_w == dst_w && src_h == dst_h {
+        out.copy_from_slice(&rgba[..needed]);
+    } else {
+        for dy in 0..dst_h {
+            let sy = ((dy as f32 + 0.5) * src_h as f32 / dst_h as f32 - 0.5)
+                .clamp(0.0, src_h.saturating_sub(1) as f32);
+            let y0 = sy.floor() as usize;
+            let y1 = (y0 + 1).min(src_h - 1);
+            let wy = sy - y0 as f32;
+            for dx in 0..dst_w {
+                let sx = ((dx as f32 + 0.5) * src_w as f32 / dst_w as f32 - 0.5)
+                    .clamp(0.0, src_w.saturating_sub(1) as f32);
+                let x0 = sx.floor() as usize;
+                let x1 = (x0 + 1).min(src_w - 1);
+                let wx = sx - x0 as f32;
+
+                let p00 = &rgba[(y0 * src_w + x0) * 4..][..4];
+                let p10 = &rgba[(y0 * src_w + x1) * 4..][..4];
+                let p01 = &rgba[(y1 * src_w + x0) * 4..][..4];
+                let p11 = &rgba[(y1 * src_w + x1) * 4..][..4];
+
+                let w00 = (1.0 - wx) * (1.0 - wy);
+                let w10 = wx * (1.0 - wy);
+                let w01 = (1.0 - wx) * wy;
+                let w11 = wx * wy;
+
+                let dst = &mut out[(dy * dst_w + dx) * 4..][..4];
+                for c in 0..4 {
+                    let v = f32::from(p00[c]) * w00
+                        + f32::from(p10[c]) * w10
+                        + f32::from(p01[c]) * w01
+                        + f32::from(p11[c]) * w11;
+                    dst[c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+    }
+
+    if premultiply_alpha {
+        for px in out.chunks_exact_mut(4) {
+            let a = u16::from(px[3]);
+            if a < 255 {
+                px[0] = ((u16::from(px[0]) * a + 127) / 255) as u8;
+                px[1] = ((u16::from(px[1]) * a + 127) / 255) as u8;
+                px[2] = ((u16::from(px[2]) * a + 127) / 255) as u8;
+            }
+        }
+    }
+
+    let hot_x = ((f32::from(hotspot_x) * dst_w as f32 / src_w as f32).round() as i32)
+        .clamp(0, dst_w.saturating_sub(1) as i32) as u16;
+    let hot_y = ((f32::from(hotspot_y) * dst_h as f32 / src_h as f32).round() as i32)
+        .clamp(0, dst_h.saturating_sub(1) as i32) as u16;
+
+    Some(egui::CustomCursorImage {
+        rgba: std::sync::Arc::from(out),
+        size: [dst_w as u16, dst_h as u16],
+        hotspot: [hot_x, hot_y],
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,5 +269,42 @@ mod tests {
         );
         assert!((painted_hotspot.x - 1250.0).abs() < 0.001);
         assert!((painted_hotspot.y - 350.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn hardware_cursor_sizing_hotspot_scaling_and_premultiply() {
+        let tile = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(960.0, 540.0));
+        // 4K remote downscaled to 960x540 at 2x Retina: 32px cursor -> 16pt floor.
+        assert_eq!(
+            hardware_cursor_point_size(tile, 3840, 2160, 32, 32, 2.0),
+            [16, 16]
+        );
+        // Same tile at 1x display -> 32pt floor.
+        assert_eq!(
+            hardware_cursor_point_size(tile, 3840, 2160, 32, 32, 1.0),
+            [32, 32]
+        );
+        // Oversized cursor clamps to 128pt.
+        assert_eq!(
+            hardware_cursor_point_size(tile, 960, 540, 256, 200, 1.0),
+            [128, 128]
+        );
+
+        let mut src = vec![0u8; 4 * 4 * 4];
+        for px in src.chunks_exact_mut(4) {
+            px.copy_from_slice(&[200, 100, 50, 128]);
+        }
+        let same_size = build_hardware_cursor_image(4, 4, 2, 3, &src, 4, 4, true).unwrap();
+        assert_eq!(same_size.size, [4, 4]);
+        assert_eq!(same_size.hotspot, [2, 3]);
+        assert_eq!(&same_size.rgba[0..4], &[100, 50, 25, 128]);
+
+        let scaled = build_hardware_cursor_image(4, 4, 2, 3, &src, 2, 2, false).unwrap();
+        assert_eq!(scaled.size, [2, 2]);
+        assert_eq!(scaled.hotspot, [1, 1]);
+        assert_eq!(&scaled.rgba[0..4], &[200, 100, 50, 128]);
+
+        assert!(build_hardware_cursor_image(0, 4, 0, 0, &src, 4, 4, false).is_none());
+        assert!(build_hardware_cursor_image(4, 4, 0, 0, &src[..8], 4, 4, false).is_none());
     }
 }

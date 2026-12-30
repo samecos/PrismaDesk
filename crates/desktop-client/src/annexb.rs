@@ -55,12 +55,21 @@ impl<'a> Iterator for NalUnits<'a> {
     type Item = &'a [u8];
 
     /// Returns the next non-empty NAL unit slice, or `None` when the buffer is exhausted.
+    ///
+    /// Trailing `0x00` bytes before the next start code or at the end of the buffer (Annex-B
+    /// `zero_byte` / `trailing_zero_8bits` or GF(256) FEC shard zero padding) are stripped so a
+    /// NAL unit never ends in `0x00` per H.264 §7.4.1 / H.265 §7.4.2.2.
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             let (code_start, code_len) = find_start_code(self.data, self.next)?;
             let nal_start = code_start + code_len;
-            let nal_end = find_start_code(self.data, nal_start).map_or(self.data.len(), |(start, _)| start);
-            self.next = nal_start.max(nal_end);
+            let raw_end =
+                find_start_code(self.data, nal_start).map_or(self.data.len(), |(start, _)| start);
+            self.next = nal_start.max(raw_end);
+            let mut nal_end = raw_end;
+            while nal_end > nal_start && self.data[nal_end - 1] == 0 {
+                nal_end -= 1;
+            }
             if nal_end > nal_start {
                 return Some(&self.data[nal_start..nal_end]);
             }
@@ -99,6 +108,18 @@ pub fn is_parameter_set(nal_type: u8, codec: VideoCodec) -> bool {
     match codec {
         VideoCodec::Hevc => matches!(nal_type, 32..=34),
         VideoCodec::H264 | VideoCodec::Av1 => matches!(nal_type, 7 | 8),
+    }
+}
+
+/// Returns `true` for access-unit delimiter (AUD) and filler-data NAL units that VideoToolbox
+/// rejects or does not need in length-prefixed AVCC/HVCC samples.
+///
+/// H.264 uses types 9 (AUD) and 12 (Filler Data); HEVC uses types 35 (AUD) and 38 (Filler Data).
+pub fn is_aud_or_filler(nal_type: u8, codec: VideoCodec) -> bool {
+    match codec {
+        VideoCodec::Hevc => matches!(nal_type, 35 | 38),
+        VideoCodec::H264 => matches!(nal_type, 9 | 12),
+        VideoCodec::Av1 => false,
     }
 }
 
@@ -550,5 +571,57 @@ mod tests {
         assert!(annex_b_to_avcc(&source, &mut avcc, skip));
         assert_eq!(avcc, vec![0, 0, 0, 3, 0x65, 9, 9]);
         assert!(!annex_b_to_avcc(&[], &mut Vec::new(), |_| false));
+    }
+
+    #[test]
+    fn nal_units_strip_trailing_zero_padding_between_nals_and_from_fec() {
+        let mut stream = vec![0, 0, 0, 1, 0x40, 0x01];
+        // Multi-zero gap before the next start code (Annex-B trailing_zero_8bits + zero_byte).
+        stream.extend_from_slice(&[0, 0, 0, 0, 0, 1, 0x42, 0x02]);
+        // Adjacent empty start code followed by a slice and 37-byte FEC zero padding.
+        stream.extend_from_slice(&[0, 0, 1, 0, 0, 0, 1, 0x26, 0x01, 0xAA]);
+        stream.extend_from_slice(&[0u8; 37]);
+
+        let units: Vec<&[u8]> = nal_units(&stream).collect();
+        assert_eq!(
+            units,
+            vec![&[0x40, 0x01][..], &[0x42, 0x02][..], &[0x26, 0x01, 0xAA][..]]
+        );
+
+        // Large FEC zero tail (1000+ bytes) must also be stripped cleanly when converting to AVCC.
+        let mut big_padded = annex_b(&[&[0x26, 0x01, 0x55]]);
+        big_padded.extend_from_slice(&[0u8; 1200]);
+        let mut avcc = Vec::new();
+        assert!(annex_b_to_avcc(&big_padded, &mut avcc, |_| false));
+        assert_eq!(avcc, vec![0, 0, 0, 3, 0x26, 0x01, 0x55]);
+    }
+
+    #[test]
+    fn aud_and_filler_nals_are_filtered_per_codec() {
+        // H.264: AUD (9), Filler (12); SPS (7), PPS (8), IDR (5) kept.
+        assert!(is_aud_or_filler(9, VideoCodec::H264));
+        assert!(is_aud_or_filler(12, VideoCodec::H264));
+        assert!(!is_aud_or_filler(5, VideoCodec::H264));
+        assert!(!is_aud_or_filler(7, VideoCodec::H264));
+        // HEVC: AUD (35 -> 0x46), Filler (38 -> 0x4C); IDR_W_RADL (19 -> 0x26) kept.
+        assert!(is_aud_or_filler(35, VideoCodec::Hevc));
+        assert!(is_aud_or_filler(38, VideoCodec::Hevc));
+        assert!(!is_aud_or_filler(19, VideoCodec::Hevc));
+        assert!(!is_aud_or_filler(32, VideoCodec::Hevc));
+        assert!(!is_aud_or_filler(9, VideoCodec::Av1));
+
+        let hevc = annex_b(&[
+            &[0x46, 0x01, 0x50], // AUD (35)
+            &[0x40, 0x01],       // VPS (32)
+            &[0x4C, 0x01, 0xFF], // Filler (38)
+            &[0x26, 0x01, 0x77], // IDR_W_RADL (19)
+        ]);
+        let mut avcc = Vec::new();
+        let skip = |nal: &[u8]| {
+            let nt = nal_type(nal, VideoCodec::Hevc);
+            is_parameter_set(nt, VideoCodec::Hevc) || is_aud_or_filler(nt, VideoCodec::Hevc)
+        };
+        assert!(annex_b_to_avcc(&hevc, &mut avcc, skip));
+        assert_eq!(avcc, vec![0, 0, 0, 3, 0x26, 0x01, 0x77]);
     }
 }

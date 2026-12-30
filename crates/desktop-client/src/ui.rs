@@ -921,6 +921,8 @@ struct Viewer {
     remote: ViewerSession,
     /// Cached remote cursor texture and the shape hash it was uploaded for.
     cursor_texture: Option<(u64, egui::TextureHandle)>,
+    /// Cached OS-native hardware cursors (`Arc<[u8]>` stays stable so `egui-winit` dedupes in O(1)).
+    hw_cursor_cache: cursor_cache::CursorShapeFifo<(u16, u16, egui::CustomCursorImage)>,
     /// Display name (peer name or device id) shown in tabs and status lines.
     label: String,
     /// Human-readable description of the route used to reach this host.
@@ -1187,6 +1189,7 @@ impl Viewer {
                 };
                 update_satellite_slot_sink(&slot, track_id, sink, &mut self.satellite_sink_tracks);
             }
+            let mut latest_upload: Option<crate::decode::ReadyFrame> = None;
             loop {
                 let (ready, replay_takeover) = if let Some(frame) = preserved_takeover_frame.take()
                 {
@@ -1200,6 +1203,8 @@ impl Viewer {
                 // metric, watermark or binding commit.
                 if !track_output_generation_current(&self.remote.tracks, track_id, meta.generation)
                 {
+                    slot.recycle_image(ready.image);
+                    latest_upload = None;
                     break;
                 }
                 let pts_us = ready.capture_pts_us;
@@ -1219,33 +1224,6 @@ impl Viewer {
                     );
                 }
                 let size = (ready.width, ready.height);
-                let (target_rect, target_ppp) = match self.satellite_image_rects.get(&track_id) {
-                    Some(&(_, r, sat_ppp)) => (Some(r), sat_ppp),
-                    None => (self.track_rects.get(&track_id).map(|(_, r)| *r), ppp),
-                };
-                let tex_options =
-                    select_texture_options(size, target_rect, target_ppp, self.scale_mode);
-                let skip_main_gl_upload = cfg!(windows)
-                    && self.satellites_open
-                    && self.satellite_sink_tracks.contains(&track_id)
-                    && !main_paint_tracks.contains(&track_id)
-                    && !replay_takeover;
-                if !skip_main_gl_upload {
-                    match self.track_textures.get_mut(&track_id) {
-                        Some(tex) => tex.set(ready.image, tex_options),
-                        None => {
-                            let tex = ctx.load_texture(
-                                format!("remote-s{idx}-track-{track_id}"),
-                                ready.image,
-                                tex_options,
-                            );
-                            self.track_textures.insert(track_id, tex);
-                        }
-                    }
-                }
-                if !self.remote.tracks.note_uploaded(track_id, meta.generation) {
-                    break;
-                }
                 if pts_us > 0 {
                     self.audio_player
                         .clock()
@@ -1274,6 +1252,46 @@ impl Viewer {
                     // only fills in the watermark when the first frame reported none.
                     watermark.first_frame_pts_us = pts_us;
                 }
+                // Keep only the newest frame for OpenGL texture upload in this UI tick; superseded
+                // frames are recycled immediately without queueing redundant `glTexSubImage2D`.
+                if let Some(superseded) = latest_upload.replace(ready) {
+                    slot.recycle_image(superseded.image);
+                }
+            }
+            if let Some(ready) = latest_upload {
+                let size = (ready.width, ready.height);
+                let (target_rect, target_ppp) = match self.satellite_image_rects.get(&track_id) {
+                    Some(&(_, r, sat_ppp)) => (Some(r), sat_ppp),
+                    None => (self.track_rects.get(&track_id).map(|(_, r)| *r), ppp),
+                };
+                let tex_options =
+                    select_texture_options(size, target_rect, target_ppp, self.scale_mode);
+                let skip_main_gl_upload = cfg!(windows)
+                    && self.satellites_open
+                    && self.satellite_sink_tracks.contains(&track_id)
+                    && !main_paint_tracks.contains(&track_id);
+                if !skip_main_gl_upload {
+                    let new_res = [ready.width as usize, ready.height as usize];
+                    let img_data = egui::ImageData::Color(Arc::clone(&ready.image));
+                    match self.track_textures.get_mut(&track_id) {
+                        Some(tex) if tex.resolution() == new_res => {
+                            tex.set_partial([0, 0], img_data, tex_options);
+                        }
+                        Some(tex) => {
+                            tex.set(img_data, tex_options);
+                        }
+                        None => {
+                            let tex = ctx.load_texture(
+                                format!("remote-s{idx}-track-{track_id}"),
+                                img_data,
+                                tex_options,
+                            );
+                            self.track_textures.insert(track_id, tex);
+                        }
+                    }
+                }
+                slot.recycle_image(ready.image);
+                let _ = self.remote.tracks.note_uploaded(track_id, meta.generation);
             }
             if let Some(error) = slot.error() {
                 track_errors.push((track_id, error));
@@ -3856,6 +3874,7 @@ impl DesktopApp {
                         recovery_key: key,
                         remote,
                         cursor_texture: None,
+                        hw_cursor_cache: cursor_cache::CursorShapeFifo::default(),
                         label,
                         route,
                         track_textures: BTreeMap::new(),
@@ -5289,7 +5308,7 @@ impl DesktopApp {
     /// Draws the remote Multi-Screen Wall canvas: computes tile placements, updates
     /// `track_rects` for pointer hit-testing and paints each decoded track texture, the remote
     /// cursor and the per-screen status badge.
-    fn remote_canvas(&mut self, ui: &mut egui::Ui) {
+    fn remote_canvas(&mut self, ui: &mut egui::Ui) -> bool {
         let immersive = self.immersive_active();
         let hide_routine_osd = immersive || !self.show_canvas_osd;
         let pointer_over_bar = self.active_bar_rect.is_some_and(|rect| {
@@ -5313,8 +5332,87 @@ impl DesktopApp {
             compute_wall_placements(response.rect, &tile_specs, ppp, viewer.scale_mode);
 
         viewer.track_rects.clear();
+        for tile in &placements {
+            let current_binding = current_track_binding(viewer, tile.track_id);
+            let tile_arrived = current_binding.as_ref().is_some_and(|current| {
+                viewer.track_bindings.get(&tile.track_id) == Some(current)
+            });
+            if tile_arrived {
+                viewer
+                    .track_rects
+                    .insert(tile.track_id, (tile.display_id, tile.image_rect));
+            }
+        }
         let cursor = viewer.remote.cursor.snapshot();
         let mut cursor_drawn = false;
+        let pointer_pos = self
+            .raw_pointer_pos
+            .or_else(|| ui.input(|i| i.pointer.hover_pos()));
+        let hovered_tile_info =
+            pointer_pos.and_then(|pos| map_pointer_to_tile(&viewer.track_rects, pos));
+        // Compute hardware cursor eligibility upfront on the exact tile under the local pointer so
+        // the OS cursor tracks mouse movement at 0.00 ms without waiting for remote RTT or VSync.
+        let mut hw_cursor_active_on_main = false;
+        let mut hw_cursor_display_id: Option<u32> = None;
+        if viewer.captured
+            && !pin_bar_covers_pointer
+            && let Some((hovered_tid, hovered_sid, hovered_rect, _, _)) = hovered_tile_info
+        {
+            let hovered_did = hovered_sid as u32;
+            let hovered_tile_size = placements
+                .iter()
+                .find(|t| t.track_id == hovered_tid)
+                .map(|t| (t.width, t.height))
+                .or_else(|| viewer.track_sizes.get(&hovered_tid).copied())
+                .unwrap_or((0, 0));
+            hw_cursor_active_on_main = true;
+            hw_cursor_display_id = Some(hovered_did);
+            if cursor.has_updates
+                && cursor.visible
+                && let Some(shape) = &cursor.shape
+                && hovered_tile_size.0 > 0
+                && hovered_tile_size.1 > 0
+            {
+                let target_size = cursor_overlay::hardware_cursor_point_size(
+                    hovered_rect,
+                    hovered_tile_size.0,
+                    hovered_tile_size.1,
+                    shape.width,
+                    shape.height,
+                    ppp,
+                );
+                let cached = viewer
+                    .hw_cursor_cache
+                    .get(cursor.shape_hash)
+                    .filter(|(cw, ch, _)| *cw == target_size[0] && *ch == target_size[1])
+                    .map(|(_, _, img)| img.clone());
+                let hw_img = cached.or_else(|| {
+                    let built = cursor_overlay::build_hardware_cursor_image(
+                        shape.width,
+                        shape.height,
+                        shape.hotspot_x,
+                        shape.hotspot_y,
+                        &shape.rgba,
+                        target_size[0],
+                        target_size[1],
+                        cfg!(target_os = "macos"),
+                    )?;
+                    viewer.hw_cursor_cache.insert(
+                        cursor.shape_hash,
+                        (target_size[0], target_size[1], built.clone()),
+                    );
+                    Some(built)
+                });
+                ui.ctx().set_cursor_image(hw_img);
+            } else {
+                // Respect the host's hidden cursor state (e.g. headless Windows hosts without a
+                // physical mouse) or missing shape by keeping the local macOS default pointer.
+                ui.ctx().set_cursor_image(None);
+            }
+        } else {
+            ui.ctx().set_cursor_image(None);
+        }
+        let mut need_software_cursor_repaint = false;
         let switch_banner = viewer.display_switch.pending_target().map(|target| {
             format!(
                 "正在切换到{}（等待目标轨首帧，输入已暂停）",
@@ -5353,14 +5451,7 @@ impl DesktopApp {
             let multi_wall = placements.len() > 1;
             for tile in &placements {
                 let current_binding = current_track_binding(viewer, tile.track_id);
-                let tile_arrived = current_binding.as_ref().is_some_and(|current| {
-                    viewer.track_bindings.get(&tile.track_id) == Some(current)
-                });
-                if tile_arrived {
-                    viewer
-                        .track_rects
-                        .insert(tile.track_id, (tile.display_id, tile.image_rect));
-                }
+                let tile_arrived = viewer.track_rects.contains_key(&tile.track_id);
 
                 // Subtle frame border in multi-screen wall mode so monitor boundaries are crystal clear.
                 if multi_wall {
@@ -5395,17 +5486,22 @@ impl DesktopApp {
                         viewer.remote.recovery.first_frame(Instant::now());
                     }
 
-                    // Overlay decoupled 0ms remote hardware cursor onto whichever display owns
-                    // `cursor.surface_id`; never paint a stale display's cursor on this tile.
+                    // Overlay remote cursor onto whichever display owns `cursor.surface_id`, except
+                    // when the local OS hardware cursor is already driving that controlled tile.
                     let cursor_matches_tile = cursor.surface_id == tile.display_id as u64;
-                    if cursor_overlay::remote_cursor_should_paint(
-                        cursor.has_updates,
-                        cursor.visible,
-                        cursor.shape.is_some(),
-                        cursor_matches_tile,
-                        tile.width > 0 && tile.height > 0,
-                    ) && let Some(shape) = &cursor.shape
+                    let tile_uses_hw_cursor =
+                        hw_cursor_active_on_main && hw_cursor_display_id == Some(tile.display_id);
+                    if !tile_uses_hw_cursor
+                        && cursor_overlay::remote_cursor_should_paint(
+                            cursor.has_updates,
+                            cursor.visible,
+                            cursor.shape.is_some(),
+                            cursor_matches_tile,
+                            tile.width > 0 && tile.height > 0,
+                        )
+                        && let Some(shape) = &cursor.shape
                     {
+                        need_software_cursor_repaint = true;
                         let need_upload = viewer
                             .cursor_texture
                             .as_ref()
@@ -5530,19 +5626,30 @@ impl DesktopApp {
                 Some(pos) => map_pointer_to_tile(&viewer.track_rects, pos).is_some(),
                 None => response.hovered(),
             };
-            if cursor_overlay::hide_local_cursor(
-                cursor_drawn,
-                viewer.captured,
-                pointer_over_remote_tile,
-                pin_bar_covers_pointer,
-            ) {
+            if !hw_cursor_active_on_main
+                && cursor_overlay::hide_local_cursor(
+                    cursor_drawn,
+                    viewer.captured,
+                    pointer_over_remote_tile,
+                    pin_bar_covers_pointer,
+                )
+            {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
             }
+            viewer
+                .remote
+                .cursor
+                .set_hardware_cursor_active(hw_cursor_active_on_main && !need_software_cursor_repaint);
         }
+        need_software_cursor_repaint
     }
     /// Renders shared-texture egui viewport satellite windows on non-Windows platforms (macOS).
     /// On Windows `viewport_windows()` is always empty so this returns immediately.
-    fn draw_viewport_satellites(&mut self, ctx: &egui::Context) {
+    fn draw_viewport_satellites(
+        &mut self,
+        ctx: &egui::Context,
+        main_sw_cursor_session: Option<SessionId>,
+    ) {
         let now = Instant::now();
         let mode = self.cfg.projection_display_mode;
 
@@ -5606,6 +5713,8 @@ impl DesktopApp {
                 PrivacyModePhase::Unconfirmed => "🕶 未确认".to_string(),
             };
             let privacy_summary = self.sessions[idx].privacy.component_summary();
+            let mut any_sat_hw_cursor = false;
+            let mut any_sat_sw_cursor = false;
 
             for win in windows {
                 let vp_id = egui::ViewportId::from_hash_of((
@@ -5806,15 +5915,87 @@ impl DesktopApp {
                             }
 
                             let cursor = viewer.remote.cursor.snapshot();
+                            let sat_pointer_pos = ui.input(|i| i.pointer.hover_pos());
+                            let sat_prev_bar_rect =
+                                viewer.satellite_pin_bar_rects.get(&win.display_id).copied();
+                            let sat_over_bar_now = viewer
+                                .satellite_pin_bars
+                                .get(&win.display_id)
+                                .is_some_and(EdgeHoverGate::is_visible)
+                                && sat_pointer_pos.is_some_and(|p| {
+                                    sat_prev_bar_rect.is_some_and(|r| r.expand(6.0).contains(p))
+                                });
+                            let sat_pointer_in_image =
+                                sat_pointer_pos.is_some_and(|p| image_rect.contains(p));
+                            let sat_controls_pointer = (focused
+                                || hovered
+                                || dragged
+                                || viewer.satellite_pointer_down.contains(&win.display_id))
+                                && !sat_over_bar_now
+                                && sat_pointer_in_image;
+                            let mut sat_hw_cursor_active = false;
+                            if sat_controls_pointer {
+                                sat_hw_cursor_active = true;
+                                if cursor.has_updates
+                                    && cursor.visible
+                                    && let Some(shape) = &cursor.shape
+                                    && frame_size.0 > 0
+                                    && frame_size.1 > 0
+                                {
+                                    let target_size = cursor_overlay::hardware_cursor_point_size(
+                                        image_rect,
+                                        frame_size.0,
+                                        frame_size.1,
+                                        shape.width,
+                                        shape.height,
+                                        vp_ppp,
+                                    );
+                                    let cached = viewer
+                                        .hw_cursor_cache
+                                        .get(cursor.shape_hash)
+                                        .filter(|(cw, ch, _)| {
+                                            *cw == target_size[0] && *ch == target_size[1]
+                                        })
+                                        .map(|(_, _, img)| img.clone());
+                                    let hw_img = cached.or_else(|| {
+                                        let built = cursor_overlay::build_hardware_cursor_image(
+                                            shape.width,
+                                            shape.height,
+                                            shape.hotspot_x,
+                                            shape.hotspot_y,
+                                            &shape.rgba,
+                                            target_size[0],
+                                            target_size[1],
+                                            cfg!(target_os = "macos"),
+                                        )?;
+                                        viewer.hw_cursor_cache.insert(
+                                            cursor.shape_hash,
+                                            (target_size[0], target_size[1], built.clone()),
+                                        );
+                                        Some(built)
+                                    });
+                                    ui.ctx().set_cursor_image(hw_img);
+                                } else {
+                                    // Respect hidden/missing remote cursor by keeping the native
+                                    // macOS default pointer instead of hiding it completely.
+                                    ui.ctx().set_cursor_image(None);
+                                }
+                            } else {
+                                ui.ctx().set_cursor_image(None);
+                            }
+
                             let cursor_matches_tile = cursor.surface_id == u64::from(win.display_id);
-                            if cursor_overlay::remote_cursor_should_paint(
-                                cursor.has_updates,
-                                cursor.visible,
-                                cursor.shape.is_some(),
-                                cursor_matches_tile,
-                                frame_size.0 > 0 && frame_size.1 > 0,
-                            ) && let Some(shape) = &cursor.shape
+                            if !sat_hw_cursor_active
+                                && cursor_overlay::remote_cursor_should_paint(
+                                    cursor.has_updates,
+                                    cursor.visible,
+                                    cursor.shape.is_some(),
+                                    cursor_matches_tile,
+                                    frame_size.0 > 0 && frame_size.1 > 0,
+                                )
+                                && let Some(shape) = &cursor.shape
                             {
+                                any_sat_sw_cursor = true;
                                 let need_upload = viewer
                                     .cursor_texture
                                     .as_ref()
@@ -5857,6 +6038,9 @@ impl DesktopApp {
                                         cursor_drawn = true;
                                     }
                                 }
+                            }
+                            if sat_hw_cursor_active {
+                                any_sat_hw_cursor = true;
                             }
                         } else {
                             painter.text(
@@ -6026,6 +6210,7 @@ impl DesktopApp {
                         // live remote surface when the remote hardware cursor is painted, and
                         // immediately restore the default arrow over the connection bar.
                         if over_bar {
+                            ui.ctx().set_cursor_image(None);
                             ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
                         } else if hovered && cursor_drawn {
                             ui.ctx().set_cursor_icon(egui::CursorIcon::None);
@@ -6197,6 +6382,17 @@ impl DesktopApp {
                     );
                 }
             }
+            if any_sat_sw_cursor {
+                self.sessions[idx]
+                    .remote
+                    .cursor
+                    .set_hardware_cursor_active(false);
+            } else if any_sat_hw_cursor && main_sw_cursor_session != Some(session_id) {
+                self.sessions[idx]
+                    .remote
+                    .cursor
+                    .set_hardware_cursor_active(true);
+            }
         }
 
         if let Some((sid, did)) = focus_secondary_claim {
@@ -6238,6 +6434,10 @@ impl eframe::App for DesktopApp {
     /// revealed, drives cross-platform viewport satellite windows, and schedules the next repaint.
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll();
+        for viewer in &self.sessions {
+            viewer.remote.cursor.set_hardware_cursor_active(false);
+        }
+        let mut main_sw_cursor_session: Option<SessionId> = None;
         if ui.input(|i| i.viewport().fullscreen) == Some(true) {
             self.fullscreen_sequencer
                 .notify_entered_root(Instant::now());
@@ -6283,7 +6483,10 @@ impl eframe::App for DesktopApp {
                 } else {
                     pin_bar_needs_tick = self.update_pin_bar_gate(ui.ctx().content_rect());
                     egui::CentralPanel::no_frame().show(ui, |ui| {
-                        self.remote_canvas(ui);
+                        if self.remote_canvas(ui) {
+                            main_sw_cursor_session =
+                                Some(self.sessions[self.active_session_idx].session_id);
+                        }
                     });
                     let show_bar = if self.immersive_active() {
                         self.pin_bar.is_visible() || self.session_popover.is_some()
@@ -6324,7 +6527,7 @@ impl eframe::App for DesktopApp {
         {
             dialogs::draw_connecting_modal(ui.ctx(), &attempt.label);
         }
-        self.draw_viewport_satellites(ui.ctx());
+        self.draw_viewport_satellites(ui.ctx(), main_sw_cursor_session);
         let has_viewport_satellites = self
             .sessions
             .iter()

@@ -985,13 +985,13 @@ impl MetalConverter {
 
     /// Zero-intermediate-copy Metal CSC directly into a 4-byte-aligned `Vec<egui::Color32>`.
     ///
-    /// Uses `Self::dispatch_single_only` for the fast path. When the clean dimensions yield
-    /// zero pixels it falls back to [`Self::convert_single_into`] and converts the temporary byte
-    /// buffer through `DecodedFrame_bytes_to_color32`.
+    /// Delegates to [`Self::convert_single_into_color32`], handling 0-plane, 2-plane and 3-plane
+    /// buffers in a single GPU-to-CPU copy.
     ///
     /// # Errors
     ///
-    /// Returns an error when conversion fails on the direct path and its fallback.
+    /// Returns an error when conversion fails.
+    #[allow(dead_code)]
     pub fn convert_single_color32(
         &mut self,
         image: &CVImageBuffer,
@@ -999,27 +999,242 @@ impl MetalConverter {
         clean_height: u32,
         hint: ColorHint,
     ) -> Result<Vec<egui::Color32>, String> {
-        let mut raw_bytes = Vec::new();
-        // Run compute into `self.output_buf`, then copy once straight into `Vec<egui::Color32>`.
-        let pixel_count = (clean_width as usize).saturating_mul(clean_height as usize);
-        if pixel_count == 0 {
-            self.convert_single_into(image, clean_width, clean_height, hint, &mut raw_bytes)?;
-            return Ok(DecodedFrame_bytes_to_color32(&raw_bytes));
-        }
-        self.dispatch_single_only(image, clean_width, clean_height, hint)
+        let mut out = Vec::new();
+        self.convert_single_into_color32(image, clean_width, clean_height, hint, &mut out)?;
+        Ok(out)
+    }
+
+    /// Zero-intermediate-copy Metal CSC writing directly into a caller-owned `Vec<egui::Color32>`.
+    ///
+    /// Supports single-plane (0 planes), bi-planar (2 planes) and tri-planar (3 planes, e.g.
+    /// HEVC 4:4:4 RExt) buffers directly via a single copy from the shared Metal output buffer,
+    /// eliminating intermediate `Vec<u8>` allocations and second copies.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for empty dimensions, unsupported formats/plane counts, overflow, or
+    /// Metal dispatch failures.
+    pub fn convert_single_into_color32(
+        &mut self,
+        image: &CVImageBuffer,
+        clean_width: u32,
+        clean_height: u32,
+        hint: ColorHint,
+        out: &mut Vec<egui::Color32>,
+    ) -> Result<(), String> {
+        self.convert_single_inner(image, clean_width, clean_height, hint, Color32Out::Vec(out))
+    }
+
+    /// Zero-intermediate-copy Metal CSC writing directly into an existing `ColorImage` slice
+    /// (`image.pixels_mut()`), keeping resident 4K pages hot with zero allocations.
+    pub fn convert_single_into_color32_slice(
+        &mut self,
+        image: &CVImageBuffer,
+        clean_width: u32,
+        clean_height: u32,
+        hint: ColorHint,
+        out: &mut [egui::Color32],
+    ) -> Result<(), String> {
+        self.convert_single_inner(image, clean_width, clean_height, hint, Color32Out::Slice(out))
+    }
+
+    fn convert_single_inner(
+        &mut self,
+        image: &CVImageBuffer,
+        clean_width: u32,
+        clean_height: u32,
+        hint: ColorHint,
+        mut out: Color32Out<'_>,
+    ) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let pf = CVPixelBufferGetPixelFormatType(image);
+            let plane_count = CVPixelBufferGetPlaneCount(image);
+            let buf_w = CVPixelBufferGetWidth(image);
+            let buf_h = CVPixelBufferGetHeight(image);
+            let out_w = if clean_width > 0 {
+                (clean_width as usize).min(buf_w)
+            } else {
+                buf_w
+            };
+            let out_h = if clean_height > 0 {
+                (clean_height as usize).min(buf_h)
+            } else {
+                buf_h
+            };
+            if out_w == 0 || out_h == 0 {
+                return Err(format!(
+                    "empty frame dimensions: clean={clean_width}x{clean_height}, buffer={buf_w}x{buf_h}"
+                ));
+            }
+            let pixel_count = out_w.checked_mul(out_h).ok_or("pixel count overflow")?;
+            let byte_len = checked_rgba_bytes(out_w, out_h)?;
+
+            match plane_count {
+                0 => {
+                    let (mtl_fmt, cpu_fallback_swap) = match pf {
+                        kCVPixelFormatType_32BGRA => (MTLPixelFormat::BGRA8Unorm, Some(true)),
+                        kCVPixelFormatType_Lossless_32BGRA | kCVPixelFormatType_Lossy_32BGRA => {
+                            (MTLPixelFormat::BGRA8Unorm, None)
+                        }
+                        kCVPixelFormatType_32RGBA => (MTLPixelFormat::RGBA8Unorm, Some(false)),
+                        _ => {
+                            return Err(format!(
+                                "unsupported single-plane CVImageBuffer format '{}' (0x{pf:08x})",
+                                fourcc_string(pf)
+                            ));
+                        }
+                    };
+                    self.ensure_output_buffer(byte_len)?;
+                    match self.bind_plane(image, mtl_fmt, buf_w, buf_h, 0) {
+                        Ok(plane) => {
+                            let uniforms = ConvertUniforms {
+                                out_width: out_w as u32,
+                                out_height: out_h as u32,
+                                luma_width: buf_w as u32,
+                                luma_height: buf_h as u32,
+                                color_mode: COLOR_MODE_BT709_FULL,
+                                is_10bit: 0,
+                                _pad0: 0,
+                                _pad1: 0,
+                            };
+                            let res = self.run_compute_into_color32(
+                                &*self.pipe_bgra,
+                                &[&*plane.mtl_tex],
+                                &uniforms,
+                                out_w,
+                                out_h,
+                                pixel_count,
+                                &mut out,
+                            );
+                            drop(plane);
+                            self.texture_cache.flush(0);
+                            res
+                        }
+                        Err(metal_err) => {
+                            if let Some(swap_rb) = cpu_fallback_swap {
+                                let mut fallback = Vec::new();
+                                copy_cpu_rgba_or_bgra(image, out_w, out_h, swap_rb, &mut fallback)?;
+                                out.copy_from_bytes(&fallback)
+                            } else {
+                                Err(metal_err)
+                            }
+                        }
+                    }
+                }
+                2 => {
+                    let w0 = CVPixelBufferGetWidthOfPlane(image, 0);
+                    let h0 = CVPixelBufferGetHeightOfPlane(image, 0);
+                    let w1 = CVPixelBufferGetWidthOfPlane(image, 1);
+                    let h1 = CVPixelBufferGetHeightOfPlane(image, 1);
+                    if w0 == 0 || h0 == 0 || w1 == 0 || h1 == 0 {
+                        return Err(format!(
+                            "invalid bi-planar dimensions: plane0={w0}x{h0}, plane1={w1}x{h1}"
+                        ));
+                    }
+                    let (fmt_y, fmt_uv) = biplanar_metal_formats(pf);
+                    let is_444 = w1 >= w0 && h1 >= h0;
+                    let color_mode = detect_color_mode(image, pf, hint);
+                    let uniforms = ConvertUniforms {
+                        out_width: out_w as u32,
+                        out_height: out_h as u32,
+                        luma_width: w0 as u32,
+                        luma_height: h0 as u32,
+                        color_mode,
+                        is_10bit: u32::from(is_10bit_fourcc(pf)),
+                        _pad0: 0,
+                        _pad1: 0,
+                    };
+                    self.ensure_output_buffer(byte_len)?;
+                    let res = {
+                        let p0 = self.bind_plane(image, fmt_y, w0, h0, 0)?;
+                        let p1 = self.bind_plane(image, fmt_uv, w1, h1, 1)?;
+                        let pipeline = if is_444 {
+                            &*self.pipe_biplanar_444
+                        } else {
+                            &*self.pipe_biplanar_420
+                        };
+                        self.run_compute_into_color32(
+                            pipeline,
+                            &[&*p0.mtl_tex, &*p1.mtl_tex],
+                            &uniforms,
+                            out_w,
+                            out_h,
+                            pixel_count,
+                            &mut out,
+                        )
+                    };
+                    self.texture_cache.flush(0);
+                    res
+                }
+                3 => {
+                    let w0 = CVPixelBufferGetWidthOfPlane(image, 0);
+                    let h0 = CVPixelBufferGetHeightOfPlane(image, 0);
+                    let w1 = CVPixelBufferGetWidthOfPlane(image, 1);
+                    let h1 = CVPixelBufferGetHeightOfPlane(image, 1);
+                    let w2 = CVPixelBufferGetWidthOfPlane(image, 2);
+                    let h2 = CVPixelBufferGetHeightOfPlane(image, 2);
+                    if w0 == 0 || h0 == 0 || w1 == 0 || h1 == 0 || w2 == 0 || h2 == 0 {
+                        return Err(format!(
+                            "invalid tri-planar dimensions: p0={w0}x{h0}, p1={w1}x{h1}, p2={w2}x{h2}"
+                        ));
+                    }
+                    let fmt = if is_16bit_fourcc(pf) {
+                        MTLPixelFormat::R16Unorm
+                    } else {
+                        MTLPixelFormat::R8Unorm
+                    };
+                    let is_444 = w1 >= w0 && h1 >= h0 && w2 >= w0 && h2 >= h0;
+                    let color_mode = detect_color_mode(image, pf, hint);
+                    let uniforms = ConvertUniforms {
+                        out_width: out_w as u32,
+                        out_height: out_h as u32,
+                        luma_width: w0 as u32,
+                        luma_height: h0 as u32,
+                        color_mode,
+                        is_10bit: u32::from(is_10bit_fourcc(pf)),
+                        _pad0: 0,
+                        _pad1: 0,
+                    };
+                    self.ensure_output_buffer(byte_len)?;
+                    let res = {
+                        let p0 = self.bind_plane(image, fmt, w0, h0, 0)?;
+                        let p1 = self.bind_plane(image, fmt, w1, h1, 1)?;
+                        let p2 = self.bind_plane(image, fmt, w2, h2, 2)?;
+                        let pipeline = if is_444 {
+                            &*self.pipe_triplanar_444
+                        } else {
+                            &*self.pipe_triplanar_420
+                        };
+                        self.run_compute_into_color32(
+                            pipeline,
+                            &[&*p0.mtl_tex, &*p1.mtl_tex, &*p2.mtl_tex],
+                            &uniforms,
+                            out_w,
+                            out_h,
+                            pixel_count,
+                            &mut out,
+                        )
+                    };
+                    self.texture_cache.flush(0);
+                    res
+                }
+                _ => Err(format!(
+                    "unsupported CVImageBuffer format '{}' (0x{pf:08x}) with {plane_count} planes",
+                    fourcc_string(pf)
+                )),
+            }
+        })
     }
 
     /// Zero-intermediate-copy Metal Dual-NV12 4:4:4 reconstruction directly into `Vec<egui::Color32>`.
     ///
-    /// Requires both buffers to be bi-planar with non-zero plane dimensions. The output aperture
-    /// is clamped by `clean_width`/`clean_height` as in [`Self::convert_dual_nv12`], the
-    /// `dual_nv12_to_rgba` kernel runs in BT.709 full range, and the shared output buffer is copied
-    /// into the returned vector after GPU completion.
+    /// Delegates to [`Self::convert_dual_nv12_into_color32`].
     ///
     /// # Errors
     ///
     /// Returns an error when either buffer has fewer than two planes, plane dimensions are
     /// invalid, the pixel count overflows, or Metal binding and dispatch fail.
+    #[allow(dead_code)]
     pub fn convert_dual_nv12_color32(
         &mut self,
         primary: &CVImageBuffer,
@@ -1027,6 +1242,51 @@ impl MetalConverter {
         clean_width: u32,
         clean_height: u32,
     ) -> Result<Vec<egui::Color32>, String> {
+        let mut out = Vec::new();
+        self.convert_dual_nv12_into_color32(primary, aux, clean_width, clean_height, &mut out)?;
+        Ok(out)
+    }
+
+    /// Zero-intermediate-copy Metal Dual-NV12 4:4:4 reconstruction writing directly into a
+    /// caller-owned `Vec<egui::Color32>`.
+    pub fn convert_dual_nv12_into_color32(
+        &mut self,
+        primary: &CVImageBuffer,
+        aux: &CVImageBuffer,
+        clean_width: u32,
+        clean_height: u32,
+        out: &mut Vec<egui::Color32>,
+    ) -> Result<(), String> {
+        self.convert_dual_nv12_inner(primary, aux, clean_width, clean_height, Color32Out::Vec(out))
+    }
+
+    /// Zero-intermediate-copy Metal Dual-NV12 4:4:4 reconstruction writing directly into an
+    /// existing `ColorImage` slice (`image.pixels_mut()`), keeping resident 4K pages hot.
+    pub fn convert_dual_nv12_into_color32_slice(
+        &mut self,
+        primary: &CVImageBuffer,
+        aux: &CVImageBuffer,
+        clean_width: u32,
+        clean_height: u32,
+        out: &mut [egui::Color32],
+    ) -> Result<(), String> {
+        self.convert_dual_nv12_inner(
+            primary,
+            aux,
+            clean_width,
+            clean_height,
+            Color32Out::Slice(out),
+        )
+    }
+
+    fn convert_dual_nv12_inner(
+        &mut self,
+        primary: &CVImageBuffer,
+        aux: &CVImageBuffer,
+        clean_width: u32,
+        clean_height: u32,
+        mut out: Color32Out<'_>,
+    ) -> Result<(), String> {
         autoreleasepool(|_| {
             let planes0 = CVPixelBufferGetPlaneCount(primary);
             let planes1 = CVPixelBufferGetPlaneCount(aux);
@@ -1048,8 +1308,16 @@ impl MetalConverter {
 
             let max_w = p0_w0.min(p1_w0);
             let max_h = p0_h0.min(p1_h0);
-            let out_w = if clean_width > 0 { (clean_width as usize).min(max_w) } else { max_w };
-            let out_h = if clean_height > 0 { (clean_height as usize).min(max_h) } else { max_h };
+            let out_w = if clean_width > 0 {
+                (clean_width as usize).min(max_w)
+            } else {
+                max_w
+            };
+            let out_h = if clean_height > 0 {
+                (clean_height as usize).min(max_h)
+            } else {
+                max_h
+            };
             if out_w == 0 || out_h == 0 || p0_w1 == 0 || p0_h1 == 0 || p1_w1 == 0 || p1_h1 == 0 {
                 return Err("invalid Dual-NV12 dimensions".into());
             }
@@ -1073,13 +1341,19 @@ impl MetalConverter {
                 let tex0_uv = self.bind_plane(primary, fmt0_uv, p0_w1, p0_h1, 1)?;
                 let tex1_y = self.bind_plane(aux, fmt1_y, p1_w0, p1_h0, 0)?;
                 let tex1_uv = self.bind_plane(aux, fmt1_uv, p1_w1, p1_h1, 1)?;
-                self.run_compute_color32(
+                self.run_compute_into_color32(
                     &*self.pipe_dual_nv12,
-                    &[&*tex0_y.mtl_tex, &*tex0_uv.mtl_tex, &*tex1_y.mtl_tex, &*tex1_uv.mtl_tex],
+                    &[
+                        &*tex0_y.mtl_tex,
+                        &*tex0_uv.mtl_tex,
+                        &*tex1_y.mtl_tex,
+                        &*tex1_uv.mtl_tex,
+                    ],
                     &uniforms,
                     out_w,
                     out_h,
                     pixel_count,
+                    &mut out,
                 )
             };
             self.texture_cache.flush(0);
@@ -1087,83 +1361,8 @@ impl MetalConverter {
         })
     }
 
-    /// Metal-only conversion path for [`Self::convert_single_color32`].
-    ///
-    /// Two-plane buffers are dispatched directly through the bi-planar kernels; any other plane
-    /// count falls back to [`Self::convert_single_into`] followed by byte-to-color conversion.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error on empty output dimensions, size overflow, Metal failures, or fallback
-    /// conversion failures.
-    fn dispatch_single_only(
-        &mut self,
-        image: &CVImageBuffer,
-        clean_width: u32,
-        clean_height: u32,
-        hint: ColorHint,
-    ) -> Result<Vec<egui::Color32>, String> {
-        autoreleasepool(|_| {
-            let pf = CVPixelBufferGetPixelFormatType(image);
-            let plane_count = CVPixelBufferGetPlaneCount(image);
-            let buf_w = CVPixelBufferGetWidth(image);
-            let buf_h = CVPixelBufferGetHeight(image);
-            let out_w = if clean_width > 0 { (clean_width as usize).min(buf_w) } else { buf_w };
-            let out_h = if clean_height > 0 { (clean_height as usize).min(buf_h) } else { buf_h };
-            if out_w == 0 || out_h == 0 {
-                return Err("empty frame dimensions".into());
-            }
-            let pixel_count = out_w.checked_mul(out_h).ok_or("pixel count overflow")?;
-            let byte_len = checked_rgba_bytes(out_w, out_h)?;
-
-            if plane_count == 2 {
-                let w0 = CVPixelBufferGetWidthOfPlane(image, 0);
-                let h0 = CVPixelBufferGetHeightOfPlane(image, 0);
-                let w1 = CVPixelBufferGetWidthOfPlane(image, 1);
-                let h1 = CVPixelBufferGetHeightOfPlane(image, 1);
-                let (fmt_y, fmt_uv) = biplanar_metal_formats(pf);
-                let is_444 = w1 >= w0 && h1 >= h0;
-                let color_mode = detect_color_mode(image, pf, hint);
-                let uniforms = ConvertUniforms {
-                    out_width: out_w as u32,
-                    out_height: out_h as u32,
-                    luma_width: w0 as u32,
-                    luma_height: h0 as u32,
-                    color_mode,
-                    is_10bit: u32::from(is_10bit_fourcc(pf)),
-                    _pad0: 0,
-                    _pad1: 0,
-                };
-                self.ensure_output_buffer(byte_len)?;
-                let res = {
-                    let p0 = self.bind_plane(image, fmt_y, w0, h0, 0)?;
-                    let p1 = self.bind_plane(image, fmt_uv, w1, h1, 1)?;
-                    let pipeline = if is_444 {
-                        &*self.pipe_biplanar_444
-                    } else {
-                        &*self.pipe_biplanar_420
-                    };
-                    self.run_compute_color32(
-                        pipeline,
-                        &[&*p0.mtl_tex, &*p1.mtl_tex],
-                        &uniforms,
-                        out_w,
-                        out_h,
-                        pixel_count,
-                    )
-                };
-                self.texture_cache.flush(0);
-                return res;
-            }
-
-            let mut fallback = Vec::new();
-            self.convert_single_into(image, clean_width, clean_height, hint, &mut fallback)?;
-            Ok(DecodedFrame_bytes_to_color32(&fallback))
-        })
-    }
-
-    /// Encodes `pipeline` over `textures` with `uniforms`, waits for GPU completion, and returns
-    /// `pixel_count` pixels copied from the shared output buffer as `Vec<egui::Color32>`.
+    /// Encodes `pipeline` over `textures` with `uniforms`, waits for GPU completion, and copies
+    /// `pixel_count` pixels from the shared output buffer straight into `out`.
     ///
     /// Uses 16x16 thread groups; `pixel_count * 4` bytes must fit in the output buffer allocated
     /// by `ensure_output_buffer`.
@@ -1172,7 +1371,8 @@ impl MetalConverter {
     ///
     /// Returns an error when the output buffer is missing, the command buffer or compute encoder
     /// cannot be created, or the GPU command buffer fails.
-    fn run_compute_color32(
+    #[allow(clippy::too_many_arguments)]
+    fn run_compute_into_color32(
         &self,
         pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
         textures: &[&ProtocolObject<dyn MTLTexture>],
@@ -1180,7 +1380,8 @@ impl MetalConverter {
         out_w: usize,
         out_h: usize,
         pixel_count: usize,
-    ) -> Result<Vec<egui::Color32>, String> {
+        out: &mut Color32Out<'_>,
+    ) -> Result<(), String> {
         let out_buf = self
             .output_buf
             .as_ref()
@@ -1238,39 +1439,68 @@ impl MetalConverter {
             return Err(format!("Metal compute dispatch failed: {msg}"));
         }
 
-        let mut out = Vec::<egui::Color32>::with_capacity(pixel_count);
-        // SAFETY: the command buffer completed successfully, the output buffer holds at least
-        // `pixel_count * 4` bytes, `out` has capacity for `pixel_count` elements, and every byte
-        // read was initialized by the compute shader.
-        unsafe {
-            ptr::copy_nonoverlapping(
-                out_buf.contents().as_ptr().cast::<u8>().cast_const(),
-                out.as_mut_ptr().cast::<u8>(),
-                pixel_count * 4,
-            );
-            out.set_len(pixel_count);
-        }
-        Ok(out)
+        // SAFETY: the command buffer completed successfully and the output buffer holds at least
+        // `pixel_count * 4` initialized bytes.
+        let src_ptr = out_buf.contents().as_ptr().cast::<u8>().cast_const();
+        out.copy_from_raw(src_ptr, pixel_count)
     }
 }
 
-/// Copies `bytes.len() / 4` 4-byte RGBA pixels from `bytes` into a `Vec<egui::Color32>`.
-///
-/// Any trailing bytes that do not form a complete pixel are ignored. The name is kept for
-/// compatibility with callers that pass `DecodedFrame` pixel buffers.
-#[allow(non_snake_case)]
-fn DecodedFrame_bytes_to_color32(bytes: &[u8]) -> Vec<egui::Color32> {
-    let count = bytes.len() / 4;
-    let mut out = Vec::<egui::Color32>::with_capacity(count);
-    if count > 0 {
-        // SAFETY: `Vec::with_capacity(count)` reserves room for `count` 4-byte `Color32`
-        // values, and the source slice has at least `count * 4` initialized bytes.
-        unsafe {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), out.as_mut_ptr().cast::<u8>(), count * 4);
-            out.set_len(count);
+/// Destination buffer abstraction supporting both newly sized `Vec` and hot recycled slices.
+enum Color32Out<'a> {
+    Vec(&'a mut Vec<egui::Color32>),
+    Slice(&'a mut [egui::Color32]),
+}
+
+impl Color32Out<'_> {
+    fn copy_from_raw(&mut self, src_ptr: *const u8, pixel_count: usize) -> Result<(), String> {
+        match self {
+            Self::Vec(out) => {
+                out.clear();
+                out.reserve(pixel_count);
+                // SAFETY: `out` has capacity for `pixel_count` 4-byte `Color32` elements and
+                // `src_ptr` points to `pixel_count * 4` initialized bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        src_ptr,
+                        out.as_mut_ptr().cast::<u8>(),
+                        pixel_count * 4,
+                    );
+                    out.set_len(pixel_count);
+                }
+                Ok(())
+            }
+            Self::Slice(out) => {
+                if out.len() < pixel_count {
+                    return Err(format!(
+                        "Color32 destination slice too small: {} < {pixel_count}",
+                        out.len()
+                    ));
+                }
+                // SAFETY: `out` holds at least `pixel_count` initialized 4-byte `Color32` elements
+                // and `src_ptr` points to `pixel_count * 4` initialized bytes.
+                unsafe {
+                    ptr::copy_nonoverlapping(
+                        src_ptr,
+                        out.as_mut_ptr().cast::<u8>(),
+                        pixel_count * 4,
+                    );
+                }
+                Ok(())
+            }
         }
     }
-    out
+
+    fn copy_from_bytes(&mut self, bytes: &[u8]) -> Result<(), String> {
+        let count = bytes.len() / 4;
+        if count == 0 {
+            if let Self::Vec(out) = self {
+                out.clear();
+            }
+            return Ok(());
+        }
+        self.copy_from_raw(bytes.as_ptr(), count)
+    }
 }
 
 /// Looks up `fn_name` in `library` and builds a Metal compute pipeline state.

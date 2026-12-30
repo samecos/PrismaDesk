@@ -277,7 +277,10 @@ impl DecodedFrame {
             capture_pts_us: 0,
             width: self.width,
             height: self.height,
-            image: egui::ColorImage::new([self.width as usize, self.height as usize], pixels),
+            image: Arc::new(egui::ColorImage::new(
+                [self.width as usize, self.height as usize],
+                pixels,
+            )),
         }
     }
 }
@@ -440,6 +443,9 @@ impl<K: Copy + PartialEq, T> DualPairCache<K, T> {
     }
 }
 
+/// Maximum number of hot pixel buffers kept in each [`FrameSlot`] recycle pool.
+const FRAME_RECYCLE_POOL_CAPACITY: usize = 4;
+
 /// Ready-to-upload frame prepared off the UI thread.
 pub struct ReadyFrame {
     /// Logical video track that produced these pixels.
@@ -452,8 +458,8 @@ pub struct ReadyFrame {
     pub width: u32,
     /// Frame height in pixels.
     pub height: u32,
-    /// Pixels ready for `egui` upload, laid out as `width` by `height`.
-    pub image: egui::ColorImage,
+    /// Shared pixels ready for `egui` upload, laid out as `width` by `height`.
+    pub image: Arc<egui::ColorImage>,
 }
 
 /// Live decoder backend telemetry shown in the toolbar and smoke logs.
@@ -488,6 +494,8 @@ pub struct FrameSlot {
     sink: Mutex<Option<RgbaFrameSink>>,
     /// Bounded FIFO of `(track_id, frame_id, capture_pts_us)` hints for decoded frames.
     pts_hints: Mutex<VecDeque<(u16, u32, u64)>>,
+    /// Hot `Arc<egui::ColorImage>` pool avoiding per-frame 4K `mach_vm_allocate`/TLB churn.
+    recycle_pool: Mutex<Vec<Arc<egui::ColorImage>>>,
     /// Number of frames published since creation.
     decoded: AtomicU64,
     /// Duration of the most recent decode step in microseconds.
@@ -508,11 +516,60 @@ impl FrameSlot {
             info: Mutex::new(DecoderInfo::default()),
             sink: Mutex::new(None),
             pts_hints: Mutex::new(VecDeque::with_capacity(64)),
+            recycle_pool: Mutex::new(Vec::with_capacity(FRAME_RECYCLE_POOL_CAPACITY)),
             decoded: AtomicU64::new(0),
             last_decode_us: AtomicU32::new(0),
             last_capture_pts_us: AtomicU64::new(0),
             repaint,
         })
+    }
+
+    /// Checks out a resident `Arc<egui::ColorImage>` from the hot pool for in-place GPU readback
+    /// via `ColorImage::pixels_mut()` when `strong_count == 1` and pixel count matches.
+    #[allow(dead_code)]
+    pub fn checkout_image(&self, width: u32, height: u32) -> Option<egui::ColorImage> {
+        let expected = (width as usize).checked_mul(height as usize)?;
+        let mut pool = self.recycle_pool.lock();
+        let pos = pool
+            .iter()
+            .position(|img| Arc::strong_count(img) == 1 && img.pixels().len() == expected)?;
+        let recycled = pool.swap_remove(pos);
+        Arc::try_unwrap(recycled).ok()
+    }
+
+    /// Publishes an already-populated `egui::ColorImage` in O(1) zero-copy while recycling any
+    /// superseded frame back into the hot pool.
+    #[allow(dead_code)]
+    pub fn publish_color_image_with_meta(
+        &self,
+        track_id: u16,
+        frame_id: u32,
+        capture_pts_us: u64,
+        width: u32,
+        height: u32,
+        image: egui::ColorImage,
+    ) {
+        let ready = ReadyFrame {
+            track_id,
+            frame_id,
+            capture_pts_us,
+            width,
+            height,
+            image: Arc::new(image),
+        };
+        self.publish_ready_with_meta(track_id, frame_id, capture_pts_us, ready);
+    }
+
+    /// Returns a shared image handle to the hot recycle pool when it is uncontested or about to
+    /// drop its last external reference (`strong_count <= 2`) and the pool has spare capacity.
+    pub fn recycle_image(&self, image: Arc<egui::ColorImage>) {
+        if image.pixels().is_empty() {
+            return;
+        }
+        let mut pool = self.recycle_pool.lock();
+        if pool.len() < FRAME_RECYCLE_POOL_CAPACITY && Arc::strong_count(&image) <= 2 {
+            pool.push(image);
+        }
     }
 
     /// Installs or clears the optional zero-copy `RGBA8` frame sink (for example for D3D11
@@ -621,7 +678,10 @@ impl FrameSlot {
             capture_pts_us,
             width,
             height,
-            image: egui::ColorImage::new([width as usize, height as usize], pixels),
+            image: Arc::new(egui::ColorImage::new(
+                [width as usize, height as usize],
+                pixels,
+            )),
         };
         self.publish_ready_with_meta(track_id, frame_id, capture_pts_us, ready);
     }
@@ -649,7 +709,10 @@ impl FrameSlot {
                 rgba: color32_as_rgba(ready.image.pixels()),
             });
         }
-        *self.frame.lock() = Some(ready);
+        let replaced = self.frame.lock().replace(ready);
+        if let Some(old) = replaced {
+            self.recycle_image(old.image);
+        }
         self.decoded.fetch_add(1, Ordering::Relaxed);
         if let Some(repaint) = &self.repaint {
             repaint();
@@ -800,6 +863,8 @@ impl Decoder {
             std::thread::Builder::new()
                 .name("prisma-decoder".into())
                 .spawn(move || {
+                    #[cfg(target_os = "macos")]
+                    promote_decoder_thread_qos();
                     #[cfg(target_os = "macos")]
                     videotoolbox::run(rx, slot, stop, ffmpeg, on_need_keyframe, declared);
                     #[cfg(windows)]
@@ -1258,6 +1323,72 @@ impl ChunkReceiver {
             items.push(item);
         }
         items.into_iter()
+    }
+}
+
+/// Promotes the calling macOS decoder thread to `QOS_CLASS_USER_INTERACTIVE` so Apple Silicon
+/// schedules VideoToolbox + Metal conversion on high-performance P-cores.
+#[cfg(target_os = "macos")]
+fn promote_decoder_thread_qos() {
+    const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+    unsafe extern "C" {
+        fn pthread_set_qos_class_self_np(qos_class: u32, relative_priority: i32) -> i32;
+    }
+    // SAFETY: `pthread_set_qos_class_self_np` only adjusts the calling thread's QoS hint and takes
+    // scalar parameters with no pointer preconditions.
+    let _ = unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+}
+
+/// Single-frame lookahead wrapper over [`ChunkReceiver`] so decoders can detect queued backlog
+/// in O(1) and skip redundant GPU color conversion / readback on superseded intermediate frames.
+#[cfg(target_os = "macos")]
+pub(crate) struct PeekableChunkReceiver {
+    rx: ChunkReceiver,
+    prefetched: Option<EncodedChunk>,
+}
+
+#[cfg(target_os = "macos")]
+impl PeekableChunkReceiver {
+    pub(crate) fn new(rx: ChunkReceiver) -> Self {
+        Self {
+            rx,
+            prefetched: None,
+        }
+    }
+
+    pub(crate) fn recv_allowed(
+        &mut self,
+        stop: &AtomicBool,
+        gate: &mut DecodeGate,
+    ) -> RecvOutcome {
+        if let Some(chunk) = self.prefetched.take() {
+            return if stop.load(Ordering::Relaxed) {
+                RecvOutcome::Stopped
+            } else {
+                RecvOutcome::Chunk(chunk)
+            };
+        }
+        recv_allowed(&self.rx, stop, gate)
+    }
+
+    pub(crate) fn has_pending_allowed(&mut self, gate: &mut DecodeGate) -> bool {
+        if self.prefetched.is_some() {
+            return true;
+        }
+        loop {
+            match self.rx.try_recv() {
+                Ok(chunk) if gate.accepts(&chunk) => {
+                    self.prefetched = Some(chunk);
+                    return true;
+                }
+                Ok(_) => continue,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    pub(crate) fn into_inner(self) -> ChunkReceiver {
+        self.rx
     }
 }
 
@@ -1990,5 +2121,36 @@ mod tests {
         assert_eq!((views[1].0, views[1].1, views[1].2), (9, 90, 777));
         assert_eq!((views[2].0, views[2].1, views[2].2), (9, 92, 0));
         assert_eq!(slot.decoded(), 3);
+    }
+
+    #[test]
+    fn frame_slot_recycle_pool_reuses_resident_backing_buffer_in_place() {
+        let slot = FrameSlot::new(None);
+        let img = egui::ColorImage::filled([16, 16], egui::Color32::WHITE);
+        let orig_ptr = img.pixels().as_ptr();
+
+        slot.publish_color_image_with_meta(1, 10, 100, 16, 16, img);
+        let ready = slot.take().expect("published image");
+
+        // While an OpenGL texture delta still holds a clone, the image may enter the pool
+        // (`strong_count == 2`) but must not be checked out for in-place overwrite.
+        let pending_gl_delta = Arc::clone(&ready.image);
+        slot.recycle_image(ready.image);
+        assert!(slot.checkout_image(16, 16).is_none());
+
+        drop(pending_gl_delta);
+        let reused = slot
+            .checkout_image(16, 16)
+            .expect("resident image reused after delta release");
+        assert_eq!(reused.pixels().as_ptr(), orig_ptr);
+
+        // Overwriting an unread frame automatically returns its backing buffer to the pool.
+        slot.publish_color_image_with_meta(1, 11, 116, 16, 16, reused);
+        let replacement = egui::ColorImage::filled([16, 16], egui::Color32::BLACK);
+        slot.publish_color_image_with_meta(1, 12, 132, 16, 16, replacement);
+        let recycled_again = slot
+            .checkout_image(16, 16)
+            .expect("superseded unread image returned to pool");
+        assert_eq!(recycled_again.pixels().as_ptr(), orig_ptr);
     }
 }

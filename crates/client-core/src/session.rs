@@ -973,7 +973,6 @@ struct PendingKeyframeRecovery {
     keyframe_admitted: bool,
 }
 
-#[derive(Default)]
 struct KeyframeRecoveryState {
     next_request_id: u64,
     next_generation: u64,
@@ -982,9 +981,29 @@ struct KeyframeRecoveryState {
     by_track: BTreeMap<u16, PendingKeyframeRecovery>,
     /// Last track served by a recovery round; the next round resumes after this id.
     round_robin_cursor: Option<u16>,
+    /// Immediate wake-up signal so newly queued recovery requests bypass the 100 ms retry timer.
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl Default for KeyframeRecoveryState {
+    fn default() -> Self {
+        Self {
+            next_request_id: 0,
+            next_generation: 0,
+            lifecycles: BTreeMap::new(),
+            by_track: BTreeMap::new(),
+            round_robin_cursor: None,
+            notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
 }
 
 impl KeyframeRecoveryState {
+    /// Returns a cloned handle to the immediate recovery wake-up notifier.
+    fn notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.notify)
+    }
+
     /// Allocates a fresh, non-zero lifecycle generation.
     fn allocate_generation(&mut self) -> u64 {
         self.next_generation = self.next_generation.wrapping_add(1);
@@ -1069,6 +1088,7 @@ impl KeyframeRecoveryState {
                 keyframe_admitted: false,
             },
         );
+        self.notify.notify_one();
     }
 }
 
@@ -1362,6 +1382,7 @@ async fn run_outbound_writer_with_pointer_slot<T: OutboundTransport>(
 ) {
     let mut recovery_retry = interval(KEYFRAME_RECOVERY_RETRY_INTERVAL);
     recovery_retry.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let recovery_notify = recovery_state.lock().notifier();
     while running.load(Ordering::Relaxed) {
         let mut handled_cmd = false;
         tokio::select! {
@@ -1407,6 +1428,10 @@ async fn run_outbound_writer_with_pointer_slot<T: OutboundTransport>(
                 {
                     warn!("outbound pointer move send error: {err}");
                 }
+            }
+            _ = recovery_notify.notified() => {
+                handled_cmd = true;
+                flush_keyframe_recoveries(&transport, &recovery_state).await;
             }
             _ = recovery_retry.tick() => {
                 handled_cmd = true;
@@ -5582,5 +5607,57 @@ fn dispatch_inbound_control(
             sent.get(2),
             Some(ControlMessage::Ping { client_send_us: 1 })
         ));
+    }
+
+    #[tokio::test]
+    async fn keyframe_recovery_wakes_outbound_writer_immediately() {
+        let transport = MockOutboundTransport::default();
+        transport.state.lock().accepting = true;
+        let recovery = Arc::new(Mutex::new(KeyframeRecoveryState::default()));
+        let running = Arc::new(AtomicBool::new(true));
+        let (tx_cmd, rx_cmd) = mpsc::unbounded_channel();
+        let writer = tokio::spawn(run_outbound_writer(
+            transport.clone(),
+            rx_cmd,
+            Arc::clone(&recovery),
+            Arc::clone(&running),
+        ));
+
+        // Let the initial immediate interval tick fire and drain.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let started = Instant::now();
+        assert!(queue_keyframe_recovery(&recovery, 3, 42, 40));
+
+        // Wait until both recovery messages are admitted, proving wakeup did not wait 100 ms.
+        let mut elapsed = Duration::MAX;
+        for _ in 0..50 {
+            if transport.state.lock().accepted.len() >= 2 {
+                elapsed = started.elapsed();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "expected immediate recovery dispatch without waiting for 100 ms tick, got {elapsed:?}"
+        );
+        let accepted = transport.state.lock().accepted.clone();
+        assert_eq!(accepted.len(), 2);
+        assert!(matches!(
+            accepted[0],
+            ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+                track_id: 3,
+                damaged_frame_id: 42,
+                last_good_frame_id: 40,
+            })
+        ));
+        assert!(matches!(
+            accepted[1],
+            ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id: 3 })
+        ));
+
+        running.store(false, Ordering::SeqCst);
+        drop(tx_cmd);
+        let _ = tokio::time::timeout(Duration::from_secs(1), writer).await;
     }
 }

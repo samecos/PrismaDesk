@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc as std_mpsc;
 use std::time::{Duration, Instant};
 
@@ -736,6 +736,9 @@ pub struct RemoteCursorSnapshot {
 pub struct RemoteCursorSlot {
     /// Locked snapshot and shape cache.
     state: Mutex<CursorInner>,
+    /// When `true`, pure pointer-motion updates do not trigger UI repaints because the local OS
+    /// hardware cursor (`CustomCursorImage` / `NSCursor`) already tracks pointer motion at 0 ms.
+    hardware_cursor_active: AtomicBool,
     /// Optional UI callback invoked after each update, outside the lock.
     repaint: Option<Box<dyn Fn() + Send + Sync>>,
 }
@@ -754,8 +757,15 @@ impl RemoteCursorSlot {
     pub fn new(repaint: Option<Box<dyn Fn() + Send + Sync>>) -> Arc<Self> {
         Arc::new(Self {
             state: Mutex::new(CursorInner::default()),
+            hardware_cursor_active: AtomicBool::new(false),
             repaint,
         })
+    }
+
+    /// Enables or disables repaint suppression for pure position updates when an OS-native
+    /// hardware cursor is actively tracking the remote pointer.
+    pub fn set_hardware_cursor_active(&self, active: bool) {
+        self.hardware_cursor_active.store(active, Ordering::Relaxed);
     }
 
     /// Applies a fast-path cursor update, decoding and caching the shape bitmap when present.
@@ -765,10 +775,15 @@ impl RemoteCursorSlot {
     /// update carries no decodable payload, the shape for `shape_hash` is always resolved
     /// through the cache (falling back to the previous snapshot only when the hash is unchanged)
     /// so a lost first shape packet leaves `snapshot.shape` empty until a refresh arrives rather
-    /// than depending on stale snapshot state. The repaint callback runs after the lock is
-    /// released.
+    /// than depending on stale snapshot state. Pure position updates skip `repaint` while
+    /// `hardware_cursor_active` is set so high-frequency echo packets never stall VSync.
     pub fn update(&self, pkt: &CursorFastUpdate) {
         let mut inner = self.state.lock();
+        let pure_position_only = inner.snapshot.has_updates
+            && inner.snapshot.visible == pkt.visible
+            && inner.snapshot.surface_id == pkt.surface_id
+            && inner.snapshot.shape_hash == pkt.shape_hash
+            && pkt.shape.is_none();
         if let Some(payload) = &pkt.shape
             && let Some(decoded) = decode_cursor_shape(payload)
         {
@@ -792,7 +807,9 @@ impl RemoteCursorSlot {
         inner.snapshot.shape_hash = pkt.shape_hash;
         drop(inner);
 
-        if let Some(repaint) = &self.repaint {
+        if !(pure_position_only && self.hardware_cursor_active.load(Ordering::Relaxed))
+            && let Some(repaint) = &self.repaint
+        {
             repaint();
         }
     }
