@@ -7499,6 +7499,20 @@ async fn run_peer_session(
     replay_events.push_back(verified_auth_event);
 
     let mut init_task = tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        {
+            let swept = crate::virtual_display::sweep_persisted_idd_leases(
+                crate::virtual_display::DEFAULT_IDD_PIPE_PATH,
+                true,
+            );
+            if swept > 0 {
+                info!(
+                    swept,
+                    "swept stale persisted PrismaDesk IDD virtual displays before session init"
+                );
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
         HostSessionEngine::new_platform_best(config).and_then(|engine| {
             // Production sessions never stream synthetic test payloads even when the legacy config
             // flag is false: every active track must remain hardware-backed.

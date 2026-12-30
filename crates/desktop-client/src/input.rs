@@ -339,9 +339,8 @@ impl HeldInputTracker {
             });
         }
 
-        let mut keys: Vec<((u16, bool), u16)> = std::mem::take(&mut self.held_keys)
-            .into_iter()
-            .collect();
+        let mut keys: Vec<((u16, bool), u16)> =
+            std::mem::take(&mut self.held_keys).into_iter().collect();
         // Release regular keys first (0), then Shift/Alt/Ctrl/Win modifiers last (1) so releasing
         // a chord never looks like an unintended bare key tap.
         keys.sort_by_key(|&(_, vk)| u8::from(is_modifier_vk(vk)));
@@ -636,18 +635,21 @@ fn normalized(rect: Rect, pos: Pos2) -> (f32, f32) {
 /// over the layout-dependent `key` and emit [`InputEvent::KeyboardKey`] with no repeat
 /// filtering. Non-empty IME commits become [`InputEvent::UnicodeText`]; `Event::Text` and all
 /// other events are ignored. Output order follows input order.
-pub fn translate(
+/// Converts local events relative to `rect` into remote input, optionally keeping and clamping
+/// active drag moves and button releases that travel outside `rect`.
+pub fn translate_with_clamp(
     events: &[Event],
     rect: Rect,
     surface_id: u64,
     tracker: &mut PointerTracker,
+    clamp_pointer: bool,
 ) -> Vec<InputEvent> {
     let mut out = Vec::new();
     for event in events {
         match event {
             Event::PointerMoved(pos) => {
                 tracker.last_pos = Some(*pos);
-                if rect.contains(*pos) {
+                if rect.contains(*pos) || clamp_pointer {
                     let (norm_x, norm_y) = normalized(rect, *pos);
                     out.push(InputEvent::MouseMoveAbsolute {
                         surface_id,
@@ -659,7 +661,7 @@ pub fn translate(
             Event::PointerButton {
                 pos,
                 button,
-                pressed,
+                pressed: true,
                 ..
             } => {
                 tracker.last_pos = Some(*pos);
@@ -673,7 +675,28 @@ pub fn translate(
                     out.push(InputEvent::MouseButton {
                         surface_id,
                         button: mouse_button(*button),
-                        pressed: *pressed,
+                        pressed: true,
+                    });
+                }
+            }
+            Event::PointerButton {
+                pos,
+                button,
+                pressed: false,
+                ..
+            } => {
+                tracker.last_pos = Some(*pos);
+                if rect.contains(*pos) || clamp_pointer {
+                    let (norm_x, norm_y) = normalized(rect, *pos);
+                    out.push(InputEvent::MouseMoveAbsolute {
+                        surface_id,
+                        norm_x,
+                        norm_y,
+                    });
+                    out.push(InputEvent::MouseButton {
+                        surface_id,
+                        button: mouse_button(*button),
+                        pressed: false,
                     });
                 }
             }
@@ -711,6 +734,15 @@ pub fn translate(
         }
     }
     out
+}
+
+pub fn translate(
+    events: &[Event],
+    rect: Rect,
+    surface_id: u64,
+    tracker: &mut PointerTracker,
+) -> Vec<InputEvent> {
+    translate_with_clamp(events, rect, surface_id, tracker, false)
 }
 
 /// Coalesces consecutive pointer-move events while preserving discrete event ordering.
@@ -1155,5 +1187,62 @@ mod tests {
         });
         assert!(held.is_empty());
         assert_eq!(held.release_all(), vec![InputEvent::ReleaseAllKeys]);
+    }
+
+    #[test]
+    fn translate_with_clamp_preserves_drag_moves_and_release_outside_rect() {
+        let rect = Rect::from_min_max(Pos2::new(100.0, 100.0), Pos2::new(300.0, 200.0));
+        let mut tracker = PointerTracker::default();
+        // Starting a new click outside the rect must never clamp onto the remote edge.
+        let outside_down = translate_with_clamp(
+            &[Event::PointerButton {
+                pos: Pos2::new(50.0, 50.0),
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            }],
+            rect,
+            7,
+            &mut tracker,
+            true,
+        );
+        assert!(outside_down.is_empty());
+
+        // Active drag moving outside and releasing outside must emit clamped coords and LeftUp.
+        let drag_batch = translate_with_clamp(
+            &[
+                Event::PointerMoved(Pos2::new(360.0, 260.0)),
+                Event::PointerButton {
+                    pos: Pos2::new(400.0, 80.0),
+                    button: PointerButton::Primary,
+                    pressed: false,
+                    modifiers: Modifiers::NONE,
+                },
+            ],
+            rect,
+            7,
+            &mut tracker,
+            true,
+        );
+        assert_eq!(
+            drag_batch,
+            vec![
+                InputEvent::MouseMoveAbsolute {
+                    surface_id: 7,
+                    norm_x: 1.0,
+                    norm_y: 1.0,
+                },
+                InputEvent::MouseMoveAbsolute {
+                    surface_id: 7,
+                    norm_x: 1.0,
+                    norm_y: 0.0,
+                },
+                InputEvent::MouseButton {
+                    surface_id: 7,
+                    button: MouseButton::Left,
+                    pressed: false,
+                },
+            ]
+        );
     }
 }

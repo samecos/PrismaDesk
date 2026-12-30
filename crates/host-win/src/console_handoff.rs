@@ -258,6 +258,34 @@ pub fn is_valid_pipe_nonce(nonce: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+/// Exact PnP HardwareId registered by `drivers/prismadesk-idd/PrismaDeskIddDriver.inf`.
+pub const PRISMADESK_IDD_HARDWARE_ID: &str = r"Root\PrismaDeskIddDriver";
+
+/// Returns `true` when a `REG_MULTI_SZ` UTF-16 buffer contains an exact case-insensitive match
+/// for [`PRISMADESK_IDD_HARDWARE_ID`].
+pub fn multi_sz_contains_prismadesk_idd_hwid(multi_sz: &[u16]) -> bool {
+    let mut start = 0usize;
+    for (idx, &unit) in multi_sz.iter().enumerate() {
+        if unit == 0 {
+            if idx == start {
+                break;
+            }
+            let item = String::from_utf16_lossy(&multi_sz[start..idx]);
+            if item.eq_ignore_ascii_case(PRISMADESK_IDD_HARDWARE_ID) {
+                return true;
+            }
+            start = idx + 1;
+        }
+    }
+    if start < multi_sz.len() {
+        let item = String::from_utf16_lossy(&multi_sz[start..]);
+        if item.eq_ignore_ascii_case(PRISMADESK_IDD_HARDWARE_ID) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parses and validates `["input", session_id, caller_pid, pipe_nonce]` arguments passed to
 /// `PrismaDeskConsoleHandoff`.
 pub fn parse_input_helper_service_args(
@@ -865,6 +893,227 @@ mod win_impl {
             lp_directory: LPCWSTR,
             n_show_cmd: i32,
         ) -> HINSTANCE;
+    }
+
+    const DIGCF_PRESENT: DWORD = 0x0000_0002;
+    const SPDRP_HARDWAREID: DWORD = 0x0000_0001;
+    const DIF_PROPERTYCHANGE: DWORD = 0x0000_0012;
+    const DICS_PROPCHANGE: DWORD = 0x0000_0003;
+    const DICS_FLAG_GLOBAL: DWORD = 0x0000_0001;
+    const ERROR_NO_MORE_ITEMS: DWORD = 259;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct GUID {
+        data1: u32,
+        data2: u16,
+        data3: u16,
+        data4: [u8; 8],
+    }
+
+    /// Standard Windows Display adapter class GUID (`{4D36E968-E325-11CE-BFC1-08002BE10318}`).
+    const GUID_DEVCLASS_DISPLAY: GUID = GUID {
+        data1: 0x4D36_E968,
+        data2: 0xE325,
+        data3: 0x11CE,
+        data4: [0xBF, 0xC1, 0x08, 0x00, 0x2B, 0xE1, 0x03, 0x18],
+    };
+
+    #[repr(C)]
+    struct SP_DEVINFO_DATA {
+        cb_size: DWORD,
+        class_guid: GUID,
+        dev_inst: DWORD,
+        reserved: usize,
+    }
+
+    #[repr(C)]
+    struct SP_CLASSINSTALL_HEADER {
+        cb_size: DWORD,
+        install_function: DWORD,
+    }
+
+    #[repr(C)]
+    struct SP_PROPCHANGE_PARAMS {
+        class_install_header: SP_CLASSINSTALL_HEADER,
+        state_change: DWORD,
+        scope: DWORD,
+        hw_profile: DWORD,
+    }
+
+    #[link(name = "setupapi")]
+    unsafe extern "system" {
+        fn SetupDiGetClassDevsW(
+            class_guid: *const GUID,
+            enumerator: LPCWSTR,
+            hwnd_parent: HWND,
+            flags: DWORD,
+        ) -> HANDLE;
+        fn SetupDiEnumDeviceInfo(
+            device_info_set: HANDLE,
+            member_index: DWORD,
+            device_info_data: *mut SP_DEVINFO_DATA,
+        ) -> BOOL;
+        fn SetupDiGetDeviceRegistryPropertyW(
+            device_info_set: HANDLE,
+            device_info_data: *const SP_DEVINFO_DATA,
+            property: DWORD,
+            property_reg_data_type: *mut DWORD,
+            property_buffer: *mut u8,
+            property_buffer_size: DWORD,
+            required_size: *mut DWORD,
+        ) -> BOOL;
+        fn SetupDiSetClassInstallParamsW(
+            device_info_set: HANDLE,
+            device_info_data: *const SP_DEVINFO_DATA,
+            class_install_params: *const SP_CLASSINSTALL_HEADER,
+            class_install_params_size: DWORD,
+        ) -> BOOL;
+        fn SetupDiCallClassInstaller(
+            install_function: DWORD,
+            device_info_set: HANDLE,
+            device_info_data: *const SP_DEVINFO_DATA,
+        ) -> BOOL;
+        fn SetupDiDestroyDeviceInfoList(device_info_set: HANDLE) -> BOOL;
+    }
+
+    struct DevInfoSetGuard(HANDLE);
+    impl Drop for DevInfoSetGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    SetupDiDestroyDeviceInfoList(self.0);
+                }
+            }
+        }
+    }
+
+    /// Restarts only the `Root\PrismaDeskIddDriver` display device via SetupAPI
+    /// (`DIF_PROPERTYCHANGE` / `DICS_PROPCHANGE`) so orphaned virtual monitors inside `WUDFHost`
+    /// are purged without touching physical GPUs or Microsoft Remote Display Adapter.
+    ///
+    /// Returns `Ok(true)` when the device was found and restarted, `Ok(false)` when not present,
+    /// and `Err(...)` when SetupAPI rejected the operation (typically missing admin rights).
+    pub fn restart_prismadesk_idd_device() -> Result<bool, String> {
+        unsafe {
+            let dev_info = SetupDiGetClassDevsW(
+                &GUID_DEVCLASS_DISPLAY,
+                ptr::null(),
+                ptr::null_mut(),
+                DIGCF_PRESENT,
+            );
+            if dev_info.is_null() || dev_info == INVALID_HANDLE_VALUE {
+                return Err(format!(
+                    "SetupDiGetClassDevsW failed (Win32 error {})",
+                    GetLastError()
+                ));
+            }
+            let _guard = DevInfoSetGuard(dev_info);
+
+            let mut index: DWORD = 0;
+            let mut matched = false;
+            loop {
+                let mut dev_data: SP_DEVINFO_DATA = zeroed();
+                dev_data.cb_size = size_of::<SP_DEVINFO_DATA>() as DWORD;
+                if SetupDiEnumDeviceInfo(dev_info, index, &mut dev_data) == 0 {
+                    let err = GetLastError();
+                    if err == ERROR_NO_MORE_ITEMS {
+                        break;
+                    }
+                    return Err(format!("SetupDiEnumDeviceInfo failed (Win32 error {err})"));
+                }
+                index += 1;
+
+                let mut needed: DWORD = 0;
+                let mut reg_type: DWORD = 0;
+                let _ = SetupDiGetDeviceRegistryPropertyW(
+                    dev_info,
+                    &dev_data,
+                    SPDRP_HARDWAREID,
+                    &mut reg_type,
+                    ptr::null_mut(),
+                    0,
+                    &mut needed,
+                );
+                if needed < 2 {
+                    continue;
+                }
+                let mut buf = vec![0u8; needed as usize];
+                if SetupDiGetDeviceRegistryPropertyW(
+                    dev_info,
+                    &dev_data,
+                    SPDRP_HARDWAREID,
+                    &mut reg_type,
+                    buf.as_mut_ptr(),
+                    needed,
+                    &mut needed,
+                ) == 0
+                {
+                    continue;
+                }
+                let units: Vec<u16> = buf[..(needed as usize)]
+                    .chunks_exact(2)
+                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                    .collect();
+                if !multi_sz_contains_prismadesk_idd_hwid(&units) {
+                    continue;
+                }
+
+                let params = SP_PROPCHANGE_PARAMS {
+                    class_install_header: SP_CLASSINSTALL_HEADER {
+                        cb_size: size_of::<SP_CLASSINSTALL_HEADER>() as DWORD,
+                        install_function: DIF_PROPERTYCHANGE,
+                    },
+                    state_change: DICS_PROPCHANGE,
+                    scope: DICS_FLAG_GLOBAL,
+                    hw_profile: 0,
+                };
+                if SetupDiSetClassInstallParamsW(
+                    dev_info,
+                    &dev_data,
+                    &params.class_install_header,
+                    size_of::<SP_PROPCHANGE_PARAMS>() as DWORD,
+                ) == 0
+                {
+                    return Err(format!(
+                        "SetupDiSetClassInstallParamsW failed (Win32 error {})",
+                        GetLastError()
+                    ));
+                }
+                if SetupDiCallClassInstaller(DIF_PROPERTYCHANGE, dev_info, &dev_data) == 0 {
+                    return Err(format!(
+                        "SetupDiCallClassInstaller(DIF_PROPERTYCHANGE) failed (Win32 error {})",
+                        GetLastError()
+                    ));
+                }
+                matched = true;
+                info!("restarted Root\\PrismaDeskIddDriver via SetupAPI DICS_PROPCHANGE");
+            }
+            Ok(matched)
+        }
+    }
+
+    /// Requests a clean restart of the PrismaDesk IDD driver to purge stale orphaned virtual
+    /// monitors: calls SetupAPI directly when already elevated/`LocalSystem`, otherwise triggers
+    /// the one-shot `PrismaDeskConsoleHandoff` helper with `["reset-idd"]`. Never calls `tscon`.
+    pub fn request_idd_driver_reset() -> Result<bool, String> {
+        if is_elevated() || is_current_process_system() {
+            return restart_prismadesk_idd_device();
+        }
+        if is_handoff_ready() {
+            let exit_code =
+                invoke_oneshot_service_with_args_checked(&["reset-idd"], Duration::from_secs(6))?;
+            if exit_code == NO_ERROR {
+                return Ok(true);
+            }
+            return Err(format!(
+                "按需助手执行 IDD 虚拟显示器重置返回错误码 {exit_code}（若刚升级程序，请先在「本机访问」页重新授权一次助手）"
+            ));
+        }
+        Err(
+            "尚未授权高权限助手（PrismaDeskConsoleHandoff），请在「本机访问」页先完成一次授权，或以管理员身份运行本程序后再清理残留虚拟显示器"
+                .to_string(),
+        )
     }
 
     struct ScHandleGuard(SC_HANDLE);
@@ -1632,6 +1881,7 @@ mod win_impl {
             grant_interactive_users_start_on_service(svc.0)?;
         }
 
+        let _ = restart_prismadesk_idd_device();
         Ok(())
     }
 
@@ -1814,6 +2064,15 @@ mod win_impl {
     /// Starts the one-shot `PrismaDeskConsoleHandoff` service with `args`, waiting first if a
     /// previous ~200 ms invocation is still transitioning back to `SERVICE_STOPPED`.
     fn invoke_oneshot_service_with_args(args: &[&str], timeout: Duration) -> Result<(), String> {
+        let _ = invoke_oneshot_service_with_args_checked(args, timeout)?;
+        Ok(())
+    }
+
+    /// Starts the one-shot helper service and returns its Win32 exit code once stopped.
+    fn invoke_oneshot_service_with_args_checked(
+        args: &[&str],
+        timeout: Duration,
+    ) -> Result<DWORD, String> {
         unsafe {
             let scm = OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT);
             if scm.is_null() {
@@ -1875,15 +2134,17 @@ mod win_impl {
                 }
             }
 
+            let mut exit_code = NO_ERROR;
             while Instant::now() < deadline {
                 let mut status: SERVICE_STATUS = zeroed();
                 if QueryServiceStatus(svc, &mut status) == 0 {
                     break;
                 }
                 if status.dw_current_state == SERVICE_STOPPED {
-                    if status.dw_win32_exit_code != NO_ERROR {
+                    exit_code = status.dw_win32_exit_code;
+                    if exit_code != NO_ERROR {
                         warn!(
-                            exit_code = status.dw_win32_exit_code,
+                            exit_code,
                             "PrismaDeskConsoleHandoff one-shot service reported non-zero exit code"
                         );
                     }
@@ -1891,7 +2152,7 @@ mod win_impl {
                 }
                 thread::sleep(Duration::from_millis(30));
             }
-            Ok(())
+            Ok(exit_code)
         }
     }
 
@@ -2638,6 +2899,11 @@ mod win_impl {
                     return Err("rejected malformed input helper arguments".to_string());
                 };
                 spawn_session_input_helper_in_console(sid, pid, &nonce)
+            } else if args
+                .first()
+                .is_some_and(|a| a.eq_ignore_ascii_case("reset-idd"))
+            {
+                restart_prismadesk_idd_device().map(|_| ())
             } else {
                 let requested_sid = args.first().and_then(|s| parse_requested_session_arg(s));
                 perform_system_console_handoff(requested_sid)
@@ -2690,7 +2956,8 @@ pub use win_impl::{
     ElevatedInputBridge, active_console_session_id, current_process_session_id,
     handoff_current_session_to_console, has_other_active_sessions, install_handoff_helper,
     is_current_process_system, is_elevated, is_handoff_ready, is_legacy_handoff_installed,
-    is_session_on_physical_console, needs_console_handoff, run_oneshot_handoff_service_dispatcher,
+    is_session_on_physical_console, needs_console_handoff, request_idd_driver_reset,
+    restart_prismadesk_idd_device, run_oneshot_handoff_service_dispatcher,
     run_session_input_helper, uninstall_handoff_helper, wts_client_protocol_type,
     wts_session_username,
 };
@@ -2717,6 +2984,11 @@ pub fn is_legacy_handoff_installed() -> bool {
 
 #[cfg(not(windows))]
 pub fn handoff_current_session_to_console() -> Result<bool, String> {
+    Ok(false)
+}
+
+#[cfg(not(windows))]
+pub fn request_idd_driver_reset() -> Result<bool, String> {
     Ok(false)
 }
 
@@ -2871,5 +3143,31 @@ mod tests {
             select_other_active_sessions_to_evict(4, &all_wts),
             vec![5, 6]
         );
+    }
+
+    #[test]
+    fn multi_sz_hwid_match_only_accepts_exact_prismadesk_idd_driver() {
+        let to_multi = |items: &[&str]| -> Vec<u16> {
+            let mut out = Vec::new();
+            for item in items {
+                out.extend(item.encode_utf16());
+                out.push(0);
+            }
+            out.push(0);
+            out
+        };
+        assert!(multi_sz_contains_prismadesk_idd_hwid(&to_multi(&[
+            "Root\\PrismaDeskIddDriver"
+        ])));
+        assert!(multi_sz_contains_prismadesk_idd_hwid(&to_multi(&[
+            "PCI\\VEN_10DE",
+            "root\\prismadeskidddriver"
+        ])));
+        assert!(!multi_sz_contains_prismadesk_idd_hwid(&to_multi(&[
+            "Root\\GameViewerIddDriver",
+            "Microsoft\\RemoteDisplayAdapter",
+            "Root\\PrismaDeskIddDriver2"
+        ])));
+        assert!(!multi_sz_contains_prismadesk_idd_hwid(&[0, 0]));
     }
 }

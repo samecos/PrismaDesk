@@ -183,6 +183,17 @@ fn unregister_session(session_id: u64) {
     owners.retain(|_, owner| *owner != session_id);
 }
 
+/// Signals every live authenticated inbound host session to tear down gracefully on application
+/// exit so each session drops its `VirtualDisplayController` and removes owned IDD screens.
+pub(crate) fn preempt_all_active_sessions() {
+    let all = ACTIVE_SESSIONS.lock();
+    for bucket in all.values() {
+        for flag in bucket.values() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 /// Failed authentications tolerated per observed direct peer IP inside [`AUTH_FAILURE_WINDOW`]
 /// before that source is temporarily throttled.
 const AUTH_FAILURE_THRESHOLD: u32 = 5;

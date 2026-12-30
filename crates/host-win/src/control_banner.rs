@@ -23,9 +23,12 @@
 //!   click-through so it cannot interfere with remote or local input.
 //!
 //! The banner is only shown for authenticated sessions; callers must not invoke
-//! [`show_control_banner`] before authentication succeeds. Unit tests never create real windows
-//! (`cfg!(test)` disables the worker); setting `PRISMADESK_DISABLE_CONTROL_BANNER=1` disables the
-//! native window at runtime as well.
+//! [`show_control_banner`] before authentication succeeds. Native banner window creation is
+//! disabled by default so remote-controlled sessions never overlay a red bar on the desktop or
+//! captured stream; unit tests never create real windows (`cfg!(test)` disables the worker), and
+//! users who explicitly want the local indicator can set `PRISMADESK_ENABLE_CONTROL_BANNER=1`
+//! (unless `PRISMADESK_DISABLE_CONTROL_BANNER=1` is also set). When created, the window marks
+//! itself `WDA_EXCLUDEFROMCAPTURE` so it never leaks into captured frames.
 
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
@@ -248,24 +251,42 @@ impl BannerManager {
 static BANNER_MANAGER: LazyLock<Mutex<BannerManager>> =
     LazyLock::new(|| Mutex::new(BannerManager::new()));
 
+/// Returns whether an environment flag string enables an opt-in or opt-out switch.
+#[cfg(any(windows, test))]
+fn is_truthy_env_flag(value: Option<&str>) -> bool {
+    value
+        .map(str::trim)
+        .is_some_and(|trimmed| trimmed == "1" || trimmed.eq_ignore_ascii_case("true"))
+}
+
+/// Evaluates whether the native control banner window is opted in.
+///
+/// The banner window defaults to disabled; it is created only when
+/// `PRISMADESK_ENABLE_CONTROL_BANNER` is truthy (`1`/`true`, case-insensitive) and
+/// `PRISMADESK_DISABLE_CONTROL_BANNER` is not truthy.
+#[cfg(any(windows, test))]
+fn parse_banner_window_opt_in(enable: Option<&str>, disable: Option<&str>) -> bool {
+    if is_truthy_env_flag(disable) {
+        return false;
+    }
+    is_truthy_env_flag(enable)
+}
+
 /// Returns whether the native banner window may be created.
 ///
-/// Unit tests (`cfg!(test)`) and users who opt out through
-/// `PRISMADESK_DISABLE_CONTROL_BANNER=1` keep the pure session state but never create a window.
-/// Empty, `0` and `false` values leave the banner enabled.
+/// Disabled by default (and always disabled in unit tests) so remote-controlled desktops stay
+/// free of the top red bar. Users may explicitly opt in with `PRISMADESK_ENABLE_CONTROL_BANNER=1`
+/// or `true`; `PRISMADESK_DISABLE_CONTROL_BANNER=1` or `true` always takes precedence.
 #[cfg(windows)]
 fn window_creation_enabled() -> bool {
     if cfg!(test) {
         return false;
     }
-    match std::env::var_os("PRISMADESK_DISABLE_CONTROL_BANNER") {
-        Some(value) => {
-            let value = value.to_string_lossy();
-            let trimmed = value.trim();
-            trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("false")
-        }
-        None => true,
-    }
+    let enable = std::env::var_os("PRISMADESK_ENABLE_CONTROL_BANNER")
+        .map(|value| value.to_string_lossy().into_owned());
+    let disable = std::env::var_os("PRISMADESK_DISABLE_CONTROL_BANNER")
+        .map(|value| value.to_string_lossy().into_owned());
+    parse_banner_window_opt_in(enable.as_deref(), disable.as_deref())
 }
 
 /// Shows (or updates) the anti-silent-control banner for an authenticated session.
@@ -331,9 +352,10 @@ mod platform {
         CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
         GetClientRect, GetMessageW, GetSystemMetrics, HWND_TOPMOST, IsWindow, LWA_ALPHA, MSG,
         PostThreadMessageW, RegisterClassExW, SM_CXSCREEN, SW_HIDE, SW_SHOWNOACTIVATE,
-        SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow,
-        TranslateMessage, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+        SWP_NOACTIVATE, SWP_SHOWWINDOW, SetLayeredWindowAttributes, SetWindowDisplayAffinity,
+        SetWindowPos, ShowWindow, TranslateMessage, WINDOW_DISPLAY_AFFINITY, WM_APP, WM_DESTROY,
+        WM_ERASEBKGND, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
@@ -768,6 +790,12 @@ mod platform {
             {
                 debug!(%err, "control banner SetLayeredWindowAttributes failed");
             }
+            if let Err(err) = SetWindowDisplayAffinity(
+                hwnd,
+                WINDOW_DISPLAY_AFFINITY(crate::privacy_curtain::WDA_EXCLUDEFROMCAPTURE_VALUE),
+            ) {
+                debug!(%err, "control banner SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE) failed");
+            }
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             if let Err(err) = SetWindowPos(
                 hwnd,
@@ -1130,5 +1158,19 @@ mod tests {
         }
         // Hiding an already hidden session is a harmless no-op.
         hide_control_banner(0xB1);
+    }
+
+    #[test]
+    fn parse_banner_window_opt_in_defaults_off_and_honors_disable_precedence() {
+        assert!(!parse_banner_window_opt_in(None, None));
+        assert!(!parse_banner_window_opt_in(Some(""), None));
+        assert!(!parse_banner_window_opt_in(Some("0"), None));
+        assert!(!parse_banner_window_opt_in(Some("false"), None));
+        assert!(parse_banner_window_opt_in(Some("1"), None));
+        assert!(parse_banner_window_opt_in(Some(" true "), None));
+        assert!(parse_banner_window_opt_in(Some("TRUE"), Some("0")));
+        assert!(!parse_banner_window_opt_in(Some("1"), Some("1")));
+        assert!(!parse_banner_window_opt_in(Some("true"), Some("TRUE")));
+        assert!(!parse_banner_window_opt_in(None, Some("1")));
     }
 }

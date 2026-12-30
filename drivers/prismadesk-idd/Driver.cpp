@@ -27,6 +27,7 @@ using namespace Microsoft::WRL;
 
 /// Implemented beside the parser so offline protocol tests exercise the same authorization rules.
 std::string GetIddOwnerToken(const ControlCommand& command);
+bool ParseOwnerTokenPid(const std::string& token, std::uint32_t& pidOut);
 const char* ValidateIddCreateCommand(const ControlCommand& command, bool displayExists, bool autoCreated);
 const char* ValidateIddRemoveCommand(const ControlCommand& command, const std::string& currentOwner);
 const char* ValidateIddResizeCommand(const ControlCommand& command, const std::string& currentOwner);
@@ -1021,6 +1022,9 @@ ControlResponse IndirectDeviceContext::ApplyCommand(const ControlCommand& comman
                 // Capacity is reported through the envelope fields filled below.
                 response.ok = true;
                 break;
+            case ControlCommand::Kind::ReclaimOrphans:
+                response = HandleReclaimOrphans();
+                break;
             case ControlCommand::Kind::Stats:
             {
                 const int index = FindSlotByDisplayId(command.display_id);
@@ -1624,6 +1628,63 @@ ControlResponse IndirectDeviceContext::HandleRemove(const ControlCommand& comman
         response.error = "iddcx_monitor_departure_failed";
         return response;
     }
+    response.ok = true;
+    return response;
+}
+
+/// Checks whether a host process ID is still running; conservatively returns true when access
+/// is denied so higher-privilege host processes are never mistaken for exited orphans.
+bool IsOwnerProcessAlive(std::uint32_t pid)
+{
+    if (pid == 0)
+    {
+        return false;
+    }
+    HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (proc == nullptr)
+    {
+        return GetLastError() != ERROR_INVALID_PARAMETER;
+    }
+    DWORD exitCode = 0;
+    const BOOL gotExit = GetExitCodeProcess(proc, &exitCode);
+    CloseHandle(proc);
+    return !gotExit || exitCode == STILL_ACTIVE;
+}
+
+/// Reclaims non-auto-created monitor slots whose `<hex_pid>-<hex_ts>-<hex_seq>` owner process
+/// has exited. Slots with arbitrary lease formats or live/inaccessible PIDs are left untouched.
+ControlResponse IndirectDeviceContext::HandleReclaimOrphans()
+{
+    ControlResponse response;
+    UINT reclaimed = 0;
+    for (UINT i = 0; i < static_cast<UINT>(m_Slots.size()); ++i)
+    {
+        if (!m_Slots[i].InUse || !m_Slots[i].Config || m_Slots[i].Config->AutoCreated)
+        {
+            continue;
+        }
+        const UINT displayId = m_Slots[i].Config->DisplayId;
+        const std::string currentOwner = GetMonitorOwner(this, displayId);
+        std::uint32_t ownerPid = 0;
+        if (!ParseOwnerTokenPid(currentOwner, ownerPid))
+        {
+            continue;
+        }
+        if (IsOwnerProcessAlive(ownerPid))
+        {
+            continue;
+        }
+        PrismaIddLog(
+            "reclaiming orphaned display_id=%u slot=%u from exited pid=%u",
+            displayId,
+            i,
+            ownerPid);
+        (void)RemoveMonitorFromSlot(i);
+        EraseMonitorOwner(this, displayId);
+        ClearSlot(i);
+        ++reclaimed;
+    }
+    PrismaIddLog("reclaim_orphans completed: reclaimed=%u", reclaimed);
     response.ok = true;
     return response;
 }

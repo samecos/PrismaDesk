@@ -831,6 +831,45 @@ impl DesktopApp {
                         }
                     }
                 }
+
+                ui.add_space(10.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("虚拟显示器维护")
+                        .size(13.5)
+                        .strong(),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(
+                        "若曾因异常退出导致系统显示设置中残留多余虚拟屏幕，可在此安全重启 PrismaDesk IDD 虚拟显示器驱动（不影响物理显卡与 RDP）。",
+                    )
+                    .color(theme::TEXT_SECONDARY)
+                    .size(12.0),
+                );
+                ui.add_space(6.0);
+                if ui.button("🧹 清理残留虚拟显示器").clicked() {
+                    let swept = prismadesk_host::virtual_display::sweep_persisted_idd_leases(
+                        prismadesk_host::virtual_display::DEFAULT_IDD_PIPE_PATH,
+                        true,
+                    );
+                    match prismadesk_host::request_idd_driver_reset() {
+                        Ok(true) => self.notify(
+                            if swept > 0 {
+                                format!("已清理 {swept} 块历史虚拟屏并重启 IDD 虚拟显示器驱动")
+                            } else {
+                                "已重启 PrismaDesk IDD 虚拟显示器驱动，历史残留虚拟屏已清除".to_owned()
+                            },
+                            false,
+                        ),
+                        Ok(false) => self.notify(
+                            "未检测到已安装的 PrismaDesk IDD 虚拟显示器驱动".to_owned(),
+                            true,
+                        ),
+                        Err(err) => self.notify(err, true),
+                    }
+                }
             });
         }
 

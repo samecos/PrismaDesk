@@ -41,6 +41,8 @@ struct ControlCommand
         Capabilities,
         /// `stats`: return a frame-counter snapshot for one display id.
         Stats,
+        /// `reclaim_orphans`: depart slots whose `<hex_pid>-<hex_ts>-<hex_seq>` owner process exited.
+        ReclaimOrphans,
     };
 
     /// Parsed command kind; remains Invalid when parsing fails.

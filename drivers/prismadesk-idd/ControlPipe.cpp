@@ -810,7 +810,68 @@ bool ParseControlLine(const std::string& line, ControlCommand& out)
         }
         return out.display_id == 0;
     }
+    if (op == "reclaim_orphans")
+    {
+        out.kind = ControlCommand::Kind::ReclaimOrphans;
+        if (FindField(fields, "display_id") != nullptr &&
+            !GetUInt32(fields, "display_id", out.display_id))
+        {
+            return false;
+        }
+        return out.display_id == 0;
+    }
     return false;
+}
+
+/// Parses a `<hex_pid>-<hex_ts>-<hex_seq>` host lease token into its nonzero owner PID.
+/// Rejects arbitrary strings (such as test tokens like `"session-a"`) so orphan reclamation
+/// never targets slots that do not follow the host lease format.
+bool ParseOwnerTokenPid(const std::string& token, std::uint32_t& pidOut)
+{
+    pidOut = 0;
+    const auto isHexDigit = [](char c)
+    {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+    };
+
+    const size_t firstDash = token.find('-');
+    if (firstDash == std::string::npos || firstDash == 0 || firstDash > 8)
+    {
+        return false;
+    }
+    const size_t secondDash = token.find('-', firstDash + 1);
+    if (secondDash == std::string::npos || secondDash == firstDash + 1 ||
+        secondDash + 1 >= token.size() || token.find('-', secondDash + 1) != std::string::npos)
+    {
+        return false;
+    }
+    for (size_t i = 0; i < token.size(); ++i)
+    {
+        if (i == firstDash || i == secondDash)
+        {
+            continue;
+        }
+        if (!isHexDigit(token[i]))
+        {
+            return false;
+        }
+    }
+    std::uint64_t parsedPid = 0;
+    for (size_t i = 0; i < firstDash; ++i)
+    {
+        const char c = token[i];
+        const std::uint64_t nibble =
+            (c >= '0' && c <= '9') ? static_cast<std::uint64_t>(c - '0')
+            : (c >= 'a' && c <= 'f') ? static_cast<std::uint64_t>(c - 'a' + 10)
+            : static_cast<std::uint64_t>(c - 'A' + 10);
+        parsedPid = (parsedPid << 4) | nibble;
+    }
+    if (parsedPid == 0 || parsedPid > 0xFFFFFFFFULL)
+    {
+        return false;
+    }
+    pidOut = static_cast<std::uint32_t>(parsedPid);
+    return true;
 }
 
 /// Returns the lease parsed with command on this thread, or an empty string for another command.

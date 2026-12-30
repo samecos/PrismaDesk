@@ -65,6 +65,210 @@ use crate::privacy_curtain::{
 /// New controllers allocate IDs from `max(FIRST_VIRTUAL_DISPLAY_ID, highest_existing_id + 1)`.
 pub const FIRST_VIRTUAL_DISPLAY_ID: u32 = 100;
 
+/// Default Windows named pipe path exposed by the PrismaDesk IDD control server.
+pub const DEFAULT_IDD_PIPE_PATH: &str = r"\\.\pipe\PrismaDeskIddControl";
+
+/// One persisted IDD lease written before sending `create_owned` so a subsequent process can
+/// reclaim virtual monitors left behind by a crash or abrupt exit.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistedIddLease {
+    /// Logical display ID passed to `create_owned`.
+    pub display_id: u32,
+    /// Driver-verifiable owner token bound to the monitor slot.
+    pub owner_token: String,
+    /// Process ID that created the lease.
+    pub pid: u32,
+}
+
+/// Serializes read-modify-write updates to the persisted IDD lease ledger.
+static IDD_LEASE_FILE_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+
+/// Resolves the persisted IDD lease ledger path, preferring `%LOCALAPPDATA%` and falling back
+/// to `%ProgramData%` (or the temp directory if neither is present).
+#[cfg(any(windows, test))]
+fn default_idd_lease_path() -> std::path::PathBuf {
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        return std::path::PathBuf::from(local)
+            .join("PrismaDesk")
+            .join("idd_leases.json");
+    }
+    if let Some(program_data) = std::env::var_os("ProgramData") {
+        return std::path::PathBuf::from(program_data)
+            .join("PrismaDesk")
+            .join("idd_leases.json");
+    }
+    std::env::temp_dir()
+        .join("PrismaDesk")
+        .join("idd_leases.json")
+}
+
+/// Reads persisted leases from `path`, returning an empty list on missing or malformed files.
+fn load_persisted_leases_at(path: &std::path::Path) -> Vec<PersistedIddLease> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<PersistedIddLease>>(&raw).unwrap_or_default()
+}
+
+/// Atomically writes `leases` to `path`, removing the file once the ledger becomes empty.
+fn save_persisted_leases_at(path: &std::path::Path, leases: &[PersistedIddLease]) {
+    if leases.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return;
+    }
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(serialized) = serde_json::to_vec(leases) else {
+        return;
+    };
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, &serialized).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::write(path, &serialized);
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::write(path, &serialized);
+    }
+}
+
+/// Appends or refreshes a `(display_id, owner_token)` lease entry in the process ledger.
+#[cfg(windows)]
+fn record_persisted_idd_lease(display_id: u32, owner_token: &str) {
+    let path = default_idd_lease_path();
+    let _guard = IDD_LEASE_FILE_LOCK.lock();
+    let mut leases = load_persisted_leases_at(&path);
+    leases.retain(|entry| !(entry.display_id == display_id && entry.owner_token == owner_token));
+    leases.push(PersistedIddLease {
+        display_id,
+        owner_token: owner_token.to_string(),
+        pid: std::process::id(),
+    });
+    save_persisted_leases_at(&path, &leases);
+}
+
+/// Removes one `(display_id, owner_token)` entry from the process ledger when released or rejected
+/// prior to driver execution.
+#[cfg(windows)]
+fn remove_persisted_idd_lease(display_id: u32, owner_token: &str) {
+    let path = default_idd_lease_path();
+    let _guard = IDD_LEASE_FILE_LOCK.lock();
+    let mut leases = load_persisted_leases_at(&path);
+    let before = leases.len();
+    leases.retain(|entry| !(entry.display_id == display_id && entry.owner_token == owner_token));
+    if leases.len() != before {
+        save_persisted_leases_at(&path, &leases);
+    }
+}
+
+/// Returns `true` when `outcome` proves a live session's lease no longer backs a monitor slot.
+#[cfg(any(windows, test))]
+fn is_idd_lease_released_outcome(outcome: &IddCommandOutcome) -> bool {
+    matches!(outcome, IddCommandOutcome::Applied(_))
+        || matches!(outcome, IddCommandOutcome::Rejected(err) if err == "display_not_found")
+}
+
+/// Returns `true` when a swept historical lease can be retired from the ledger (either removed,
+/// already absent, or superseded by another owner token).
+fn is_idd_lease_dead_on_sweep(outcome: &IddCommandOutcome) -> bool {
+    matches!(outcome, IddCommandOutcome::Applied(_))
+        || matches!(
+            outcome,
+            IddCommandOutcome::Rejected(err)
+                if err == "display_not_found" || err == "ownership_mismatch"
+        )
+}
+
+/// Sweeps stale persisted IDD leases at `path` by sending `remove_owned` through `send`.
+///
+/// Entries belonging to `current_pid` are skipped unless `include_current_pid` is true.
+/// Returns the number of virtual monitors confirmed departed (`Applied`), so callers can wait
+/// briefly for Windows topology removal only when at least one display was actually removed.
+/// Transport failures keep the entry in the ledger for a future retry, while `Applied`,
+/// `display_not_found` and `ownership_mismatch` prune the dead lease without clobbering entries
+/// concurrently added by another thread.
+pub fn sweep_persisted_idd_leases_with<F>(
+    path: &std::path::Path,
+    include_current_pid: bool,
+    current_pid: u32,
+    mut send: F,
+) -> usize
+where
+    F: FnMut(u64, &serde_json::Value) -> IddCommandOutcome,
+{
+    let candidates: Vec<PersistedIddLease> = {
+        let _guard = IDD_LEASE_FILE_LOCK.lock();
+        load_persisted_leases_at(path)
+            .into_iter()
+            .filter(|entry| include_current_pid || entry.pid != current_pid)
+            .collect()
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    let mut removed_from_driver = 0usize;
+    let mut dead_entries = Vec::<PersistedIddLease>::new();
+    for (idx, entry) in candidates.into_iter().enumerate() {
+        let payload = serde_json::json!({
+            "op": "remove_owned",
+            "owner_token": entry.owner_token,
+            "display_id": entry.display_id,
+        });
+        let request_id = 900_000_000u64.saturating_add(idx as u64 + 1);
+        let outcome = send(request_id, &payload);
+        if matches!(outcome, IddCommandOutcome::Applied(_)) {
+            removed_from_driver += 1;
+            dead_entries.push(entry);
+        } else if is_idd_lease_dead_on_sweep(&outcome) {
+            dead_entries.push(entry);
+        } else {
+            warn!(
+                display_id = entry.display_id,
+                pid = entry.pid,
+                reason = outcome.unconfirmed_reason().unwrap_or("unconfirmed"),
+                "failed to sweep stale persisted IDD lease; keeping entry for later retry"
+            );
+        }
+    }
+
+    if !dead_entries.is_empty() {
+        let _guard = IDD_LEASE_FILE_LOCK.lock();
+        let mut current = load_persisted_leases_at(path);
+        let before = current.len();
+        current.retain(|item| !dead_entries.contains(item));
+        if current.len() != before {
+            save_persisted_leases_at(path, &current);
+        }
+    }
+    removed_from_driver
+}
+
+/// Attempts to reclaim stale IDD virtual displays recorded in the default lease ledger.
+///
+/// Always a no-op outside Windows and inside unit tests (`cfg!(test)`).
+pub fn sweep_persisted_idd_leases(pipe_path: &str, include_current_pid: bool) -> usize {
+    #[cfg(windows)]
+    {
+        if cfg!(test) {
+            let _ = (pipe_path, include_current_pid);
+            return 0;
+        }
+        sweep_persisted_idd_leases_with(
+            &default_idd_lease_path(),
+            include_current_pid,
+            std::process::id(),
+            |request_id, payload| send_command(pipe_path, request_id, payload),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (pipe_path, include_current_pid);
+        0
+    }
+}
+
 /// Process-local sequence combined with the process ID and current time for lease uniqueness.
 static IDD_OWNER_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 
@@ -194,9 +398,7 @@ pub fn compute_dpi_relative_step(
         return None;
     }
     let snapped = quantize_windows_dpi_percent(target_percent);
-    let target_idx = WINDOWS_DPI_SCALE_TABLE
-        .iter()
-        .position(|&p| p == snapped)?;
+    let target_idx = WINDOWS_DPI_SCALE_TABLE.iter().position(|&p| p == snapped)?;
     let rec_idx = (-min_rel) as i32;
     let desired_rel = (target_idx as i32 - rec_idx).clamp(min_rel, max_rel);
     (desired_rel != cur_rel).then_some(desired_rel)
@@ -718,7 +920,7 @@ impl VirtualDisplayController {
         Self {
             topology: initial_topology,
             next_virtual_id,
-            idd_pipe_path: r"\\.\pipe\PrismaDeskIddControl".to_string(),
+            idd_pipe_path: DEFAULT_IDD_PIPE_PATH.to_string(),
             dry_run,
             privacy_curtain: PrivacyCurtainController::new().with_dry_run(dry_run),
             privacy_reply: None,
@@ -784,10 +986,10 @@ impl VirtualDisplayController {
             for plan in plans {
                 if plan.is_virtual_idd {
                     safe_plans.push(plan);
-                } else if self.mode_restore_guard.snapshot_original_if_needed(
-                    &plan.device_name,
-                    (plan.width, plan.height, 60),
-                ) {
+                } else if self
+                    .mode_restore_guard
+                    .snapshot_original_if_needed(&plan.device_name, (plan.width, plan.height, 60))
+                {
                     safe_plans.push(plan);
                 } else {
                     warn!(
@@ -803,7 +1005,10 @@ impl VirtualDisplayController {
             match win32_modes::apply_desktop_positions(&safe_plans) {
                 Ok(updated) if updated > 0 => {
                     changed = true;
-                    info!(updated, "applied reconciled Win32 multi-monitor desktop positions");
+                    info!(
+                        updated,
+                        "applied reconciled Win32 multi-monitor desktop positions"
+                    );
                 }
                 Ok(_) => {}
                 Err(err) => {
@@ -1800,7 +2005,9 @@ impl VirtualDisplayController {
                     });
                     info!(
                         display_id,
-                        width, height, refresh_hz,
+                        width,
+                        height,
+                        refresh_hz,
                         "resized hidden session-owned IDD virtual display"
                     );
                     return Ok(self.topology.clone());
@@ -2170,6 +2377,10 @@ impl VirtualDisplayController {
 
         // NEVER advertise a virtual monitor that no driver actually created: a logical-only entry
         // would never bind a DXGI output and would silently stream zero frames to the client.
+        #[cfg(windows)]
+        if self.should_persist_idd_leases() {
+            record_persisted_idd_lease(display_id, &self.idd_owner_token);
+        }
         let outcome = self.notify_idd_driver(&serde_json::json!({
             "op": "create_owned",
             "owner_token": self.idd_owner_token,
@@ -2188,7 +2399,12 @@ impl VirtualDisplayController {
         if phase != IddCommandPhase::Confirmed {
             // Validation/open failures with a stable pre-execution error need no cleanup. All
             // execution-stage rejections and unknown write results may have created a monitor.
-            if phase != IddCommandPhase::NotSent && !outcome.is_pre_execution_rejection() {
+            if phase == IddCommandPhase::NotSent || outcome.is_pre_execution_rejection() {
+                #[cfg(windows)]
+                if self.should_persist_idd_leases() {
+                    remove_persisted_idd_lease(display_id, &self.idd_owner_token);
+                }
+            } else {
                 self.pending_idd_cleanup
                     .insert(display_id, PendingIddCleanup::default());
             }
@@ -2500,13 +2716,27 @@ impl VirtualDisplayController {
         }))
     }
 
+    /// Returns whether persisted IDD lease ledger reads/writes should occur for this controller.
+    ///
+    /// Disabled outside Windows, in dry-run mode, and inside unit tests so tests never touch the
+    /// user's `%LOCALAPPDATA%` or `%ProgramData%` ledger.
+    #[cfg(windows)]
+    fn should_persist_idd_leases(&self) -> bool {
+        !self.dry_run && !cfg!(test)
+    }
+
     /// Removes only a display carrying this controller's driver-verifiable session lease.
     fn remove_owned_idd_display(&mut self, display_id: u32) -> IddCommandOutcome {
-        self.notify_idd_driver(&serde_json::json!({
+        let outcome = self.notify_idd_driver(&serde_json::json!({
             "op": "remove_owned",
             "owner_token": self.idd_owner_token,
             "display_id": display_id,
-        }))
+        }));
+        #[cfg(windows)]
+        if self.should_persist_idd_leases() && is_idd_lease_released_outcome(&outcome) {
+            remove_persisted_idd_lease(display_id, &self.idd_owner_token);
+        }
+        outcome
     }
 
     /// Sends one JSON command to the IDD control pipe, records the driver's answer, and returns
@@ -3150,10 +3380,14 @@ pub mod win32_modes {
         let mut path_count = 0_u32;
         let mut mode_count = 0_u32;
         // SAFETY: `path_count` and `mode_count` are valid out pointers.
-        let size_err =
-            unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count) };
+        let size_err = unsafe {
+            GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut path_count, &mut mode_count)
+        };
         if size_err != ERROR_SUCCESS {
-            return Err(format!("GetDisplayConfigBufferSizes failed: {}", size_err.0));
+            return Err(format!(
+                "GetDisplayConfigBufferSizes failed: {}",
+                size_err.0
+            ));
         }
         let mut paths = vec![Default::default(); path_count as usize];
         let mut modes = vec![Default::default(); mode_count as usize];
@@ -3208,9 +3442,7 @@ pub mod win32_modes {
 
     /// Applies relative desktop coordinates in memory (deliberately omitting `SDC_SAVE_TO_DATABASE`
     /// so abnormal termination never persists temporary remote layouts).
-    pub fn apply_desktop_positions(
-        plans: &[super::DesktopPlacementPlan],
-    ) -> Result<usize, String> {
+    pub fn apply_desktop_positions(plans: &[super::DesktopPlacementPlan]) -> Result<usize, String> {
         use windows::Win32::Devices::Display::{
             DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE, SDC_ALLOW_CHANGES, SDC_APPLY,
             SDC_USE_SUPPLIED_DISPLAY_CONFIG, SetDisplayConfig,
@@ -3267,7 +3499,12 @@ pub mod win32_modes {
                     let src = unsafe { &mode.Anonymous.sourceMode };
                     let x1 = i64::from(src.position.x);
                     let y1 = i64::from(src.position.y);
-                    Some((x1, y1, x1 + i64::from(src.width.max(1)), y1 + i64::from(src.height.max(1))))
+                    Some((
+                        x1,
+                        y1,
+                        x1 + i64::from(src.width.max(1)),
+                        y1 + i64::from(src.height.max(1)),
+                    ))
                 })
                 .collect();
             let mut next_extra_x = planned_right_edge;
@@ -3283,11 +3520,12 @@ pub mod win32_modes {
                 let y1 = i64::from(src.position.y);
                 let w = i64::from(src.width.max(1));
                 let h = i64::from(src.height.max(1));
-                let overlaps = planned_rects
-                    .iter()
-                    .any(|&(px1, py1, px2, py2)| x1 < px2 && px1 < x1 + w && y1 < py2 && py1 < y1 + h);
+                let overlaps = planned_rects.iter().any(|&(px1, py1, px2, py2)| {
+                    x1 < px2 && px1 < x1 + w && y1 < py2 && py1 < y1 + h
+                });
                 if overlaps {
-                    let target_x = next_extra_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                    let target_x =
+                        next_extra_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
                     src.position = POINTL { x: target_x, y: 0 };
                     next_extra_x = next_extra_x.saturating_add(w);
                     updated += 1;
@@ -3334,9 +3572,9 @@ pub mod win32_modes {
             DisplayConfigGetDeviceInfo,
         };
         let (paths, _) = query_active_display_config().ok()?;
-        let path = paths
-            .iter()
-            .find(|p| query_source_gdi_name(p).is_some_and(|n| n.eq_ignore_ascii_case(device_name)))?;
+        let path = paths.iter().find(|p| {
+            query_source_gdi_name(p).is_some_and(|n| n.eq_ignore_ascii_case(device_name))
+        })?;
         let mut req = DisplayConfigSourceDpiScaleGet {
             header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
                 r#type: DISPLAYCONFIG_DEVICE_INFO_TYPE(-3),
@@ -3362,10 +3600,9 @@ pub mod win32_modes {
         let Ok((paths, _)) = query_active_display_config() else {
             return false;
         };
-        let Some(path) = paths
-            .iter()
-            .find(|p| query_source_gdi_name(p).is_some_and(|n| n.eq_ignore_ascii_case(device_name)))
-        else {
+        let Some(path) = paths.iter().find(|p| {
+            query_source_gdi_name(p).is_some_and(|n| n.eq_ignore_ascii_case(device_name))
+        }) else {
             return false;
         };
         let req = DisplayConfigSourceDpiScaleSet {
@@ -5120,7 +5357,11 @@ mod tests {
         validated.displays.retain(|d| d.display_id != 100);
         controller.commit_display_topology_with_observed(&observed, validated);
         assert!(
-            controller.topology().displays.iter().all(|d| d.display_id != 100),
+            controller
+                .topology()
+                .displays
+                .iter()
+                .all(|d| d.display_id != 100),
             "owned output must be hidden from the advertised topology"
         );
         assert!(
@@ -5166,7 +5407,6 @@ mod tests {
         );
         assert_eq!(assignment, vec![None]);
     }
-
 
     #[test]
     fn unconfirmed_resize_keeps_output_state_and_ownership() {
@@ -5220,10 +5460,12 @@ mod tests {
             visible.idd_ownership, visible_ownership_before,
             "an unconfirmed resize must keep the ownership state unchanged"
         );
-        assert!(visible
-            .pending_capture_validation
-            .as_ref()
-            .is_none_or(|validation| validation.removed.is_empty()));
+        assert!(
+            visible
+                .pending_capture_validation
+                .as_ref()
+                .is_none_or(|validation| validation.removed.is_empty())
+        );
 
         let mut hidden =
             VirtualDisplayController::new(topology(vec![physical_display(0)])).with_dry_run(true);
@@ -5260,10 +5502,12 @@ mod tests {
             hidden.idd_ownership, hidden_ownership_before,
             "an unconfirmed hidden resize must keep the ownership state unchanged"
         );
-        assert!(hidden
-            .pending_capture_validation
-            .as_ref()
-            .is_none_or(|validation| validation.removed.is_empty()));
+        assert!(
+            hidden
+                .pending_capture_validation
+                .as_ref()
+                .is_none_or(|validation| validation.removed.is_empty())
+        );
     }
 
     #[test]
@@ -5342,10 +5586,8 @@ mod tests {
             "an unmarked virtual display still requires its expected mode"
         );
 
-        controller.commit_display_topology_with_observed(
-            &observed_new_mode,
-            observed_new_mode.clone(),
-        );
+        controller
+            .commit_display_topology_with_observed(&observed_new_mode, observed_new_mode.clone());
         assert!(!controller.unconfirmed_resize_modes.contains(&100));
         assert_eq!(
             controller.find_display(100).map(|display| (
@@ -5364,7 +5606,8 @@ mod tests {
     }
 
     #[test]
-    fn unconfirmed_resize_marker_excludes_display_from_wait_predicates_and_clears_on_absence_commit() {
+    fn unconfirmed_resize_marker_excludes_display_from_wait_predicates_and_clears_on_absence_commit()
+     {
         use prismadesk_proto::{ClientMonitorSpec, DisplayMappingEntry, DisplayMappingReport};
 
         let mut controller = VirtualDisplayController::new(topology(vec![
@@ -5460,10 +5703,7 @@ mod tests {
         ])));
 
         let _ = controller.take_display_mapping_report();
-        controller.commit_display_topology_with_observed(
-            &observed_absent,
-            observed_absent.clone(),
-        );
+        controller.commit_display_topology_with_observed(&observed_absent, observed_absent.clone());
         assert!(!controller.unconfirmed_resize_modes.contains(&100));
         assert!(controller.find_display(100).is_none());
         assert_eq!(topology_display_ids(&controller), vec![0, 5]);
@@ -5560,7 +5800,10 @@ mod tests {
             .expect_err("unstable physical name must be refused");
         match error {
             VirtualDisplayError::PhysicalIdentityUnverified(detail) => {
-                assert!(detail.contains("not a stable Win32 monitor name"), "{detail}");
+                assert!(
+                    detail.contains("not a stable Win32 monitor name"),
+                    "{detail}"
+                );
             }
             other => panic!("unexpected error: {other:?}"),
         }
@@ -5634,21 +5877,28 @@ mod tests {
             Some(100)
         );
         assert_eq!(resize_entry.get("width").and_then(Value::as_u64), Some(800));
-        assert_eq!(resize_entry.get("height").and_then(Value::as_u64), Some(600));
+        assert_eq!(
+            resize_entry.get("height").and_then(Value::as_u64),
+            Some(600)
+        );
         assert!(
             command_ids(&log, "resize").is_empty(),
             "hidden owned resize must not take the non-owned resize path"
         );
-        assert!(controller
-            .topology()
-            .displays
-            .iter()
-            .all(|d| d.display_id != 100));
+        assert!(
+            controller
+                .topology()
+                .displays
+                .iter()
+                .all(|d| d.display_id != 100)
+        );
         assert!(controller.owns_virtual_display(100));
-        assert!(controller
-            .pending_capture_validation
-            .as_ref()
-            .is_some_and(|validation| validation.removed.contains(&100)));
+        assert!(
+            controller
+                .pending_capture_validation
+                .as_ref()
+                .is_some_and(|validation| validation.removed.contains(&100))
+        );
 
         controller
             .apply_command(VirtualDisplayCommand::RemoveMonitor { display_id: 100 })
@@ -5656,11 +5906,13 @@ mod tests {
         assert_eq!(command_ids(&log, "remove_owned"), vec![100]);
         assert!(!controller.owns_virtual_display(100));
         assert!(controller.session_owned_display_ids().is_empty());
-        assert!(controller
-            .topology()
-            .displays
-            .iter()
-            .all(|d| d.display_id != 100));
+        assert!(
+            controller
+                .topology()
+                .displays
+                .iter()
+                .all(|d| d.display_id != 100)
+        );
     }
 
     #[test]
@@ -5719,11 +5971,13 @@ mod tests {
         assert!(command_ids(&log, "remove_owned").is_empty());
         assert!(!command_ids(&log, "resize_owned").contains(&0));
         assert!(controller.owns_virtual_display(100));
-        assert!(controller
-            .topology()
-            .displays
-            .iter()
-            .all(|d| d.display_id != 100));
+        assert!(
+            controller
+                .topology()
+                .displays
+                .iter()
+                .all(|d| d.display_id != 100)
+        );
     }
 
     #[test]
@@ -5745,11 +5999,13 @@ mod tests {
             controller.idd_ownership.get(&100),
             Some(&IddOwnershipState::RemovalPending)
         );
-        assert!(controller
-            .topology()
-            .displays
-            .iter()
-            .all(|d| d.display_id != 100));
+        assert!(
+            controller
+                .topology()
+                .displays
+                .iter()
+                .all(|d| d.display_id != 100)
+        );
 
         // The OS still enumerating 100 must neither release ownership nor re-advertise it.
         controller.commit_display_topology_with_observed(&observed, observed.clone());
@@ -5978,49 +6234,77 @@ mod tests {
 
     #[test]
     fn plan_windows_desktop_layout_shifts_primary_to_origin_and_pushes_overlaps() {
-        let entry = |idx: u32,
-                     did: u32,
-                     req_x: i32,
-                     req_w: u32,
-                     req_h: u32,
-                     dpi: u16,
-                     is_primary: bool,
-                     status: DisplayMappingStatus| prismadesk_proto::DisplayMappingEntry {
-            display_index: idx,
-            requested: ClientMonitorSpec {
+        let entry =
+            |idx: u32,
+             did: u32,
+             req_x: i32,
+             req_w: u32,
+             req_h: u32,
+             dpi: u16,
+             is_primary: bool,
+             status: DisplayMappingStatus| prismadesk_proto::DisplayMappingEntry {
                 display_index: idx,
-                desktop_x: req_x,
-                desktop_y: 0,
-                width: req_w,
-                height: req_h,
-                refresh_hz: 60,
-                dpi_scale_percent: dpi,
-                is_primary,
-            },
-            applied: Some(DisplayDescriptor {
-                display_id: did,
-                name: format!("\\\\.\\DISPLAY{did}"),
-                gpu_adapter_name: "gpu".into(),
-                is_primary: false,
-                is_virtual_idd: did >= 100,
-                is_seamless_sandbox: false,
-                desktop_x: 0,
-                desktop_y: 0,
-                width: req_w,
-                height: req_h,
-                refresh_hz: 60,
-                dpi_scale_percent: 100,
-                hdr_enabled: false,
-            }),
-            status,
-            detail: String::new(),
-        };
+                requested: ClientMonitorSpec {
+                    display_index: idx,
+                    desktop_x: req_x,
+                    desktop_y: 0,
+                    width: req_w,
+                    height: req_h,
+                    refresh_hz: 60,
+                    dpi_scale_percent: dpi,
+                    is_primary,
+                },
+                applied: Some(DisplayDescriptor {
+                    display_id: did,
+                    name: format!("\\\\.\\DISPLAY{did}"),
+                    gpu_adapter_name: "gpu".into(),
+                    is_primary: false,
+                    is_virtual_idd: did >= 100,
+                    is_seamless_sandbox: false,
+                    desktop_x: 0,
+                    desktop_y: 0,
+                    width: req_w,
+                    height: req_h,
+                    refresh_hz: 60,
+                    dpi_scale_percent: 100,
+                    hdr_enabled: false,
+                }),
+                status,
+                detail: String::new(),
+            };
         let report = DisplayMappingReport {
             request_id: 1,
             entries: vec![
-                entry(0, 101, 500, 1920, 1080, 100, false, DisplayMappingStatus::Degraded),
-                entry(1, 1, 2420, 3024, 1964, 200, true, DisplayMappingStatus::Degraded),
-                entry(2, 102, 4000, 3840, 2160, 198, false, DisplayMappingStatus::Degraded),
+                entry(
+                    0,
+                    101,
+                    500,
+                    1920,
+                    1080,
+                    100,
+                    false,
+                    DisplayMappingStatus::Degraded,
+                ),
+                entry(
+                    1,
+                    1,
+                    2420,
+                    3024,
+                    1964,
+                    200,
+                    true,
+                    DisplayMappingStatus::Degraded,
+                ),
+                entry(
+                    2,
+                    102,
+                    4000,
+                    3840,
+                    2160,
+                    198,
+                    false,
+                    DisplayMappingStatus::Degraded,
+                ),
             ],
         };
         let actual = DisplayTopology {
@@ -6102,5 +6386,97 @@ mod tests {
         assert_eq!(plans[0].display_id, 42);
         assert_eq!(plans[0].device_name, "\\\\.\\DISPLAY1");
         assert_eq!((plans[0].x, plans[0].y), (0, 0));
+    }
+
+    #[test]
+    fn sweep_persisted_idd_leases_retires_dead_entries_and_keeps_transport_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "prismadesk-idd-lease-test-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("idd_leases.json");
+        let initial = vec![
+            PersistedIddLease {
+                display_id: 101,
+                owner_token: "tok-applied".into(),
+                pid: 1111,
+            },
+            PersistedIddLease {
+                display_id: 102,
+                owner_token: "tok-missing".into(),
+                pid: 2222,
+            },
+            PersistedIddLease {
+                display_id: 103,
+                owner_token: "tok-mismatch".into(),
+                pid: 3333,
+            },
+            PersistedIddLease {
+                display_id: 104,
+                owner_token: "tok-offline".into(),
+                pid: 4444,
+            },
+            PersistedIddLease {
+                display_id: 105,
+                owner_token: "tok-current".into(),
+                pid: 9999,
+            },
+        ];
+        save_persisted_leases_at(&path, &initial);
+
+        let mut sent = Vec::new();
+        let removed = sweep_persisted_idd_leases_with(&path, false, 9999, |req_id, payload| {
+            let did = payload["display_id"].as_u64().unwrap() as u32;
+            sent.push((
+                req_id,
+                did,
+                payload["owner_token"].as_str().unwrap().to_string(),
+            ));
+            match did {
+                101 => IddCommandOutcome::Applied(IddControlResponse {
+                    request_id: req_id,
+                    op: "remove_owned".into(),
+                    display_id: 101,
+                    ok: true,
+                    ..Default::default()
+                }),
+                102 => IddCommandOutcome::Rejected("display_not_found".into()),
+                103 => IddCommandOutcome::Rejected("ownership_mismatch".into()),
+                104 => IddCommandOutcome::NotSent("pipe busy".into()),
+                _ => panic!("unexpected display_id {did}"),
+            }
+        });
+        assert_eq!(
+            removed, 1,
+            "only Applied counts as a departed virtual display"
+        );
+        assert_eq!(
+            sent.len(),
+            4,
+            "current pid must be skipped when include_current_pid is false"
+        );
+
+        let remaining = load_persisted_leases_at(&path);
+        assert_eq!(
+            remaining,
+            vec![
+                PersistedIddLease {
+                    display_id: 104,
+                    owner_token: "tok-offline".into(),
+                    pid: 4444,
+                },
+                PersistedIddLease {
+                    display_id: 105,
+                    owner_token: "tok-current".into(),
+                    pid: 9999,
+                },
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

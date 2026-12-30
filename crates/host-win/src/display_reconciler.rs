@@ -189,6 +189,22 @@ pub(crate) fn reconcile_displays(
                             ),
                             false,
                         )
+                    } else if resolution_matches(spec, &attempt.actual) {
+                        let physical_detail = if attempt.detail.is_empty() {
+                            format!(
+                                "physical host display {} already matches requested resolution {}x{}; reusing it instead of creating a duplicate virtual display",
+                                current.display_id, attempt.actual.width, attempt.actual.height
+                            )
+                        } else {
+                            format!(
+                                "{}; reusing physical host display {} with matching resolution {}x{} instead of creating a duplicate virtual display",
+                                attempt.detail,
+                                current.display_id,
+                                attempt.actual.width,
+                                attempt.actual.height
+                            )
+                        };
+                        (Some(attempt.actual), physical_detail, true)
                     } else {
                         let physical_detail = if attempt.detail.is_empty() {
                             format!(
@@ -244,20 +260,22 @@ pub(crate) fn reconcile_displays(
 
 /// Finds and consumes a released display for `requested`, if one is available.
 ///
-/// Candidates are ranked with the same four-pass priority as `assign_existing_displays`: exact
-/// descriptor, exact mode, virtual IDD, then any. Returns the index into `available`.
+/// Candidates are ranked with the same five-pass priority as `assign_existing_displays`: exact
+/// descriptor, exact mode, virtual IDD, matching pixel resolution, then any. Returns the index
+/// into `available`.
 fn take_released_display(
     released: &mut BTreeSet<usize>,
     available: &[DisplayDescriptor],
     requested: &ClientMonitorSpec,
 ) -> Option<usize> {
-    let selected = (0..4).find_map(|pass| {
+    let selected = (0..5).find_map(|pass| {
         released.iter().copied().find(|index| {
             let display = &available[*index];
             match pass {
                 0 => descriptor_matches(requested, display),
                 1 => mode_matches(requested, display),
                 2 => display.is_virtual_idd,
+                3 => resolution_matches(requested, display),
                 _ => true,
             }
         })
@@ -423,11 +441,18 @@ fn mode_matches(requested: &ClientMonitorSpec, actual: &DisplayDescriptor) -> bo
         && requested.dpi_scale_percent == actual.dpi_scale_percent
 }
 
-/// Reserves existing displays for valid requests in four priority passes.
+/// Returns `true` when pixel dimensions (`width` and `height`) match, ignoring refresh rate,
+/// DPI scale, position and primary flag.
+fn resolution_matches(requested: &ClientMonitorSpec, actual: &DisplayDescriptor) -> bool {
+    requested.width == actual.width && requested.height == actual.height
+}
+
+/// Reserves existing displays for valid requests in five priority passes.
 ///
-/// Passes try exact descriptor match, exact mode match, virtual IDD preference, then any output.
-/// Every pass scans all requests, so an exact match reserves its output before a later fallback
-/// can consume it. Returns one optional index into `available` per request.
+/// Passes try exact descriptor match, exact mode match, virtual IDD preference, matching pixel
+/// resolution, then any output. Every pass scans all requests, so an exact match reserves its
+/// output before a later fallback can consume it. Returns one optional index into `available` per
+/// request.
 fn assign_existing_displays(
     requested: &[ClientMonitorSpec],
     validation: &[Option<String>],
@@ -438,7 +463,7 @@ fn assign_existing_displays(
 
     // Reserve every exact match before any fallback assignment can consume an output
     // needed by a later request. Virtual outputs are preferred for non-exact resizing.
-    for pass in 0..4 {
+    for pass in 0..5 {
         for (request_position, spec) in requested.iter().enumerate() {
             if validation[request_position].is_some() || assignments[request_position].is_some() {
                 continue;
@@ -449,6 +474,7 @@ fn assign_existing_displays(
                         0 => descriptor_matches(spec, display),
                         1 => mode_matches(spec, display),
                         2 => display.is_virtual_idd,
+                        3 => resolution_matches(spec, display),
                         _ => true,
                     }
             });
@@ -982,5 +1008,44 @@ mod tests {
         );
         assert!(ops.removed.is_empty());
         assert_eq!(expected_active_display_ids(&report), vec![100]);
+    }
+
+    #[test]
+    fn same_resolution_physical_display_is_reused_without_spawning_extra_idd_screen() {
+        let physical_spec = spec(0, 0, 0, 3840, 2160, 60, 150, true);
+        let initial = vec![host_display(1, &physical_spec, false, false)];
+        let requested = vec![
+            spec(0, 0, 0, 3024, 1964, 120, 200, true),
+            spec(1, -2432, -2160, 3840, 2160, 160, 200, false),
+            spec(2, 1408, -2160, 3840, 2160, 160, 200, false),
+        ];
+        let mut ops = FakeOps::new(true, true);
+        ops.reject_physical.insert(1);
+
+        let report = reconcile_displays(&initial, 42, &requested, &mut ops);
+        assert_eq!(report.entries.len(), 3);
+        assert_eq!(
+            ops.created.len(),
+            2,
+            "physical 3840x2160 must satisfy one 3840x2160 request instead of spawning 3 IDD screens"
+        );
+        let active_ids = expected_active_display_ids(&report);
+        assert_eq!(active_ids.len(), 3);
+        assert!(active_ids.contains(&1));
+        assert_eq!(report.entries[1].status, DisplayMappingStatus::Degraded);
+        assert_eq!(
+            report.entries[1]
+                .applied
+                .as_ref()
+                .expect("reused physical")
+                .display_id,
+            1
+        );
+        assert!(
+            report.entries[1]
+                .detail
+                .contains("reusing physical host display 1 with matching resolution 3840x2160")
+        );
+        assert!(ops.removed.is_empty());
     }
 }

@@ -292,6 +292,8 @@ private:
     /// The slot is cleared even when IddCxMonitorDeparture reports failure because the call
     /// consumes the monitor object; ok is true only when departure succeeded.
     ControlResponse HandleRemove(const ControlCommand& command);
+    /// Departs and clears non-auto-created slots whose host lease PID has already exited.
+    ControlResponse HandleReclaimOrphans();
     /// Creates, arrives and publishes a monitor in the given slot index.
     ///
     /// Installs config as the pending config for callbacks raised during IddCxMonitorCreate,

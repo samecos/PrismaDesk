@@ -983,6 +983,9 @@ struct Viewer {
     satellite_image_rects: BTreeMap<u16, (u32, egui::Rect, f32)>,
     /// Per-display input watermark for the current track generation.
     satellite_input_watermarks: BTreeMap<u32, SatelliteInputWatermark>,
+    /// Per-display pointer-down state for cross-platform viewport satellite windows so drags
+    /// keep forwarding moves and releases even after leaving `image_rect` or crossing the bar.
+    satellite_pointer_down: BTreeSet<u32>,
     /// Focused-satellite `(display_id, window_generation)` that last satisfied the input
     /// readiness gate. Any change (rebind, decoder reset, gate closing) proactively releases
     /// held inputs so a pressed key or button cannot stick on the host.
@@ -1028,6 +1031,7 @@ impl Viewer {
         self.satellite_closed_displays.clear();
         self.satellite_input_watermarks.clear();
         self.satellite_input_gate = None;
+        self.satellite_pointer_down.clear();
         self.satellite_sync_backoff = SatelliteSyncBackoff::default();
         self.satellite_sink_tracks.clear();
         self.satellite_pointers.clear();
@@ -1600,10 +1604,7 @@ fn is_rdp_session_error(detail: &str) -> bool {
 
 /// Returns whether this machine already has passwordless RDP-to-physical-console handoff
 /// capability ready (either via the zero-daemon on-demand helper or `PrismaDeskService`).
-fn has_rdp_auto_handoff_capability(
-    rdp_handoff_ready: bool,
-    windows_service_running: bool,
-) -> bool {
+fn has_rdp_auto_handoff_capability(rdp_handoff_ready: bool, windows_service_running: bool) -> bool {
     rdp_handoff_ready || windows_service_running
 }
 
@@ -3364,12 +3365,27 @@ impl DesktopApp {
         }
     }
 
+    /// Clears cached satellite input gates whose owner no longer matches current focus so a
+    /// same-frame switch from a satellite back to the main window never triggers a spurious
+    /// gate-change release that interrupts a drag.
+    fn sync_stale_satellite_input_gates(&mut self) {
+        let focused = self.input_targets.focused_satellite();
+        for viewer in &mut self.sessions {
+            sync_viewer_satellite_gate_for_focus(
+                focused,
+                viewer.session_id,
+                &mut viewer.satellite_input_gate,
+            );
+        }
+    }
+
     /// Updates main-window focus attribution and releases any previous target when it moves.
     fn handle_main_focus_change(&mut self, focused: bool) {
         let old_route = self.target_route();
         let old_focus = self.input_targets.focus_owner();
         self.input_targets.on_main_focus(focused);
         self.release_after_target_change(old_route, old_focus);
+        self.sync_stale_satellite_input_gates();
     }
 
     /// Updates satellite-window focus attribution and releases the previous target on change.
@@ -3384,6 +3400,7 @@ impl DesktopApp {
         self.input_targets
             .on_satellite_focus(session_id, display_id, focused);
         self.release_after_target_change(old_route, old_focus);
+        self.sync_stale_satellite_input_gates();
     }
 
     /// Sends a control message to the focused session, or broadcasts across ALL connected
@@ -3813,6 +3830,8 @@ impl DesktopApp {
                     let _ = pending_storage_key;
                     let (sat_tx, sat_rx) = std_mpsc::channel();
                     let mut satellites = SatelliteWindowManager::new(sat_tx);
+                    let wake_ctx = self.ctx.clone();
+                    satellites.set_event_waker(Arc::new(move || wake_ctx.request_repaint()));
                     satellites.set_borderless_fullscreen(
                         self.cfg.projection_display_mode
                             != ProjectionDisplayMode::WindowedMultiScreen,
@@ -3852,6 +3871,7 @@ impl DesktopApp {
                         satellite_image_rects: BTreeMap::new(),
                         satellite_input_watermarks: BTreeMap::new(),
                         satellite_input_gate: None,
+                        satellite_pointer_down: BTreeSet::new(),
                         satellite_sync_backoff: SatelliteSyncBackoff::default(),
                         satellite_sink_tracks: BTreeSet::new(),
                         last_cursor_key_sent: None,
@@ -4048,158 +4068,7 @@ impl DesktopApp {
 
         // Process one ordered snapshot before routing grabbed chords. A key-down must reach
         // every selected host before a later focus loss or broadcast toggle releases it.
-        let sources = self
-            .sessions
-            .iter()
-            .enumerate()
-            .filter(|(_, viewer)| viewer.satellites_open)
-            .map(|(idx, viewer)| (idx, &viewer.satellites_rx));
-        let mut pending_sat_batch: Option<(usize, bool, Vec<InputEvent>)> = None;
-        for (idx, stamped) in drain_satellite_events(sources) {
-            let session_id = self.sessions[idx].session_id;
-            match stamped.event {
-                SatelliteInputEvent::Input {
-                    surface_id,
-                    generation,
-                    lifecycle,
-                    event,
-                } => {
-                    if self.projection_editor.is_some() && !is_release_event(&event) {
-                        continue;
-                    }
-                    let Ok(display_id) = u32::try_from(surface_id) else {
-                        continue;
-                    };
-                    let current = self.sessions[idx].satellites.window_generation(display_id);
-                    let current_lifecycle =
-                        self.sessions[idx].satellites.window_lifecycle(display_id);
-                    let acceptance = classify_satellite_input_event(
-                        current,
-                        current_lifecycle,
-                        generation,
-                        lifecycle,
-                        is_release_event(&event),
-                    );
-                    // While a Rebind is queued, the window thread still emits events carrying the
-                    // previously applied generation. Presses are dropped, but lifecycle-consistent
-                    // releases continue through the not-ready path so a held key, button or touch
-                    // contact cannot stick on the host during the transition.
-                    let stream_ready = match acceptance {
-                        SatelliteInputAcceptance::Drop => continue,
-                        SatelliteInputAcceptance::ReadyGeneration => {
-                            self.sessions[idx].remote.session.stats().state
-                                == SessionConnectionState::Connected
-                                && satellite_input_ready(
-                                    &self.sessions[idx],
-                                    display_id,
-                                    generation,
-                                )
-                        }
-                        SatelliteInputAcceptance::ReleaseFromPreviousGeneration => false,
-                    };
-                    let route = if stream_ready {
-                        self.input_targets.resolve_satellite_input(
-                            session_id,
-                            surface_id,
-                            &event,
-                            self.broadcast_input,
-                        )
-                    } else {
-                        // Releases are still delivered while the stream gate is closed.
-                        self.input_targets.resolve_satellite_input_ready(
-                            session_id,
-                            surface_id,
-                            &event,
-                            self.broadcast_input,
-                            false,
-                        )
-                    };
-                    if route != InputRoute::Paused {
-                        let broadcast = route == InputRoute::Broadcast;
-                        match &mut pending_sat_batch {
-                            Some((batch_idx, batch_broadcast, events))
-                                if *batch_idx == idx && *batch_broadcast == broadcast =>
-                            {
-                                events.push(event);
-                            }
-                            _ => {
-                                if let Some((batch_idx, batch_broadcast, events)) =
-                                    pending_sat_batch.take()
-                                {
-                                    self.dispatch_coalesced_input_batch(
-                                        batch_idx,
-                                        batch_broadcast,
-                                        &events,
-                                    );
-                                }
-                                pending_sat_batch = Some((idx, broadcast, vec![event]));
-                            }
-                        }
-                    }
-                }
-                SatelliteInputEvent::FocusChanged {
-                    display_id,
-                    lifecycle,
-                    focused,
-                    ..
-                } => {
-                    if let Some((batch_idx, batch_broadcast, events)) = pending_sat_batch.take() {
-                        self.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, &events);
-                    }
-                    if self.sessions[idx].satellites.window_lifecycle(display_id) != Some(lifecycle)
-                    {
-                        continue;
-                    }
-                    self.apply_satellite_focus_change(session_id, display_id, focused);
-                }
-                SatelliteInputEvent::WindowClosed {
-                    display_id,
-                    lifecycle,
-                    ..
-                } => {
-                    if let Some((batch_idx, batch_broadcast, events)) = pending_sat_batch.take() {
-                        self.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, &events);
-                    }
-                    if self.sessions[idx].satellites.window_lifecycle(display_id) != Some(lifecycle)
-                    {
-                        continue;
-                    }
-                    self.apply_satellite_focus_change(session_id, display_id, false);
-                    // Release every session that actually received routed input before the
-                    // window/state is removed, so a closing window cannot strand a broadcast
-                    // key-down after the input gate disappears.
-                    self.release_dispatched_input_targets();
-                    let viewer = &mut self.sessions[idx];
-                    // Release before closing the window so a same-tick focus/gate transition
-                    // cannot strand a key-down sent through the old ready generation.
-                    release_viewer_holds(viewer, false);
-                    // Stop the decoder from pushing frames into the closed window and retire the
-                    // display's sink generation before removing the worker.
-                    clear_satellite_display_sinks_for(
-                        &viewer.remote.tracks,
-                        &subscribed_track_displays(viewer),
-                        display_id,
-                    );
-                    viewer.satellites.close_window(display_id);
-                    viewer.satellite_pin_bars.remove(&display_id);
-                    viewer.satellite_pin_bar_rects.remove(&display_id);
-                    viewer
-                        .satellite_image_rects
-                        .retain(|_, (did, _, _)| *did != display_id);
-                    viewer.satellite_closed_displays.insert(display_id);
-                    if viewer.satellites.active_display_ids().is_empty()
-                        && viewer.root_projected_display.is_none()
-                    {
-                        viewer.clear_satellite_state();
-                        viewer.satellites_user_closed = true;
-                    }
-                }
-                SatelliteInputEvent::FullscreenToggled { .. } => {}
-            }
-        }
-        if let Some((batch_idx, batch_broadcast, events)) = pending_sat_batch.take() {
-            self.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, &events);
-        }
+        self.drain_and_dispatch_satellite_events();
 
         // Sync low-level `WH_KEYBOARD_LL` chord grabber with active capture state and drain grabbed events!
         let should_grab = self.should_grab();
@@ -4870,6 +4739,155 @@ impl DesktopApp {
         self.draft = self.cfg.clone();
     }
 
+    /// Drains and routes one ordered snapshot of satellite window input/focus/close events.
+    ///
+    /// Called both from `poll()` and at the end of `draw_viewport_satellites()` so viewport
+    /// mouse presses, drags and releases are dispatched on the same UI frame instead of waiting
+    /// for the next tick.
+    fn drain_and_dispatch_satellite_events(&mut self) {
+        let sources = self
+            .sessions
+            .iter()
+            .enumerate()
+            .filter(|(_, viewer)| viewer.satellites_open)
+            .map(|(idx, viewer)| (idx, &viewer.satellites_rx));
+        let mut pending_sat_batch: Option<(usize, bool, Vec<InputEvent>)> = None;
+        for (idx, stamped) in drain_satellite_events(sources) {
+            let session_id = self.sessions[idx].session_id;
+            match stamped.event {
+                SatelliteInputEvent::Input {
+                    surface_id,
+                    generation,
+                    lifecycle,
+                    event,
+                } => {
+                    if self.projection_editor.is_some() && !is_release_event(&event) {
+                        continue;
+                    }
+                    let Ok(display_id) = u32::try_from(surface_id) else {
+                        continue;
+                    };
+                    let current = self.sessions[idx].satellites.window_generation(display_id);
+                    let current_lifecycle =
+                        self.sessions[idx].satellites.window_lifecycle(display_id);
+                    let acceptance = classify_satellite_input_event(
+                        current,
+                        current_lifecycle,
+                        generation,
+                        lifecycle,
+                        is_release_event(&event),
+                    );
+                    let stream_ready = match acceptance {
+                        SatelliteInputAcceptance::Drop => continue,
+                        SatelliteInputAcceptance::ReadyGeneration => {
+                            self.sessions[idx].remote.session.stats().state
+                                == SessionConnectionState::Connected
+                                && satellite_input_ready(
+                                    &self.sessions[idx],
+                                    display_id,
+                                    generation,
+                                )
+                        }
+                        SatelliteInputAcceptance::ReleaseFromPreviousGeneration => false,
+                    };
+                    let route = if stream_ready {
+                        self.input_targets.resolve_satellite_input(
+                            session_id,
+                            surface_id,
+                            &event,
+                            self.broadcast_input,
+                        )
+                    } else {
+                        self.input_targets.resolve_satellite_input_ready(
+                            session_id,
+                            surface_id,
+                            &event,
+                            self.broadcast_input,
+                            false,
+                        )
+                    };
+                    if route != InputRoute::Paused {
+                        let broadcast = route == InputRoute::Broadcast;
+                        match &mut pending_sat_batch {
+                            Some((batch_idx, batch_broadcast, events))
+                                if *batch_idx == idx && *batch_broadcast == broadcast =>
+                            {
+                                events.push(event);
+                            }
+                            _ => {
+                                if let Some((batch_idx, batch_broadcast, events)) =
+                                    pending_sat_batch.take()
+                                {
+                                    self.dispatch_coalesced_input_batch(
+                                        batch_idx,
+                                        batch_broadcast,
+                                        &events,
+                                    );
+                                }
+                                pending_sat_batch = Some((idx, broadcast, vec![event]));
+                            }
+                        }
+                    }
+                }
+                SatelliteInputEvent::FocusChanged {
+                    display_id,
+                    lifecycle,
+                    focused,
+                    ..
+                } => {
+                    if let Some((batch_idx, batch_broadcast, events)) = pending_sat_batch.take() {
+                        self.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, &events);
+                    }
+                    if self.sessions[idx].satellites.window_lifecycle(display_id) != Some(lifecycle)
+                    {
+                        continue;
+                    }
+                    self.apply_satellite_focus_change(session_id, display_id, focused);
+                }
+                SatelliteInputEvent::WindowClosed {
+                    display_id,
+                    lifecycle,
+                    ..
+                } => {
+                    if let Some((batch_idx, batch_broadcast, events)) = pending_sat_batch.take() {
+                        self.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, &events);
+                    }
+                    if self.sessions[idx].satellites.window_lifecycle(display_id) != Some(lifecycle)
+                    {
+                        continue;
+                    }
+                    self.apply_satellite_focus_change(session_id, display_id, false);
+                    self.release_dispatched_input_targets();
+                    let viewer = &mut self.sessions[idx];
+                    release_viewer_holds(viewer, false);
+                    clear_satellite_display_sinks_for(
+                        &viewer.remote.tracks,
+                        &subscribed_track_displays(viewer),
+                        display_id,
+                    );
+                    viewer.satellites.close_window(display_id);
+                    viewer.satellite_pin_bars.remove(&display_id);
+                    viewer.satellite_pin_bar_rects.remove(&display_id);
+                    viewer.satellite_pointer_down.remove(&display_id);
+                    viewer
+                        .satellite_image_rects
+                        .retain(|_, (did, _, _)| *did != display_id);
+                    viewer.satellite_closed_displays.insert(display_id);
+                    if viewer.satellites.active_display_ids().is_empty()
+                        && viewer.root_projected_display.is_none()
+                    {
+                        viewer.clear_satellite_state();
+                        viewer.satellites_user_closed = true;
+                    }
+                }
+                SatelliteInputEvent::FullscreenToggled { .. } => {}
+            }
+        }
+        if let Some((batch_idx, batch_broadcast, events)) = pending_sat_batch.take() {
+            self.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, &events);
+        }
+    }
+
     /// Draws the centered modal dialog instructing the operator to disconnect RDP first.
     fn draw_rdp_block_dialog(&mut self, ctx: &egui::Context) {
         let Some(kind) = self.rdp_block_dialog.clone() else {
@@ -5271,7 +5289,7 @@ impl DesktopApp {
         let pin_bar_covers_pointer = pointer_over_bar || pointer_over_popover;
         // Multi-Screen Canvas: render All Screens Simultaneously (or focused Single Display)
         let avail = ui.available_size();
-        let (response, painter) = ui.allocate_painter(avail, egui::Sense::click());
+        let (response, painter) = ui.allocate_painter(avail, egui::Sense::click_and_drag());
         let ppp = ui.ctx().pixels_per_point().max(1.0);
 
         let viewer = &mut self.sessions[self.active_session_idx];
@@ -5549,6 +5567,7 @@ impl DesktopApp {
         let mut send_cad_session_idx: Option<usize> = None;
         let mut pasted_texts: Vec<String> = Vec::new();
         let mut focus_secondary_claim: Option<(SessionId, u32)> = None;
+        let current_focused_satellite = self.input_targets.focused_satellite();
 
         for idx in 0..self.sessions.len() {
             if !self.sessions[idx].satellites_open {
@@ -5685,13 +5704,15 @@ impl DesktopApp {
 
                     let mut over_bar = false;
                     let mut hovered = false;
+                    let mut dragged = false;
                     let mut cursor_drawn = false;
                     let mut image_rect = egui::Rect::NOTHING;
                     egui::CentralPanel::no_frame().show(ui, |ui| {
                         let avail = ui.available_size();
                         let (response, painter) =
-                            ui.allocate_painter(avail, egui::Sense::click());
+                            ui.allocate_painter(avail, egui::Sense::click_and_drag());
                         hovered = response.hovered();
+                        dragged = response.dragged();
                         let rect = response.rect;
                         painter.rect_filled(rect, 0.0, egui::Color32::from_rgb(10, 12, 16));
                         let vp_ppp = ui.ctx().pixels_per_point().max(1.0);
@@ -5997,6 +6018,11 @@ impl DesktopApp {
                     });
 
                     let raw_events = ui.input(|i| i.events.clone());
+                    let any_pointer_down = ui.input(|i| i.pointer.any_down());
+                    let mut pointer_down = viewer.satellite_pointer_down.contains(&win.display_id);
+                    let mut clamp_drag = pointer_down || dragged;
+                    let effective_focused_satellite =
+                        focus_secondary_claim.or(current_focused_satellite);
                     let mut filtered: Vec<egui::Event> = Vec::with_capacity(raw_events.len());
                     for ev in raw_events {
                         match &ev {
@@ -6045,8 +6071,28 @@ impl DesktopApp {
                                     pasted_texts.push(text.clone());
                                 }
                             }
-                            egui::Event::PointerButton { pressed: true, .. }
-                            | egui::Event::MouseWheel { .. } => {
+                            egui::Event::PointerButton {
+                                pos, pressed: true, ..
+                            } => {
+                                if !over_bar && (focused || hovered) {
+                                    if !focused {
+                                        request_focus = true;
+                                    }
+                                    if !focused
+                                        || effective_focused_satellite
+                                            != Some((session_id, win.display_id))
+                                    {
+                                        focus_secondary_claim = Some((session_id, win.display_id));
+                                    }
+                                    if image_rect.contains(*pos) {
+                                        viewer.satellite_pointer_down.insert(win.display_id);
+                                        pointer_down = true;
+                                        clamp_drag = true;
+                                    }
+                                    filtered.push(ev);
+                                }
+                            }
+                            egui::Event::MouseWheel { .. } => {
                                 if !over_bar {
                                     if !focused && hovered {
                                         request_focus = true;
@@ -6057,14 +6103,27 @@ impl DesktopApp {
                                     }
                                 }
                             }
-                            egui::Event::PointerMoved(_) | egui::Event::PointerGone => {
+                            egui::Event::PointerMoved(_) => {
+                                if pointer_down || dragged || (!over_bar && (focused || hovered)) {
+                                    filtered.push(ev);
+                                }
+                            }
+                            egui::Event::PointerGone => {
+                                if pointer_down && !any_pointer_down {
+                                    viewer.satellite_pointer_down.remove(&win.display_id);
+                                    pointer_down = false;
+                                }
                                 if !over_bar && (focused || hovered) {
                                     filtered.push(ev);
                                 }
                             }
                             egui::Event::PointerButton { pressed: false, .. } => {
-                                if !over_bar && (focused || hovered) {
+                                if pointer_down || dragged || (!over_bar && (focused || hovered)) {
                                     filtered.push(ev);
+                                }
+                                if !any_pointer_down {
+                                    viewer.satellite_pointer_down.remove(&win.display_id);
+                                    pointer_down = false;
                                 }
                             }
                             egui::Event::Key { .. }
@@ -6086,11 +6145,12 @@ impl DesktopApp {
                             .satellite_pointers
                             .entry(win.display_id)
                             .or_default();
-                        let translated = input::translate(
+                        let translated = input::translate_with_clamp(
                             &filtered,
                             image_rect,
                             u64::from(win.display_id),
                             pointer_tracker,
+                            clamp_drag,
                         );
                         for input_ev in translated {
                             viewer.satellites.emit_viewport_input(
@@ -6127,6 +6187,7 @@ impl DesktopApp {
         if let Some((sid, did)) = focus_secondary_claim {
             self.apply_satellite_focus_change(sid, did, true);
         }
+        self.drain_and_dispatch_satellite_events();
         if !pasted_texts.is_empty() {
             self.dispatch_pasted_texts(pasted_texts);
         }
@@ -6310,12 +6371,11 @@ impl eframe::App for DesktopApp {
         let main_input = raw_input.events.iter().any(|ev| {
             matches!(
                 ev,
-                egui::Event::PointerButton { .. }
+                egui::Event::PointerButton { pressed: true, .. }
                     | egui::Event::Key { .. }
                     | egui::Event::Text(_)
                     | egui::Event::Ime(_)
                     | egui::Event::Paste(_)
-                    | egui::Event::MouseWheel { .. }
             )
         });
         if !lost_focus && (gained_focus || main_input) {
@@ -6333,8 +6393,14 @@ impl eframe::App for DesktopApp {
                 grabber.set_grab_enabled(false);
             }
             self.release_after_target_change(old_route, old_focus);
+            self.sync_stale_satellite_input_gates();
+            let focus_owner = self.input_targets.focus_owner();
             for viewer in &mut self.sessions {
-                release_viewer_input(viewer, false);
+                if should_release_viewer_on_main_focus_loss(focus_owner, viewer.session_id) {
+                    release_viewer_input(viewer, false);
+                } else {
+                    viewer.captured = false;
+                }
             }
             return;
         }
@@ -6504,20 +6570,84 @@ impl eframe::App for DesktopApp {
             let active = &mut self.sessions[self.active_session_idx];
             let mut pointer = std::mem::take(&mut active.pointer);
             let mut active_surface = active.surface_id;
+            let mut drag_buttons_down = active.held_inputs.held_button_count();
 
             raw_input.events.retain(|event| match event {
-                egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
-                    if pin_bar_click_rect.is_some_and(|rect| rect.contains(*pos)) {
+                egui::Event::PointerMoved(pos) => {
+                    let dragging = drag_buttons_down > 0;
+                    if !dragging && pin_bar_click_rect.is_some_and(|rect| rect.contains(*pos)) {
                         true
                     } else if let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
                         map_pointer_to_tile(&track_rects, *pos)
                     {
                         active_surface = surface_id;
-                        let translated = input::translate(
+                        let translated = input::translate_with_clamp(
                             std::slice::from_ref(event),
                             tile_rect,
                             surface_id,
                             &mut pointer,
+                            dragging,
+                        );
+                        pointer_events.extend(translated);
+                        false
+                    } else if dragging
+                        && let Some((_tid, surface_id, tile_rect)) = track_rects
+                            .iter()
+                            .find(|(_, (sid, _))| u64::from(*sid) == active_surface)
+                            .map(|(&tid, &(sid, rect))| (tid, u64::from(sid), rect))
+                    {
+                        let translated = input::translate_with_clamp(
+                            std::slice::from_ref(event),
+                            tile_rect,
+                            surface_id,
+                            &mut pointer,
+                            true,
+                        );
+                        pointer_events.extend(translated);
+                        false
+                    } else {
+                        true
+                    }
+                }
+                egui::Event::PointerButton { pos, pressed, .. } => {
+                    let dragging = drag_buttons_down > 0;
+                    let is_release = !*pressed;
+                    if !(dragging && is_release)
+                        && pin_bar_click_rect.is_some_and(|rect| rect.contains(*pos))
+                    {
+                        true
+                    } else if let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
+                        map_pointer_to_tile(&track_rects, *pos)
+                    {
+                        if *pressed {
+                            drag_buttons_down += 1;
+                        } else {
+                            drag_buttons_down = drag_buttons_down.saturating_sub(1);
+                        }
+                        active_surface = surface_id;
+                        let translated = input::translate_with_clamp(
+                            std::slice::from_ref(event),
+                            tile_rect,
+                            surface_id,
+                            &mut pointer,
+                            dragging && is_release,
+                        );
+                        pointer_events.extend(translated);
+                        false
+                    } else if dragging
+                        && is_release
+                        && let Some((_tid, surface_id, tile_rect)) = track_rects
+                            .iter()
+                            .find(|(_, (sid, _))| u64::from(*sid) == active_surface)
+                            .map(|(&tid, &(sid, rect))| (tid, u64::from(sid), rect))
+                    {
+                        drag_buttons_down = drag_buttons_down.saturating_sub(1);
+                        let translated = input::translate_with_clamp(
+                            std::slice::from_ref(event),
+                            tile_rect,
+                            surface_id,
+                            &mut pointer,
+                            true,
                         );
                         pointer_events.extend(translated);
                         false
@@ -6606,6 +6736,20 @@ impl eframe::App for DesktopApp {
             && let Some((active_idx, broadcast)) = self.input_dispatch_target()
         {
             self.dispatch_input_batch(active_idx, broadcast, &key_and_text_events);
+        }
+    }
+
+    /// Gracefully preempts active host sessions, stops the host agent, and sweeps any persisted
+    /// IDD leases on normal application exit so virtual displays are not left orphaned.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::host::session::preempt_all_active_sessions();
+        let _ = self.agent.take();
+        #[cfg(windows)]
+        {
+            let _ = prismadesk_host::virtual_display::sweep_persisted_idd_leases(
+                prismadesk_host::virtual_display::DEFAULT_IDD_PIPE_PATH,
+                true,
+            );
         }
     }
 }
@@ -7062,6 +7206,35 @@ pub fn uncapture_with_release(captured: &mut bool, mut send_fn: impl FnMut(Vec<I
 fn release_viewer_input(viewer: &mut Viewer, force: bool) {
     release_viewer_holds(viewer, force);
     viewer.captured = false;
+}
+
+/// Clears a viewer's cached satellite input gate when focus no longer belongs to that viewer's
+/// gated satellite display, preventing a stale gate transition on the next `poll()`.
+fn sync_viewer_satellite_gate_for_focus(
+    focused: Option<(SessionId, u32)>,
+    viewer_session_id: SessionId,
+    gate: &mut Option<(u32, u64)>,
+) {
+    let keep = focused.is_some_and(|(sid, did)| {
+        sid == viewer_session_id && gate.is_some_and(|(gate_did, _)| gate_did == did)
+    });
+    if !keep {
+        *gate = None;
+    }
+}
+
+/// Returns `true` when main-window `WindowFocused(false)` should release a viewer's held inputs.
+///
+/// Delayed focus-loss notifications on the main window must not release a held drag belonging to
+/// a satellite window of the same session that already claimed focus.
+fn should_release_viewer_on_main_focus_loss(
+    focus_owner: Option<FocusOwner>,
+    viewer_session_id: SessionId,
+) -> bool {
+    !matches!(
+        focus_owner,
+        Some(FocusOwner::Satellite { session, .. }) if session == viewer_session_id
+    )
 }
 
 /// Send held-key/button/touch-contact and modifier releases without changing capture ownership.
@@ -9251,7 +9424,11 @@ fn cmap_format4_has(bytes: &[u8], subtable: usize, codepoint: u32) -> bool {
 /// behind discrete clicks or keys in the reliable stream.
 fn split_coalesced_input_tail(events: &[InputEvent]) -> (Vec<InputEvent>, Vec<InputEvent>) {
     let mut coalesced = input::coalesce_input_events(events);
-    if coalesced.len() > 1
+    let has_button_press = coalesced
+        .iter()
+        .any(|ev| matches!(ev, InputEvent::MouseButton { pressed: true, .. }));
+    if !has_button_press
+        && coalesced.len() > 1
         && matches!(coalesced.last(), Some(InputEvent::MouseMoveAbsolute { .. }))
     {
         let tail = coalesced.pop().expect("non-empty tail");
@@ -14284,6 +14461,7 @@ mod tests {
             satellite_image_rects: BTreeMap::new(),
             satellite_input_watermarks: BTreeMap::new(),
             satellite_input_gate: None,
+            satellite_pointer_down: BTreeSet::new(),
             satellite_sync_backoff: SatelliteSyncBackoff::default(),
             satellite_sink_tracks: BTreeSet::new(),
             last_cursor_key_sent: None,
@@ -15341,12 +15519,24 @@ mod tests {
 
     #[test]
     fn rdp_local_handoff_prompt_respects_role_on_demand_helper_legacy_and_service() {
-        assert!(should_prompt_rdp_handoff_auth(true, false, false, false, true));
-        assert!(should_prompt_rdp_handoff_auth(true, false, true, false, false));
-        assert!(!should_prompt_rdp_handoff_auth(false, false, true, false, true));
-        assert!(!should_prompt_rdp_handoff_auth(true, true, false, false, true));
-        assert!(!should_prompt_rdp_handoff_auth(true, false, true, true, true));
-        assert!(!should_prompt_rdp_handoff_auth(true, false, false, false, false));
+        assert!(should_prompt_rdp_handoff_auth(
+            true, false, false, false, true
+        ));
+        assert!(should_prompt_rdp_handoff_auth(
+            true, false, true, false, false
+        ));
+        assert!(!should_prompt_rdp_handoff_auth(
+            false, false, true, false, true
+        ));
+        assert!(!should_prompt_rdp_handoff_auth(
+            true, true, false, false, true
+        ));
+        assert!(!should_prompt_rdp_handoff_auth(
+            true, false, true, true, true
+        ));
+        assert!(!should_prompt_rdp_handoff_auth(
+            true, false, false, false, false
+        ));
     }
 
     #[test]
@@ -15669,5 +15859,91 @@ mod tests {
             tile_overlay_badge_text(true, 0, 1, 1920, 1080, 60, 1, None),
             None
         );
+    }
+
+    #[test]
+    fn split_coalesced_input_tail_keeps_drag_start_batch_together() {
+        let drag_start = vec![
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 1,
+                norm_x: 0.2,
+                norm_y: 0.3,
+            },
+            InputEvent::MouseButton {
+                surface_id: 1,
+                button: prismadesk_proto::MouseButton::Left,
+                pressed: true,
+            },
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 1,
+                norm_x: 0.4,
+                norm_y: 0.3,
+            },
+        ];
+        let (reliable, unreliable) = split_coalesced_input_tail(&drag_start);
+        assert_eq!(reliable, drag_start);
+        assert!(
+            unreliable.is_empty(),
+            "trailing drag move must stay ordered behind LeftDown on the reliable stream"
+        );
+
+        let key_and_move = vec![
+            InputEvent::KeyboardKey {
+                scancode: 0x1E,
+                vk_code: 0x41,
+                pressed: false,
+                is_extended: false,
+            },
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 1,
+                norm_x: 0.6,
+                norm_y: 0.6,
+            },
+        ];
+        let (reliable, unreliable) = split_coalesced_input_tail(&key_and_move);
+        assert_eq!(reliable.len(), 1);
+        assert_eq!(unreliable.len(), 1);
+    }
+
+    #[test]
+    fn satellite_gate_sync_prevents_same_frame_release_when_returning_to_main() {
+        let mut targets = InputTargetState::new();
+        let sid = SessionId(7);
+        targets.add_session(sid);
+        targets.on_satellite_focus(sid, 10, true);
+        let mut gate = Some((10u32, 3u64));
+
+        // Clicking back onto the main window clears satellite focus and immediately clears the
+        // cached gate before poll() observes the transition.
+        targets.on_main_focus(true);
+        sync_viewer_satellite_gate_for_focus(targets.focused_satellite(), sid, &mut gate);
+        assert_eq!(gate, None);
+        assert!(
+            !gate_release_after_frame(&mut gate, None),
+            "poll() must not emit a spurious release once main focus already took over"
+        );
+    }
+
+    #[test]
+    fn main_window_delayed_focus_loss_preserves_focused_satellite_drag() {
+        let mut targets = InputTargetState::new();
+        let sid_a = SessionId(1);
+        let sid_b = SessionId(2);
+        targets.add_session(sid_a);
+        targets.add_session(sid_b);
+        targets.on_satellite_focus(sid_a, 20, true);
+        targets.on_main_focus(false);
+
+        let owner = targets.focus_owner();
+        assert_eq!(
+            owner,
+            Some(FocusOwner::Satellite {
+                session: sid_a,
+                display_id: 20,
+            })
+        );
+        assert!(!should_release_viewer_on_main_focus_loss(owner, sid_a));
+        assert!(should_release_viewer_on_main_focus_loss(owner, sid_b));
+        assert!(should_release_viewer_on_main_focus_loss(None, sid_a));
     }
 }

@@ -638,7 +638,7 @@ impl Win32InputInjector {
             let vd = windows_input::live_win32_virtual_desktop_bounds()
                 .unwrap_or(self.mapper.virtual_desktop);
             let mut all_inputs = Vec::with_capacity(events.len() * 2);
-            for ev in events {
+            for (index, ev) in events.iter().enumerate() {
                 self.injected_count += 1;
                 if let Some((keys, buttons)) = self.update_held_tracker(ev) {
                     windows_input::append_release_inputs(&keys, &buttons, &mut all_inputs);
@@ -649,6 +649,24 @@ impl Win32InputInjector {
                         ev,
                         &mut all_inputs,
                     );
+                }
+                let cross_packet_drag_release = !self.held_buttons.is_empty()
+                    && matches!(
+                        ev,
+                        InputEvent::MouseMoveAbsolute { .. } | InputEvent::MouseMoveRelative { .. }
+                    )
+                    && matches!(
+                        events.get(index + 1),
+                        Some(InputEvent::MouseButton { pressed: false, .. })
+                    );
+                if (should_flush_mouse_drag_segment_after(index, events)
+                    || cross_packet_drag_release)
+                    && !all_inputs.is_empty()
+                {
+                    self.dispatch_win32_inputs(&all_inputs)?;
+                    self.atomic_send_calls += 1;
+                    all_inputs.clear();
+                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
             if !all_inputs.is_empty() {
@@ -682,9 +700,9 @@ impl Win32InputInjector {
 
         if !already_privileged {
             if self.elevated_bridge.is_none() {
-                let retry_allowed = self.last_bridge_error_at.is_none_or(|t| {
-                    t.elapsed() >= std::time::Duration::from_secs(5)
-                });
+                let retry_allowed = self
+                    .last_bridge_error_at
+                    .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5));
                 if retry_allowed && crate::console_handoff::is_handoff_ready() {
                     match crate::console_handoff::ElevatedInputBridge::connect() {
                         Ok(bridge) => {
@@ -692,7 +710,9 @@ impl Win32InputInjector {
                             self.last_bridge_error_at = None;
                         }
                         Err(err) => {
-                            tracing::warn!("UIPI elevated input bridge unavailable, falling back to in-process SendInput: {err}");
+                            tracing::warn!(
+                                "UIPI elevated input bridge unavailable, falling back to in-process SendInput: {err}"
+                            );
                             self.last_bridge_error_at = Some(std::time::Instant::now());
                         }
                     }
@@ -703,7 +723,9 @@ impl Win32InputInjector {
                 match bridge.send_inputs(inputs) {
                     Ok(()) => return Ok(()),
                     Err(err) => {
-                        tracing::warn!("UIPI elevated input bridge disconnected ({err}); falling back to in-process SendInput");
+                        tracing::warn!(
+                            "UIPI elevated input bridge disconnected ({err}); falling back to in-process SendInput"
+                        );
                         self.elevated_bridge = None;
                         self.last_bridge_error_at = Some(std::time::Instant::now());
                     }
@@ -785,6 +807,37 @@ impl PowerManager {
         }
         Ok(())
     }
+}
+
+/// Decides whether a live Windows `SendInput` batch should flush immediately after `events[index]`
+/// so `explorer.exe`'s `DragDetect` observes button-down, drag-motion and button-up transitions
+/// across distinct input ticks. Pure key/button chords (such as `[Key, Key, Key, LeftDown,
+/// RightDown]`) and simple `[Move, LeftDown]` click prefixes stay in one atomic call.
+pub(crate) fn should_flush_mouse_drag_segment_after(index: usize, events: &[InputEvent]) -> bool {
+    let Some(current) = events.get(index) else {
+        return false;
+    };
+    let Some(next) = events.get(index + 1) else {
+        return false;
+    };
+    let is_move = |ev: &InputEvent| {
+        matches!(
+            ev,
+            InputEvent::MouseMoveAbsolute { .. } | InputEvent::MouseMoveRelative { .. }
+        )
+    };
+    let is_btn_up = |ev: &InputEvent| matches!(ev, InputEvent::MouseButton { pressed: false, .. });
+    if matches!(current, InputEvent::MouseButton { pressed: true, .. })
+        && (is_move(next) || is_btn_up(next))
+    {
+        return true;
+    }
+    if is_move(current) && is_btn_up(next) {
+        return events[..index]
+            .iter()
+            .any(|ev| matches!(ev, InputEvent::MouseButton { pressed: true, .. }));
+    }
+    false
 }
 
 /// Helper converting scroll delta into Win32 `WHEEL_DELTA` (120 units per notch).
@@ -1006,9 +1059,12 @@ pub mod windows_input {
                 norm_x,
                 norm_y,
             } => {
-                let Some((abs_x, abs_y)) =
-                    mapper.map_to_win32_virtual_desktop_with_bounds(*surface_id, *norm_x, *norm_y, vd)
-                else {
+                let Some((abs_x, abs_y)) = mapper.map_to_win32_virtual_desktop_with_bounds(
+                    *surface_id,
+                    *norm_x,
+                    *norm_y,
+                    vd,
+                ) else {
                     return;
                 };
                 inputs.push(make_mouse_input(
@@ -1089,9 +1145,12 @@ pub mod windows_input {
                 norm_y,
                 ..
             } => {
-                let Some((abs_x, abs_y)) =
-                    mapper.map_to_win32_virtual_desktop_with_bounds(*surface_id, *norm_x, *norm_y, vd)
-                else {
+                let Some((abs_x, abs_y)) = mapper.map_to_win32_virtual_desktop_with_bounds(
+                    *surface_id,
+                    *norm_x,
+                    *norm_y,
+                    vd,
+                ) else {
                     return;
                 };
                 inputs.push(make_mouse_input(
@@ -1344,5 +1403,84 @@ mod windows_power {
                 Ok(())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn segment_count(events: &[InputEvent]) -> usize {
+        if events.is_empty() {
+            return 0;
+        }
+        let mut segments = 1usize;
+        for idx in 0..events.len() {
+            if should_flush_mouse_drag_segment_after(idx, events) {
+                segments += 1;
+            }
+        }
+        segments
+    }
+
+    #[test]
+    fn mouse_drag_segmentation_keeps_chords_atomic_and_splits_drag_phases() {
+        let key = |scancode, vk_code| InputEvent::KeyboardKey {
+            scancode,
+            vk_code,
+            pressed: true,
+            is_extended: false,
+        };
+        let mv = |x, y| InputEvent::MouseMoveAbsolute {
+            surface_id: 0,
+            norm_x: x,
+            norm_y: y,
+        };
+        let btn = |button, pressed| InputEvent::MouseButton {
+            surface_id: 0,
+            button,
+            pressed,
+        };
+
+        assert_eq!(
+            segment_count(&[
+                key(0x1D, 0xA2),
+                key(0x2A, 0xA0),
+                key(0x1F, 0x53),
+                btn(MouseButton::Left, true),
+                btn(MouseButton::Right, true),
+            ]),
+            1,
+            "5-event key+button chord must stay atomic"
+        );
+        assert_eq!(
+            segment_count(&[mv(0.2, 0.2), btn(MouseButton::Left, true)]),
+            1,
+            "[Move, LeftDown] must stay atomic"
+        );
+        assert_eq!(
+            segment_count(&[mv(0.2, 0.2), btn(MouseButton::Left, true), mv(0.5, 0.5)]),
+            2,
+            "[Move, LeftDown, Move] must split into 2 segments"
+        );
+        assert_eq!(
+            segment_count(&[
+                mv(0.2, 0.2),
+                btn(MouseButton::Left, true),
+                mv(0.5, 0.5),
+                btn(MouseButton::Left, false),
+            ]),
+            3,
+            "[Move, LeftDown, Move, LeftUp] must split into 3 segments"
+        );
+        assert_eq!(
+            segment_count(&[
+                mv(0.2, 0.2),
+                btn(MouseButton::Left, true),
+                btn(MouseButton::Left, false)
+            ]),
+            2,
+            "[Move, LeftDown, LeftUp] must split between down and up"
+        );
     }
 }

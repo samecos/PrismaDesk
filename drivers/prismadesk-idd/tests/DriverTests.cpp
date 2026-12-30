@@ -24,6 +24,7 @@ using Microsoft::WRL::ComPtr;
 
 /// Parser-side ownership helpers shared with Driver.cpp without changing the frozen public headers.
 std::string GetIddOwnerToken(const ControlCommand& command);
+bool ParseOwnerTokenPid(const std::string& token, std::uint32_t& pidOut);
 const char* ValidateIddCreateCommand(const ControlCommand& command, bool displayExists, bool autoCreated);
 const char* ValidateIddRemoveCommand(const ControlCommand& command, const std::string& currentOwner);
 const char* ValidateIddResizeCommand(const ControlCommand& command, const std::string& currentOwner);
@@ -543,6 +544,29 @@ static void TestDevices(const std::string& mode)
                 independent[3] * 1000.0 / frequency.QuadPart, pooled[3] * 1000.0 / frequency.QuadPart);
 }
 
+/// Verifies reclaim_orphans parsing and strict host lease PID decoding.
+static void TestReclaimOrphansParsing()
+{
+    ControlCommand cmd;
+    Check(ParseControlLine(R"({"op":"reclaim_orphans","request_id":90})", cmd) &&
+              cmd.kind == ControlCommand::Kind::ReclaimOrphans && cmd.display_id == 0,
+          "parse reclaim_orphans without display_id");
+    Check(ParseControlLine(R"({"op":"reclaim_orphans","request_id":91,"display_id":0})", cmd) &&
+              cmd.kind == ControlCommand::Kind::ReclaimOrphans,
+          "parse reclaim_orphans with zero display_id");
+    Check(!ParseControlLine(R"({"op":"reclaim_orphans","request_id":92,"display_id":100})", cmd),
+          "reclaim_orphans rejects non-zero display_id");
+
+    std::uint32_t pid = 0;
+    Check(ParseOwnerTokenPid("1a2b-18a123456-1", pid) && pid == 0x1a2b,
+          "valid host lease token parses owner PID");
+    Check(!ParseOwnerTokenPid("session-a", pid), "test lease token ignored");
+    Check(!ParseOwnerTokenPid("0-18a123456-1", pid), "zero PID rejected");
+    Check(!ParseOwnerTokenPid("12-34-zz", pid), "non-hex segment rejected");
+    Check(!ParseOwnerTokenPid("12-34", pid), "two-segment token rejected");
+    Check(!ParseOwnerTokenPid("12-34-56-78", pid), "four-segment token rejected");
+}
+
 /// Runs the default pump and control pipe tests, or one RenderDevice test mode.
 ///
 /// With no arguments it runs TestPump then TestControlPipe. Otherwise argv[1] is passed to
@@ -554,6 +578,7 @@ int main(int argc, char** argv)
         TestPump();
         TestOwnershipCommands();
         TestResizeOwnershipCommands();
+        TestReclaimOrphansParsing();
         TestPostArrivalResponseException();
         TestControlPipe();
     }

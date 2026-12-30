@@ -377,16 +377,34 @@ pub(crate) struct SequencedSatelliteEvent {
 static SATELLITE_SEQUENCE: parking_lot::Mutex<u64> = parking_lot::Mutex::new(0);
 
 #[derive(Clone)]
-struct SatelliteEventSender(Sender<SequencedSatelliteEvent>);
+struct SatelliteEventSender {
+    tx: Sender<SequencedSatelliteEvent>,
+    waker: Option<Arc<dyn Fn() + Send + Sync>>,
+}
 
 impl SatelliteEventSender {
+    fn new(tx: Sender<SequencedSatelliteEvent>) -> Self {
+        Self { tx, waker: None }
+    }
+
+    fn set_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.waker = Some(waker);
+    }
+
     fn emit(&self, event: SatelliteInputEvent) {
-        let mut sequence = SATELLITE_SEQUENCE.lock();
-        *sequence += 1;
-        let _ = self.0.send(SequencedSatelliteEvent {
-            sequence: *sequence,
-            event,
-        });
+        let sent = {
+            let mut sequence = SATELLITE_SEQUENCE.lock();
+            *sequence += 1;
+            self.tx.send(SequencedSatelliteEvent {
+                sequence: *sequence,
+                event,
+            })
+        };
+        if sent.is_ok()
+            && let Some(waker) = &self.waker
+        {
+            waker();
+        }
     }
 }
 
@@ -3197,7 +3215,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         /// Creates an empty manager whose windows are shown on creation.
         pub fn new(input_tx: Sender<SequencedSatelliteEvent>) -> Self {
             Self {
-                input_tx: SatelliteEventSender(input_tx),
+                input_tx: SatelliteEventSender::new(input_tx),
                 windows: HashMap::new(),
                 sink_generations: HashMap::new(),
                 next_generation: 0,
@@ -3205,6 +3223,10 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 replay_frames: HashMap::new(),
                 keyframe_requests: Vec::new(),
             }
+        }
+
+        pub fn set_event_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+            self.input_tx.set_waker(waker);
         }
 
         /// Caches `frame` for replay into `display_id`'s next rebind or recreated window,
@@ -4456,7 +4478,7 @@ pub(crate) mod viewport_backend {
     impl ViewportInnerManager {
         pub fn new(input_tx: Sender<SequencedSatelliteEvent>) -> Self {
             Self {
-                input_tx: SatelliteEventSender(input_tx),
+                input_tx: SatelliteEventSender::new(input_tx),
                 windows: HashMap::new(),
                 show_windows: true,
                 next_generation: 1,
@@ -4465,6 +4487,10 @@ pub(crate) mod viewport_backend {
                 #[cfg(test)]
                 monitors_override: None,
             }
+        }
+
+        pub fn set_event_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+            self.input_tx.set_waker(waker);
         }
 
         #[cfg(test)]
@@ -4924,6 +4950,10 @@ impl SatelliteWindowManager {
             inner: viewport_backend::ViewportInnerManager::new(input_tx),
             borderless_fullscreen: true,
         }
+    }
+
+    pub fn set_event_waker(&mut self, waker: Arc<dyn Fn() + Send + Sync>) {
+        self.inner.set_event_waker(waker);
     }
 
     /// 返回新创建/同步卫星窗口时使用的无边框全屏默认值。
@@ -6006,7 +6036,10 @@ mod tests {
     fn satellite_events_merge_by_emission_order_across_session_channels() {
         let (tx_c, rx_c) = mpsc::channel();
         let (tx_a, rx_a) = mpsc::channel();
-        let (c, a) = (SatelliteEventSender(tx_c), SatelliteEventSender(tx_a));
+        let (c, a) = (
+            SatelliteEventSender::new(tx_c),
+            SatelliteEventSender::new(tx_a),
+        );
         let focus = |display_id, focused| SatelliteInputEvent::FocusChanged {
             display_id,
             generation: 1,
