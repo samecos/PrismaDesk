@@ -1467,11 +1467,16 @@ mod tests {
         let path = identity_store::identity_path(&dir, "client", "requester");
         let raw = std::fs::read_to_string(&path).expect("identity record");
         let secret_hex: String = secret.iter().map(|byte| format!("{byte:02x}")).collect();
-        assert!(!raw.contains(&secret_hex));
         #[cfg(windows)]
-        assert!(raw.contains("dpapi:v1:"));
+        {
+            assert!(!raw.contains(&secret_hex));
+            assert!(raw.contains("dpapi:v1:"));
+        }
         #[cfg(not(windows))]
-        assert!(raw.contains("file:v1:"));
+        {
+            assert!(raw.contains(&format!("file:v1:{secret_hex}")));
+            assert!(!raw.contains(&format!("\"identity\": \"{secret_hex}\"")));
+        }
 
         let registry = Arc::new(PeerRegistry::new(None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

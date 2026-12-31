@@ -3963,8 +3963,10 @@ mod tests {
             gdi_last_frame_ids: BTreeMap::new(),
             input: Arc::new(parking_lot::Mutex::new(input)),
             power: PowerManager::new(true),
-            clipboard: Arc::new(Mutex::new(WinClipboardManager::new().with_dry_run(true))),
-            paste_cache: Arc::new(Mutex::new(
+            clipboard: Arc::new(parking_lot::Mutex::new(
+                WinClipboardManager::new().with_dry_run(true),
+            )),
+            paste_cache: Arc::new(parking_lot::Mutex::new(
                 prismadesk_host::clipboard_paste::PasteRequestCache::new(),
             )),
             emergency_release_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -5477,8 +5479,10 @@ mod tests {
             gdi_last_frame_ids: BTreeMap::new(),
             input: Arc::new(parking_lot::Mutex::new(input)),
             power: PowerManager::new(true),
-            clipboard: Arc::new(Mutex::new(WinClipboardManager::new().with_dry_run(true))),
-            paste_cache: Arc::new(Mutex::new(
+            clipboard: Arc::new(parking_lot::Mutex::new(
+                WinClipboardManager::new().with_dry_run(true),
+            )),
+            paste_cache: Arc::new(parking_lot::Mutex::new(
                 prismadesk_host::clipboard_paste::PasteRequestCache::new(),
             )),
             emergency_release_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -6204,8 +6208,10 @@ mod tests {
             gdi_last_frame_ids: BTreeMap::new(),
             input: Arc::new(parking_lot::Mutex::new(input)),
             power: PowerManager::new(true),
-            clipboard: Arc::new(Mutex::new(WinClipboardManager::new().with_dry_run(true))),
-            paste_cache: Arc::new(Mutex::new(
+            clipboard: Arc::new(parking_lot::Mutex::new(
+                WinClipboardManager::new().with_dry_run(true),
+            )),
+            paste_cache: Arc::new(parking_lot::Mutex::new(
                 prismadesk_host::clipboard_paste::PasteRequestCache::new(),
             )),
             emergency_release_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
