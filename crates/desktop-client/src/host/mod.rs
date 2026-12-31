@@ -22,9 +22,15 @@
 pub mod agent;
 /// Platform boundary trait and the shared capture / encode / input data types.
 pub mod backend;
+/// Cross-platform atomic `PasteText` validation, deduplication and write/recheck/inject helper.
+pub mod paste;
 /// Per-connection session loop implementing the host side of the wire protocol.
 pub mod session;
 
+/// macOS host backend: ScreenCaptureKit capture, VideoToolbox HEVC encoding and CoreGraphics
+/// input injection.
+#[cfg(target_os = "macos")]
+pub mod macos;
 /// Windows host backend: DXGI capture with NVENC, with a GDI + Media Foundation / FFmpeg
 /// fallback.
 #[cfg(windows)]
@@ -32,10 +38,6 @@ pub mod win;
 /// Media Foundation H.264 encoder used by the Windows host fallback path.
 #[cfg(windows)]
 pub mod win_mf;
-/// macOS host backend: ScreenCaptureKit capture, VideoToolbox HEVC encoding and CoreGraphics
-/// input injection.
-#[cfg(target_os = "macos")]
-pub mod macos;
 
 use std::sync::Arc;
 

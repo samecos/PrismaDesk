@@ -639,6 +639,41 @@ pub trait HostBackend: Send {
         None
     }
 
+    /// Returns whether this backend supports atomic `ControlMessage::PasteText` + `PasteResult`
+    /// (`;caps=clipboardpastev1`).
+    fn supports_clipboard_paste_v1(&self) -> bool {
+        false
+    }
+
+    /// Returns the operating system this host explicitly advertises in `AuthResult`.
+    fn host_platform(&self) -> Option<prismadesk_proto::HostPlatform> {
+        None
+    }
+
+    /// Optional off-media-thread handler executing `PasteText` serially on the input worker.
+    fn paste_fast_path(
+        &self,
+    ) -> Option<std::sync::Arc<dyn Fn(u64, &str) -> prismadesk_proto::PasteTextStatus + Send + Sync>>
+    {
+        None
+    }
+
+    /// Fallback synchronous execution of `PasteText` on the media thread when no fast input
+    /// worker is active.
+    fn execute_paste_text(
+        &mut self,
+        _request_id: u64,
+        _text: &str,
+    ) -> prismadesk_proto::PasteTextStatus {
+        prismadesk_proto::PasteTextStatus::Rejected
+    }
+
+    /// Optional notification hook invoked immediately when an emergency `ReleaseAllKeys` arrives
+    /// so any in-progress `PasteText` aborts before injecting `Ctrl+V`.
+    fn emergency_release_notifier(&self) -> Option<std::sync::Arc<dyn Fn() + Send + Sync>> {
+        None
+    }
+
     /// Returns how many input events have been injected so far (diagnostics).
     ///
     /// The default implementation returns `0` for backends that do not count events.

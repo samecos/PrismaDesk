@@ -43,6 +43,8 @@ pub mod audio_wasapi;
 /// Zero-copy screen and window capture backends (DXGI Desktop Duplication, Windows Graphics
 /// Capture, synthetic test pattern).
 pub mod capture_dxgi_wgc;
+/// Shared atomic `PasteText` validation, deduplication, and write-recheck-inject logic.
+pub mod clipboard_paste;
 /// Win32 clipboard synchronization with PlainText, HTML and PNG/CF_DIB codecs and echo
 /// suppression.
 pub mod clipboard_win;

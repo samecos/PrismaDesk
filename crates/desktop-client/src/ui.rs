@@ -57,18 +57,29 @@ use tracing::warn;
 use crate::audio_out::{AudioPlayer, AvSyncClock};
 use crate::clipboard_dispatch::{
     ClipboardDispatchScope, ClipboardOrigin, ClipboardTarget, dispatch_local_clipboard,
-    format_push_notice, paste_key_targets,
+    format_push_notice,
 };
-use crate::config::{self, AppConfig, ManualPeer, ProjectionDisplayMode, ServerSettings};
+use crate::clipboard_sync::{
+    InboundClipboardDecision, LocalClipboardSyncState, PasteDispatchCmd, ReliablePasteCoordinator,
+    SessionClipboardTracker, ToastAction, WindowToast,
+};
+use crate::config::{
+    self, AppConfig, ManualPeer, ProjectionDisplayMode, ResolvedKeyboardMapping, ServerSettings,
+};
 use crate::decode::{FrameSlot, RgbaFrameSink, find_ffmpeg};
 use crate::discovery::{Beacon, DiscoveredPeer, Discovery};
 use crate::host::{HostAgent, HostStatus, backend_factory, settings_from_config};
 use crate::hotkey_grab::{GrabbedEvent, OperatorHotkeyAction, SystemChordGrabber};
 use crate::input::{self, HeldInputTracker, PointerTracker};
 use crate::input_target::{
-    FocusOwner, InputRoute, InputTargetState, ReleaseTargets, SessionId, is_release_event,
+    ActiveDragState, ControlTarget, FocusOwner, InputRoute, InputTargetState,
+    MenuDismissSuppression, ReleaseTargets, SessionId, WindowInstance, is_release_event,
     release_targets, should_preserve_intra_session_drag,
 };
+use crate::local_clipboard::{
+    LocalClipboardBackend, SystemLocalClipboard, normalize_for_windows, validate_plain_text,
+};
+use crate::mac_keymap::{MacInputPipeline, OperatorAction, PipelineAction};
 #[cfg(any(not(windows), test))]
 use crate::satellite_win::plan_satellite_monitors;
 use crate::satellite_win::{
@@ -1057,6 +1068,8 @@ struct Viewer {
     allow_next_clipboard_pull: bool,
     /// Character count of the last plain-text clipboard received from the host, for tooltips.
     last_clipboard_chars: Option<usize>,
+    /// Per-session manual pull, copy confirmation, and unapplied remote text tracker.
+    clipboard_tracker: SessionClipboardTracker,
     /// Last time each track's decoder was locally reset after an error (rate-limits retries).
     track_error_reset_at: BTreeMap<u16, Instant>,
     /// 本次会话建立后是否尚待执行「连接后自动开启多屏投送」启动策略。
@@ -1916,6 +1929,22 @@ pub struct DesktopApp {
     last_local_monitors_poll: Option<Instant>,
     /// Active centered modal dialog blocking RDP capture/connection attempts.
     rdp_block_dialog: Option<RdpBlockDialogKind>,
+    /// Replaceable local plain-text clipboard interface (`NSPasteboard` on macOS, Win32 on Windows).
+    local_clipboard: Box<dyn LocalClipboardBackend>,
+    /// Mac auto-sync change-counter and echo-suppression coordinator.
+    clipboard_sync: LocalClipboardSyncState,
+    /// Shared keyboard, operator-chord, Mac editing shortcut, and IME state machine.
+    mac_keymap: MacInputPipeline,
+    /// Reliable `PasteText` in-flight tracker and strict order queue per session.
+    paste_coordinator: ReliablePasteCoordinator,
+    /// One-shot suppressor for closing gestures of local menus (`Esc` up / pointer up).
+    menu_dismiss: MenuDismissSuppression,
+    /// Active intra-session mouse drag gesture across main/satellite viewports.
+    active_drag: Option<ActiveDragState>,
+    /// Per-window toast feedback shown inside the exact viewport where the action originated.
+    window_toasts: BTreeMap<WindowInstance, WindowToast>,
+    /// True while awaiting the user's explicit first-time confirmation to enable Mac auto-sync.
+    pending_mac_auto_sync_confirm: bool,
     /// Tracks whether the local RDP hosting warning dialog has already been raised for the current
     /// RDP session so periodic polls do not reopen a dialog the operator dismissed.
     local_rdp_session_warned: bool,
@@ -2112,6 +2141,17 @@ impl DesktopApp {
             cached_local_monitors: Vec::new(),
             last_local_monitors_poll: None,
             rdp_block_dialog: None,
+            local_clipboard: {
+                let clip: Box<dyn LocalClipboardBackend> = Box::new(SystemLocalClipboard::new());
+                clip
+            },
+            clipboard_sync: LocalClipboardSyncState::default(),
+            mac_keymap: MacInputPipeline::new(),
+            paste_coordinator: ReliablePasteCoordinator::new(),
+            menu_dismiss: MenuDismissSuppression::default(),
+            active_drag: None,
+            window_toasts: BTreeMap::new(),
+            pending_mac_auto_sync_confirm: false,
             local_rdp_session_warned: false,
             fullscreen_sequencer: ProjectionFullscreenSequencer::default(),
             root_projection_borderless_applied: false,
@@ -2121,6 +2161,8 @@ impl DesktopApp {
                 crate::macos_gl_surface::MacGlIoSurfaceRenderer::new(),
             )),
         };
+        app.clipboard_sync
+            .rebase_baseline(app.local_clipboard.change_count());
         app.start_services();
         #[cfg(windows)]
         if !app.windows_service_running {
@@ -2165,6 +2207,7 @@ impl DesktopApp {
                         password,
                         label: target.to_string(),
                         pinned_host_pubkey: None,
+                        known_lan_platform: None,
                     },
                     None,
                     storage_key,
@@ -2189,13 +2232,25 @@ impl DesktopApp {
         if next_idx >= self.sessions.len() || next_idx == self.active_session_idx {
             return;
         }
-        self.release_captured_modifiers();
+        let prev_sid = self
+            .sessions
+            .get(self.active_session_idx)
+            .map(|v| v.session_id);
+        self.mac_keymap.reset();
+        self.active_drag = None;
+        self.input_targets.invalidate_menu_pause();
+        if let Some(old_id) = prev_sid {
+            self.paste_coordinator.cancel_unsent(old_id);
+        }
+        self.explicit_release_capture();
         let old_route = self.target_route();
         let old_focus = self.input_targets.focus_owner();
         if let Some(viewer) = self.sessions.get(next_idx) {
             self.input_targets.set_active(viewer.session_id);
         }
         self.active_session_idx = next_idx;
+        self.clipboard_sync
+            .rebase_baseline(self.local_clipboard.change_count());
         self.release_after_target_change(old_route, old_focus);
     }
 
@@ -2339,11 +2394,16 @@ impl DesktopApp {
         };
 
         let route_summary = route.describe();
+        let known_lan_platform = card
+            .lan_peer
+            .as_ref()
+            .and_then(|p| viewer::parse_beacon_platform(&p.beacon.platform));
         let base_request = ConnectRequest {
             route,
             password: String::new(),
             label: card.display_name.clone(),
             pinned_host_pubkey,
+            known_lan_platform,
         };
         self.initiate_credentialed_connect(
             card.storage_key.clone(),
@@ -2799,12 +2859,626 @@ impl DesktopApp {
     /// `InputEvent::ReleaseAllKeys`) BEFORE setting `captured = false` so `Ctrl` / `Alt` /
     /// `Shift` / `Win` never stick on any remote host.
     fn release_captured_modifiers(&mut self) {
+        self.explicit_release_capture();
+    }
+
+    /// Returns the 1-based display ordinal shown in control-ownership status pills.
+    fn screen_ordinal_for_display(&self, viewer: &Viewer, display_id: u32) -> usize {
+        viewer
+            .remote
+            .session
+            .topology()
+            .and_then(|topo| {
+                let preferred = viewer.remote.preferred_display_ids(&topo);
+                let ordered = display_switch::ordered_preferred_ids(&topo, &preferred);
+                ordered
+                    .iter()
+                    .position(|&id| id == display_id)
+                    .map(|i| i + 1)
+            })
+            .unwrap_or(1)
+    }
+
+    /// Returns whether `target` currently belongs to a connected, unpaused, presented surface.
+    fn is_control_target_ready(&self, target: ControlTarget) -> bool {
+        let Some(viewer) = self
+            .sessions
+            .iter()
+            .find(|v| v.session_id == target.session)
+        else {
+            return false;
+        };
+        if viewer.remote.session.stats().state != SessionConnectionState::Connected
+            || viewer.display_switch.is_input_paused()
+        {
+            return false;
+        }
+        match target.window {
+            WindowInstance::Main => {
+                if viewer.track_rects.is_empty() {
+                    return false;
+                }
+                viewer.track_rects.iter().any(|(tid, &(did, _))| {
+                    did == target.display_id
+                        && viewer.track_bindings.get(tid).is_some_and(|b| {
+                            b.target_id == did
+                                && (target.binding_generation == 0
+                                    || b.generation == target.binding_generation)
+                        })
+                })
+            }
+            WindowInstance::Satellite {
+                session,
+                display_id,
+                lifecycle,
+            } => {
+                session == target.session
+                    && display_id == target.display_id
+                    && viewer.satellites_open
+                    && viewer.satellites.window_lifecycle(display_id) == Some(lifecycle)
+                    && viewer.satellites.window_generation(display_id)
+                        == Some(target.binding_generation)
+                    && satellite_input_ready(viewer, display_id, target.binding_generation)
+            }
+        }
+    }
+
+    /// Resolves a ready main-window capture target (at `pos` when triggered by a click).
+    fn current_main_ready_target(&self, pos: Option<egui::Pos2>) -> Option<ControlTarget> {
+        if self.page != Page::Remote
+            || self.has_modal_open()
+            || self.active_session_idx >= self.sessions.len()
+        {
+            return None;
+        }
+        let viewer = &self.sessions[self.active_session_idx];
+        if viewer.remote.session.stats().state != SessionConnectionState::Connected
+            || viewer.display_switch.is_input_paused()
+            || viewer.track_rects.is_empty()
+        {
+            return None;
+        }
+        let (tid, display_id) = if let Some(p) = pos {
+            let (tid, sid, _, _, _) = map_pointer_to_tile(&viewer.track_rects, p)?;
+            (tid, sid as u32)
+        } else {
+            viewer
+                .track_rects
+                .iter()
+                .find(|(_, (did, _))| u64::from(*did) == viewer.surface_id)
+                .or_else(|| viewer.track_rects.iter().next())
+                .map(|(&tid, &(did, _))| (tid, did))?
+        };
+        let binding_generation = viewer
+            .track_bindings
+            .get(&tid)
+            .map(|b| b.generation)
+            .unwrap_or(0);
+        if binding_generation == 0 {
+            return None;
+        }
+        Some(ControlTarget {
+            session: viewer.session_id,
+            window: WindowInstance::Main,
+            display_id,
+            binding_generation,
+        })
+    }
+
+    /// Resolves a ready satellite-window capture target matching the exact lifecycle instance.
+    fn current_satellite_ready_target(
+        &self,
+        session_id: SessionId,
+        display_id: u32,
+        lifecycle: u64,
+    ) -> Option<ControlTarget> {
+        if self.has_modal_open() {
+            return None;
+        }
+        let viewer = self.sessions.iter().find(|v| v.session_id == session_id)?;
+        if viewer.remote.session.stats().state != SessionConnectionState::Connected
+            || viewer.display_switch.is_input_paused()
+            || !viewer.satellites_open
+            || viewer.satellites.window_lifecycle(display_id) != Some(lifecycle)
+        {
+            return None;
+        }
+        let generation = viewer.satellites.window_generation(display_id)?;
+        if !satellite_input_ready(viewer, display_id, generation) {
+            return None;
+        }
+        Some(ControlTarget {
+            session: session_id,
+            window: WindowInstance::Satellite {
+                session: session_id,
+                display_id,
+                lifecycle,
+            },
+            display_id,
+            binding_generation: generation,
+        })
+    }
+
+    /// Explicitly engages remote capture on `target` without synthesizing a click.
+    fn engage_window_capture(&mut self, target: ControlTarget) {
+        if self.input_targets.is_menu_paused() || !self.is_control_target_ready(target) {
+            return;
+        }
+        self.input_targets.engage_capture(target);
+        if self.input_targets.captured_target() == Some(target) {
+            for viewer in &mut self.sessions {
+                if viewer.session_id == target.session {
+                    viewer.captured = matches!(target.window, WindowInstance::Main);
+                    if matches!(target.window, WindowInstance::Main) {
+                        viewer.surface_id = u64::from(target.display_id);
+                    }
+                } else {
+                    viewer.captured = false;
+                }
+            }
+            self.clipboard_sync
+                .rebase_baseline(self.local_clipboard.change_count());
+        }
+        self.sync_chord_grab_enabled();
+    }
+
+    /// Hands control back to the local Mac unconditionally, even while a local menu is open.
+    fn explicit_release_capture(&mut self) {
         if let Some(grabber) = &self.chord_grabber {
             grabber.set_grab_enabled(false);
         }
-        let force = self.broadcast_input;
-        for viewer in &mut self.sessions {
-            release_viewer_input(viewer, force);
+        self.mac_keymap.reset();
+        self.active_drag = None;
+        self.session_popover = None;
+        self.menu_dismiss.clear();
+        let release = self.input_targets.explicit_release(self.broadcast_input);
+        match release {
+            ReleaseTargets::All => {
+                for viewer in &mut self.sessions {
+                    self.paste_coordinator.cancel_unsent(viewer.session_id);
+                    release_viewer_input(viewer, true);
+                }
+            }
+            ReleaseTargets::One(sid) => {
+                self.paste_coordinator.cancel_unsent(sid);
+                for viewer in &mut self.sessions {
+                    if viewer.session_id == sid {
+                        release_viewer_input(viewer, true);
+                    } else {
+                        viewer.captured = false;
+                    }
+                }
+            }
+            ReleaseTargets::None => {
+                let force = self.broadcast_input;
+                for viewer in &mut self.sessions {
+                    release_viewer_input(viewer, force);
+                }
+            }
+        }
+        self.clipboard_sync
+            .rebase_baseline(self.local_clipboard.change_count());
+    }
+
+    /// Opens, switches, or closes the local session popover while pausing/restoring capture safely.
+    fn open_or_switch_session_popover(
+        &mut self,
+        next: Option<SessionPopover>,
+        _window: WindowInstance,
+    ) {
+        let was_open = self.session_popover.is_some();
+        let session_ids: Vec<SessionId> = self.sessions.iter().map(|v| v.session_id).collect();
+        match (was_open, next) {
+            (false, Some(pop)) => {
+                let release = self
+                    .input_targets
+                    .begin_menu_pause(self.broadcast_input, &session_ids);
+                if let Some(grabber) = &self.chord_grabber {
+                    grabber.set_grab_enabled(false);
+                }
+                self.mac_keymap.cancel_ime_composition();
+                self.active_drag = None;
+                match release {
+                    ReleaseTargets::All => {
+                        for viewer in &mut self.sessions {
+                            release_viewer_holds(viewer, true);
+                        }
+                    }
+                    ReleaseTargets::One(sid) => {
+                        if let Some(viewer) = self.sessions.iter_mut().find(|v| v.session_id == sid)
+                        {
+                            release_viewer_holds(viewer, true);
+                        }
+                    }
+                    ReleaseTargets::None => {}
+                }
+                self.session_popover = Some(pop);
+            }
+            (true, Some(pop)) => {
+                // Switching between popovers preserves the original menu-pause snapshot.
+                self.session_popover = Some(pop);
+            }
+            (true, None) => {
+                self.pending_mac_auto_sync_confirm = false;
+                let ready = self.current_main_ready_target(None);
+                let resumed =
+                    self.input_targets
+                        .end_menu_pause(self.broadcast_input, &session_ids, ready);
+                self.session_popover = None;
+                if resumed {
+                    if let Some(t) = self.input_targets.captured_target() {
+                        for viewer in &mut self.sessions {
+                            viewer.captured = viewer.session_id == t.session
+                                && matches!(t.window, WindowInstance::Main);
+                        }
+                    }
+                    self.clipboard_sync
+                        .rebase_baseline(self.local_clipboard.change_count());
+                } else {
+                    for viewer in &mut self.sessions {
+                        viewer.captured = false;
+                    }
+                }
+                self.sync_chord_grab_enabled();
+            }
+            (false, None) => {}
+        }
+    }
+
+    fn show_window_toast(&mut self, window: WindowInstance, toast: WindowToast) {
+        self.window_toasts.insert(window, toast);
+        self.ctx.request_repaint();
+    }
+
+    fn resolved_keyboard_mapping_for(&self, viewer: &Viewer) -> ResolvedKeyboardMapping {
+        self.cfg.effective_keyboard_mapping(
+            &viewer.remote.display_profile_key(),
+            viewer.remote.effective_host_platform(),
+        )
+    }
+
+    fn dispatch_ordered_input(&mut self, active_idx: usize, broadcast: bool, batch: &[InputEvent]) {
+        if batch.is_empty() {
+            return;
+        }
+        if batch.iter().all(is_release_event) {
+            self.dispatch_input_batch(active_idx, broadcast, batch);
+            return;
+        }
+        if broadcast {
+            let states = self.session_states();
+            for idx in 0..self.sessions.len() {
+                if states.get(idx).copied() != Some(SessionConnectionState::Connected) {
+                    continue;
+                }
+                let sid = self.sessions[idx].session_id;
+                if let Some(evs) = self
+                    .paste_coordinator
+                    .gate_or_queue_input(sid, batch.to_vec())
+                {
+                    self.dispatch_input_batch(idx, false, &evs);
+                }
+            }
+        } else if let Some(viewer) = self.sessions.get(active_idx) {
+            let sid = viewer.session_id;
+            if let Some(evs) = self
+                .paste_coordinator
+                .gate_or_queue_input(sid, batch.to_vec())
+            {
+                self.dispatch_input_batch(active_idx, false, &evs);
+            }
+        }
+    }
+
+    fn execute_paste_dispatch_cmd(&mut self, cmd: PasteDispatchCmd) {
+        match cmd {
+            PasteDispatchCmd::SendPaste {
+                session,
+                request_id,
+                text,
+                origin_window,
+            } => {
+                let send_res = self
+                    .sessions
+                    .iter()
+                    .find(|v| v.session_id == session)
+                    .ok_or_else(|| "会话已断开".to_owned())
+                    .and_then(|v| {
+                        v.remote
+                            .session
+                            .send_paste_text(request_id, text)
+                            .map_err(|e| e.to_string())
+                    });
+                if let Err(err) = send_res {
+                    self.paste_coordinator.mark_send_failed(session, request_id);
+                    self.show_window_toast(
+                        origin_window,
+                        WindowToast::error(format!("粘贴发送失败：{err}"), Instant::now()),
+                    );
+                }
+            }
+            PasteDispatchCmd::SendInput { session, events } => {
+                if let Some(idx) = self.sessions.iter().position(|v| v.session_id == session) {
+                    self.dispatch_input_batch(idx, false, &events);
+                }
+            }
+        }
+    }
+
+    fn trigger_smart_paste(&mut self, origin_window: WindowInstance) {
+        let now = Instant::now();
+        let text = match self.local_clipboard.read_plain_text() {
+            Ok(t) => t,
+            Err(err) => {
+                self.show_window_toast(origin_window, WindowToast::error(err.user_message(), now));
+                return;
+            }
+        };
+        let connected_ids: Vec<SessionId> = self.sessions.iter().map(|v| v.session_id).collect();
+        let target_sessions: Vec<SessionId> = if self.input_targets.is_menu_paused() {
+            self.input_targets
+                .menu_command_target(self.broadcast_input, &connected_ids)
+                .target_sessions
+        } else {
+            match self.target_route() {
+                InputRoute::Broadcast => connected_ids,
+                InputRoute::Single(sid) => vec![sid],
+                InputRoute::Paused => Vec::new(),
+            }
+        };
+        if target_sessions.is_empty() {
+            self.show_window_toast(
+                origin_window,
+                WindowToast::error("当前未接管远端画面，未执行粘贴", now),
+            );
+            return;
+        }
+        let mut legacy_offered = false;
+        let mut skipped_disabled = 0usize;
+        let mut sent_any = false;
+        let mut pending_cmds = Vec::new();
+        for sid in target_sessions {
+            let Some(viewer) = self.sessions.iter().find(|v| v.session_id == sid) else {
+                continue;
+            };
+            if viewer.remote.session.stats().state != SessionConnectionState::Connected
+                || viewer.display_switch.is_input_paused()
+            {
+                continue;
+            }
+            if viewer.clipboard_policy == ClipboardPolicy::Disabled {
+                skipped_disabled += 1;
+                continue;
+            }
+            if viewer.remote.session.supports_clipboard_paste_v1() {
+                sent_any = true;
+                let normalized = normalize_for_windows(&text);
+                if let Some(cmd) =
+                    self.paste_coordinator
+                        .submit_paste(sid, normalized, origin_window, now)
+                {
+                    pending_cmds.push(cmd);
+                }
+            } else {
+                legacy_offered = true;
+            }
+        }
+        for cmd in pending_cmds {
+            self.execute_paste_dispatch_cmd(cmd);
+        }
+        if legacy_offered {
+            self.show_window_toast(
+                origin_window,
+                WindowToast::with_action(
+                    "对端版本较旧，不支持可靠粘贴；可先发送文本，再手动按 Ctrl+V",
+                    false,
+                    "发送文本到远端",
+                    ToastAction::SendTextToHost { text },
+                    now,
+                ),
+            );
+        } else if !sent_any && skipped_disabled > 0 {
+            self.show_window_toast(
+                origin_window,
+                WindowToast::error("当前剪贴板策略已禁用跨端收发，未执行粘贴", now),
+            );
+        }
+    }
+
+    fn trigger_manual_pull_clipboard(
+        &mut self,
+        origin_window: WindowInstance,
+        preferred_session: Option<SessionId>,
+    ) {
+        let now = Instant::now();
+        let connected_ids: Vec<SessionId> = self.sessions.iter().map(|v| v.session_id).collect();
+        let target_sid = preferred_session.or_else(|| {
+            self.input_targets
+                .menu_command_target(false, &connected_ids)
+                .primary_session
+        });
+        let Some(sid) = target_sid else {
+            self.show_window_toast(
+                origin_window,
+                WindowToast::error("请先选择一台已连接的远端设备再取回剪贴板", now),
+            );
+            return;
+        };
+        let Some(viewer) = self.sessions.iter_mut().find(|v| v.session_id == sid) else {
+            return;
+        };
+        if !matches!(
+            viewer.clipboard_policy,
+            ClipboardPolicy::Bidirectional | ClipboardPolicy::ExplicitPullFromHost
+        ) {
+            self.show_window_toast(
+                origin_window,
+                WindowToast::error("当前策略不允许从远端拉取剪贴板", now),
+            );
+            return;
+        }
+        viewer.clipboard_tracker.arm_manual_pull(
+            origin_window,
+            ClipboardFormatKind::PlainText,
+            now,
+        );
+        viewer.allow_next_clipboard_pull = true;
+        if let Err(err) = viewer
+            .remote
+            .session
+            .request_remote_clipboard(ClipboardFormatKind::PlainText)
+        {
+            viewer.clipboard_tracker.revoke_manual_pull();
+            viewer.allow_next_clipboard_pull = false;
+            viewer.remote.session.revoke_pending_clipboard_pull();
+            self.show_window_toast(
+                origin_window,
+                WindowToast::error(format!("拉取远端剪贴板失败：{err}"), now),
+            );
+        } else {
+            self.show_window_toast(
+                origin_window,
+                WindowToast::info("正在从远端取回纯文本剪贴板…", now),
+            );
+        }
+    }
+
+    fn execute_operator_action(&mut self, action: OperatorAction, origin_window: WindowInstance) {
+        match action {
+            OperatorAction::ReleaseCapture => self.explicit_release_capture(),
+            OperatorAction::ToggleFullscreen => {
+                if let WindowInstance::Satellite {
+                    session,
+                    display_id,
+                    ..
+                } = origin_window
+                {
+                    if let Some(viewer) = self.sessions.iter().find(|v| v.session_id == session) {
+                        viewer.satellites.toggle_fullscreen(display_id);
+                    }
+                } else {
+                    self.toggle_fullscreen();
+                }
+            }
+            OperatorAction::ToggleMultiScreenProjection => self.toggle_active_satellite_windows(),
+            OperatorAction::ToggleAudioMute => {
+                for idx in self.routed_operator_target_indices() {
+                    self.toggle_audio_mute_for_index(idx);
+                }
+            }
+            OperatorAction::TogglePrivacyMode => {
+                for idx in self.routed_operator_target_indices() {
+                    if let Some(v) = self.sessions.get_mut(idx) {
+                        request_privacy_mode(v);
+                    }
+                }
+            }
+            OperatorAction::ToggleBroadcast => self.toggle_broadcast_input(),
+            OperatorAction::PullRemoteClipboard => {
+                self.trigger_manual_pull_clipboard(origin_window, None);
+            }
+            OperatorAction::PushLocalClipboard => {
+                self.push_local_clipboard_to_targets_from(origin_window, None);
+            }
+            OperatorAction::SelectDisplay(slot_num) => {
+                let all_at_once = self.cfg.multi_screen_all_at_once;
+                let session_ids: Vec<SessionId> =
+                    self.sessions.iter().map(|v| v.session_id).collect();
+                let target_idx = display_switch_target_index(&self.input_targets, &session_ids);
+                let notice = target_idx.and_then(|idx| {
+                    let viewer = self.sessions.get_mut(idx)?;
+                    let topo = viewer.remote.session.topology()?;
+                    let preferred = viewer.remote.preferred_display_ids(&topo);
+                    let ordered = display_switch::ordered_preferred_ids(&topo, &preferred);
+                    let target = display_switch::selection_for_slot(&ordered, slot_num)?;
+                    apply_display_selection(viewer, target, all_at_once, false, Instant::now())
+                });
+                if let Some(message) = notice {
+                    self.show_window_toast(
+                        origin_window,
+                        WindowToast::error(message, Instant::now()),
+                    );
+                }
+            }
+        }
+    }
+
+    fn handle_toast_action(&mut self, origin_window: WindowInstance, action: ToastAction) {
+        match action {
+            ToastAction::SendTextToHost { text } => {
+                self.push_local_clipboard_to_targets_from(origin_window, Some(text));
+            }
+            ToastAction::PullRemoteClipboard { session } => {
+                self.trigger_manual_pull_clipboard(origin_window, Some(session));
+            }
+        }
+    }
+
+    fn draw_window_toast(&mut self, ctx: &egui::Context, window: WindowInstance) {
+        let now = Instant::now();
+        if self
+            .window_toasts
+            .get(&window)
+            .is_some_and(|t| now >= t.expires_at)
+        {
+            self.window_toasts.remove(&window);
+            return;
+        }
+        let Some(toast) = self.window_toasts.get(&window).cloned() else {
+            return;
+        };
+        let mut clicked_action = None;
+        let mut dismiss = false;
+        let salt = match window {
+            WindowInstance::Main => ("toast_main", 0u64, 0u32, 0u64),
+            WindowInstance::Satellite {
+                session,
+                display_id,
+                lifecycle,
+            } => ("toast_sat", session.0, display_id, lifecycle),
+        };
+        egui::Area::new(egui::Id::unique(salt))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -18.0))
+            .movable(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                let stroke_color = if toast.is_error {
+                    theme::STATUS_ERR
+                } else {
+                    theme::BORDER_HOVER
+                };
+                egui::Frame::new()
+                    .fill(theme::BG_ELEVATED)
+                    .stroke(egui::Stroke::new(1.0, stroke_color))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let color = if toast.is_error {
+                                theme::STATUS_ERR
+                            } else {
+                                theme::TEXT_PRIMARY
+                            };
+                            ui.label(egui::RichText::new(&toast.text).color(color).size(12.5));
+                            if let (Some(label), Some(action)) =
+                                (&toast.action_label, toast.action.clone())
+                                && ui.small_button(label).clicked()
+                            {
+                                clicked_action = Some(action);
+                                dismiss = true;
+                            }
+                            if ui.small_button("✕").clicked() {
+                                dismiss = true;
+                            }
+                        });
+                    });
+            });
+        if dismiss {
+            self.window_toasts.remove(&window);
+        }
+        if let Some(action) = clicked_action {
+            self.handle_toast_action(window, action);
         }
     }
 
@@ -3032,45 +3706,10 @@ impl DesktopApp {
         }
     }
 
-    /// Synthesizes OS paste (`Ctrl+V` / `Cmd+V`) through checked clipboard dispatch for one or
-    /// more pasted plain-text payloads (shared by the ROOT window and secondary viewports).
-    fn dispatch_pasted_texts(&mut self, pasted_texts: Vec<String>) {
-        for text in pasted_texts {
-            self.last_local_clipboard = text.clone();
-            let scope = self.clipboard_scope();
-            let paste_session_indices: Vec<usize> = {
-                let targets = self.clipboard_targets();
-                let connected_sessions: Vec<usize> =
-                    targets.iter().map(|target| target.session_idx).collect();
-                let result = dispatch_local_clipboard(
-                    &targets,
-                    scope,
-                    ClipboardOrigin::Paste,
-                    &ClipboardPayload::PlainText(text),
-                );
-                paste_key_session_indices(&connected_sessions, paste_key_targets(&result))
-            };
-            let Some(v_key) = input::win32_key(egui::Key::V) else {
-                continue;
-            };
-            let v_events = vec![
-                InputEvent::KeyboardKey {
-                    scancode: v_key.scancode,
-                    vk_code: v_key.vk,
-                    pressed: true,
-                    is_extended: v_key.extended,
-                },
-                InputEvent::KeyboardKey {
-                    scancode: v_key.scancode,
-                    vk_code: v_key.vk,
-                    pressed: false,
-                    is_extended: v_key.extended,
-                },
-            ];
-            for idx in paste_session_indices {
-                self.dispatch_input_batch(idx, false, &v_events);
-            }
-        }
+    /// Synthesizes OS paste (`Ctrl+V` / `Cmd+V`) through the reliable paste coordinator without
+    /// falling back to any stale clipboard cache.
+    fn dispatch_pasted_texts(&mut self, _pasted_texts: Vec<String>) {
+        self.trigger_smart_paste(WindowInstance::Main);
     }
 
     /// Switches the main eframe viewport into or out of native borderless fullscreen.
@@ -3168,6 +3807,20 @@ impl DesktopApp {
         viewer.remote.session.disconnect();
         drop(viewer);
         self.input_dispatch_targets.remove(&removed_id);
+        self.paste_coordinator.remove_session(removed_id);
+        self.window_toasts.retain(|win, _| {
+            !matches!(win, WindowInstance::Satellite { session, .. } if *session == removed_id)
+        });
+        if self
+            .active_drag
+            .as_ref()
+            .is_some_and(|d| d.session == removed_id)
+        {
+            self.active_drag = None;
+        }
+        if was_active || was_focused {
+            self.mac_keymap.reset();
+        }
 
         let new_active = self.input_targets.remove_session(removed_id);
         if self.sessions.is_empty() {
@@ -3209,6 +3862,15 @@ impl DesktopApp {
         }
         self.input_targets.clear_sessions();
         self.input_dispatch_targets.clear();
+        for sid in self.window_toasts.keys().copied().collect::<Vec<_>>() {
+            let _ = sid;
+        }
+        self.window_toasts.clear();
+        self.mac_keymap.reset();
+        self.active_drag = None;
+        self.paste_coordinator = ReliablePasteCoordinator::new();
+        self.session_popover = None;
+        self.menu_dismiss.clear();
         self.active_session_idx = 0;
         if self.page == Page::Remote
             && self.connection_recoveries.is_empty()
@@ -3246,34 +3908,35 @@ impl DesktopApp {
         viewer.satellites_open && satellite_input_ready(viewer, display_id, generation)
     }
 
-    /// Resolves the current input destination from the focused window and broadcast flag.
-    ///
-    /// Every global input path (low-level hooked keys, synthesized paste keys, operator chords
-    /// and remote device controls) resolves through this route, so a focused satellite whose
-    /// current binding has not presented a frame blocks new input even in broadcast mode.
+    /// Resolves the current input destination from explicit capture intent, menu-pause state,
+    /// focus ownership, broadcast flag, and surface readiness.
     fn target_route(&self) -> InputRoute {
-        if self.has_modal_open() || self.session_popover.is_some() {
+        if self.has_modal_open()
+            || self.session_popover.is_some()
+            || self.input_targets.is_menu_paused()
+        {
             return InputRoute::Paused;
         }
         self.input_targets
-            .resolve_with_ready(self.broadcast_input, |session, display_id| {
-                self.satellite_stream_ready(session, display_id)
+            .resolve_captured_route(self.broadcast_input, |target| {
+                self.is_control_target_ready(target)
             })
     }
 
     /// Returns whether the low-level system-chord grabber may capture local input.
     ///
-    /// Grabbing additionally requires a connected remote page, a route that is not paused by
-    /// the satellite input gate, and at least one connected session with main-window capture
-    /// or open satellite windows.
+    /// Opening a satellite window never implies capture; grabbing requires explicit capture on a
+    /// ready surface with no local menu open.
     fn should_grab(&self) -> bool {
         self.page == Page::Remote
+            && self.input_targets.is_captured()
+            && !self.input_targets.is_menu_paused()
             && self.target_route() != InputRoute::Paused
             && self.sessions.iter().any(|v| {
                 matches!(
                     v.remote.session.stats().state,
                     SessionConnectionState::Connected
-                ) && (v.captured || v.satellites_open)
+                )
             })
     }
 
@@ -3513,26 +4176,59 @@ impl DesktopApp {
         }
     }
 
-    /// Updates main-window focus attribution and releases any previous target when it moves.
+    /// Updates main-window focus attribution and releases any previous target when it moves,
+    /// preserving capture across an active intra-session cross-viewport drag.
     fn handle_main_focus_change(&mut self, focused: bool) {
         let old_route = self.target_route();
         let old_focus = self.input_targets.focus_owner();
-        self.input_targets.on_main_focus(focused);
+        let drag_sid = self.active_drag.as_ref().map(|d| d.session);
+        self.input_targets
+            .on_main_focus_with_drag(focused, drag_sid);
+        if !focused && self.input_targets.focus_owner().is_none() {
+            self.mac_keymap.reset();
+            self.active_drag = None;
+        }
         self.release_after_target_change(old_route, old_focus);
         self.sync_stale_satellite_input_gates();
     }
 
-    /// Updates satellite-window focus attribution and releases the previous target on change.
+    /// Updates satellite-window focus attribution without lifecycle tag (compat wrapper).
+    #[allow(dead_code)]
     fn apply_satellite_focus_change(
         &mut self,
         session_id: SessionId,
         display_id: u32,
         focused: bool,
     ) {
+        let lifecycle = self
+            .sessions
+            .iter()
+            .find(|v| v.session_id == session_id)
+            .and_then(|v| v.satellites.window_lifecycle(display_id))
+            .unwrap_or(0);
+        self.apply_satellite_focus_change_with_lifecycle(
+            session_id, display_id, lifecycle, focused,
+        );
+    }
+
+    /// Updates satellite-window focus attribution tagged with window lifecycle so late blurs from
+    /// destroyed instances cannot drop a rebuilt window's focus or interrupt an intra-session drag.
+    fn apply_satellite_focus_change_with_lifecycle(
+        &mut self,
+        session_id: SessionId,
+        display_id: u32,
+        lifecycle: u64,
+        focused: bool,
+    ) {
         let old_route = self.target_route();
         let old_focus = self.input_targets.focus_owner();
+        let drag_sid = self.active_drag.as_ref().map(|d| d.session);
         self.input_targets
-            .on_satellite_focus(session_id, display_id, focused);
+            .on_satellite_focus_with_drag(session_id, display_id, lifecycle, focused, drag_sid);
+        if !focused && self.input_targets.focus_owner().is_none() {
+            self.mac_keymap.reset();
+            self.active_drag = None;
+        }
         self.release_after_target_change(old_route, old_focus);
         self.sync_stale_satellite_input_gates();
     }
@@ -3636,68 +4332,109 @@ impl DesktopApp {
     }
 
     /// Pushes the local OS clipboard to the active session (or all sessions in Broadcast Mode).
-    ///
-    /// Every selected session applies its own clipboard policy and checked size validation through
-    /// `send_clipboard`; `Disabled` sessions receive no payload. On Windows the native clipboard
-    /// manager is tried in image PNG, plain text, then HTML order; other platforms fall back to
-    /// `read_os_clipboard_text` and finally `last_local_clipboard`. The notice reports only the
-    /// number of sessions that actually queued the payload and is an error when none did.
+    /// Plain text is strictly read via `local_clipboard` with no stale cache fallback.
     fn push_local_clipboard_to_targets(&mut self) {
+        self.push_local_clipboard_to_targets_from(WindowInstance::Main, None);
+    }
+
+    fn push_local_clipboard_to_targets_from(
+        &mut self,
+        origin_window: WindowInstance,
+        explicit_text: Option<String>,
+    ) {
+        let now = Instant::now();
         if !self
             .session_states()
             .contains(&SessionConnectionState::Connected)
         {
-            self.notify("当前没有已连接的远程会话", true);
+            self.show_window_toast(
+                origin_window,
+                WindowToast::error("当前没有已连接的远程会话", now),
+            );
             return;
         }
-        let scope = self.clipboard_scope();
+        let connected_ids: Vec<SessionId> = self.sessions.iter().map(|v| v.session_id).collect();
+        let scope = if self.input_targets.is_menu_paused() {
+            let cmd = self
+                .input_targets
+                .menu_command_target(self.broadcast_input, &connected_ids);
+            if cmd.broadcast {
+                ClipboardDispatchScope::All
+            } else if let Some(sid) = cmd.primary_session {
+                let states = self.session_states();
+                self.sessions
+                    .iter()
+                    .enumerate()
+                    .filter(|(idx, _)| {
+                        states.get(*idx).copied() == Some(SessionConnectionState::Connected)
+                    })
+                    .position(|(_, viewer)| viewer.session_id == sid)
+                    .map_or(ClipboardDispatchScope::None, ClipboardDispatchScope::Active)
+            } else {
+                ClipboardDispatchScope::None
+            }
+        } else {
+            self.clipboard_scope()
+        };
         if !self.clipboard_push_has_allowed_target(scope) {
-            self.notify("当前剪贴板策略为 Off，已阻止发送剪贴板", true);
+            self.show_window_toast(
+                origin_window,
+                WindowToast::error("当前剪贴板策略为 Off，已阻止发送剪贴板", now),
+            );
             return;
         }
-        #[cfg(windows)]
-        let payload_opt = self
-            .os_clipboard
-            .read_format(ClipboardFormatKind::ImagePng)
-            .ok()
-            .flatten()
-            .or_else(|| {
-                self.os_clipboard
-                    .read_format(ClipboardFormatKind::PlainText)
-                    .ok()
-                    .flatten()
-            })
-            .or_else(|| {
-                self.os_clipboard
-                    .read_format(ClipboardFormatKind::Html)
-                    .ok()
-                    .flatten()
-            });
-        #[cfg(not(windows))]
-        let payload_opt: Option<ClipboardPayload> = None;
 
-        let payload = match payload_opt {
-            Some(p) => p,
-            None => {
-                let text =
-                    read_os_clipboard_text().unwrap_or_else(|| self.last_local_clipboard.clone());
-                if text.is_empty() {
-                    self.notify("本地剪贴板当前没有可发送的内容", true);
+        let payload = if let Some(text) = explicit_text {
+            match validate_plain_text(text) {
+                Ok(ok) => ClipboardPayload::PlainText(normalize_for_windows(&ok)),
+                Err(err) => {
+                    self.show_window_toast(
+                        origin_window,
+                        WindowToast::error(err.user_message(), now),
+                    );
                     return;
                 }
-                self.last_local_clipboard = text.clone();
-                ClipboardPayload::PlainText(text)
+            }
+        } else {
+            #[cfg(windows)]
+            let non_text = self
+                .os_clipboard
+                .read_format(ClipboardFormatKind::ImagePng)
+                .ok()
+                .flatten()
+                .or_else(|| {
+                    self.os_clipboard
+                        .read_format(ClipboardFormatKind::Html)
+                        .ok()
+                        .flatten()
+                });
+            #[cfg(not(windows))]
+            let non_text: Option<ClipboardPayload> = None;
+
+            match non_text {
+                Some(p) => p,
+                None => match self.local_clipboard.read_plain_text() {
+                    Ok(text) => ClipboardPayload::PlainText(normalize_for_windows(&text)),
+                    Err(err) => {
+                        self.show_window_toast(
+                            origin_window,
+                            WindowToast::error(err.user_message(), now),
+                        );
+                        return;
+                    }
+                },
             }
         };
-        if let ClipboardPayload::PlainText(ref text) = payload {
-            self.last_local_clipboard = text.clone();
-        }
         let result = {
             let targets = self.clipboard_targets();
             dispatch_local_clipboard(&targets, scope, ClipboardOrigin::ManualPush, &payload)
         };
         let (message, is_error) = format_push_notice(&result);
-        self.notify(message, is_error);
+        if is_error {
+            self.show_window_toast(origin_window, WindowToast::error(message, now));
+        } else {
+            self.show_window_toast(origin_window, WindowToast::info(message, now));
+        }
     }
 
     /// Opens or closes satellite windows for the active session on Windows (native D3D11) and
@@ -4023,6 +4760,7 @@ impl DesktopApp {
                         clipboard_policy: self.cfg.clipboard_policy,
                         allow_next_clipboard_pull: false,
                         last_clipboard_chars: None,
+                        clipboard_tracker: SessionClipboardTracker::default(),
                         track_error_reset_at: BTreeMap::new(),
                         pending_auto_launch_projection: launch_mode
                             == config::SessionLaunchMode::AutoMultiScreenProjection,
@@ -4205,6 +4943,13 @@ impl DesktopApp {
         let mut retry_sessions: Vec<usize> = Vec::new();
         let auto_retry_available = self.connecting.is_none();
         let mut accepted_remote_clipboards: Vec<ClipboardPayload> = Vec::new();
+        let mut inbound_plain_texts: Vec<(SessionId, String, ClipboardPolicy, String)> = Vec::new();
+        let mut paste_receipts: Vec<(SessionId, u64, prismadesk_proto::PasteTextStatus)> =
+            Vec::new();
+        let mut tracker_timeouts: Vec<(WindowInstance, String)> = Vec::new();
+        let poll_now = Instant::now();
+        self.window_toasts
+            .retain(|_, toast| poll_now < toast.expires_at);
 
         // Process one ordered snapshot before routing grabbed chords. A key-down must reach
         // every selected host before a later focus loss or broadcast toggle releases it.
@@ -4249,6 +4994,24 @@ impl DesktopApp {
                     ClipboardOrigin::AutoSync,
                     &change.payload,
                 );
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let active_and_unpaused = self.page == Page::Remote
+                && self.input_targets.is_captured()
+                && !self.input_targets.is_menu_paused()
+                && self.target_route() != InputRoute::Paused;
+            if let Some(text) = self.clipboard_sync.poll_auto_sync(
+                self.cfg.mac_auto_clipboard_sync,
+                active_and_unpaused,
+                self.local_clipboard.as_mut(),
+            ) && let Some(scope) = auto_clipboard_dispatch_scope(self.target_route())
+            {
+                let payload = ClipboardPayload::PlainText(normalize_for_windows(&text));
+                let targets = self.clipboard_targets();
+                let _ =
+                    dispatch_local_clipboard(&targets, scope, ClipboardOrigin::AutoSync, &payload);
             }
         }
 
@@ -4392,28 +5155,46 @@ impl DesktopApp {
                 }
             }
 
+            if let Some(timeout_notice) = viewer.clipboard_tracker.poll_timeouts(poll_now) {
+                viewer.allow_next_clipboard_pull = false;
+                tracker_timeouts.push(timeout_notice);
+            }
+            for (request_id, status) in viewer.remote.drain_paste_results() {
+                paste_receipts.push((viewer.session_id, request_id, status));
+            }
             // Enforce asymmetric clipboard policy on incoming remote clipboard events (Text, HTML, PNG)!
             for payload in viewer.remote.drain_clipboard() {
-                let byte_len = match &payload {
+                match payload {
                     ClipboardPayload::PlainText(s) => {
                         viewer.last_clipboard_chars = Some(s.chars().count());
-                        s.len()
+                        inbound_plain_texts.push((
+                            viewer.session_id,
+                            viewer.label.clone(),
+                            viewer.clipboard_policy,
+                            s,
+                        ));
                     }
-                    ClipboardPayload::Html(h) => h.len(),
-                    ClipboardPayload::ImagePng(b) => b.len(),
-                    ClipboardPayload::FileDropOffer { .. } => usize::MAX,
-                };
-                let accept = match viewer.clipboard_policy {
-                    ClipboardPolicy::Bidirectional => byte_len <= 8 * 1024 * 1024,
-                    ClipboardPolicy::ExplicitPullFromHost => {
-                        let ok = viewer.allow_next_clipboard_pull && byte_len <= 8 * 1024 * 1024;
-                        viewer.allow_next_clipboard_pull = false;
-                        ok
+                    other => {
+                        let byte_len = match &other {
+                            ClipboardPayload::Html(h) => h.len(),
+                            ClipboardPayload::ImagePng(b) => b.len(),
+                            ClipboardPayload::FileDropOffer { .. } => usize::MAX,
+                            ClipboardPayload::PlainText(_) => unreachable!(),
+                        };
+                        let accept = match viewer.clipboard_policy {
+                            ClipboardPolicy::Bidirectional => byte_len <= 8 * 1024 * 1024,
+                            ClipboardPolicy::ExplicitPullFromHost => {
+                                let ok =
+                                    viewer.allow_next_clipboard_pull && byte_len <= 8 * 1024 * 1024;
+                                viewer.allow_next_clipboard_pull = false;
+                                ok
+                            }
+                            ClipboardPolicy::ClientToHostOnly | ClipboardPolicy::Disabled => false,
+                        };
+                        if accept {
+                            accepted_remote_clipboards.push(other);
+                        }
                     }
-                    ClipboardPolicy::ClientToHostOnly | ClipboardPolicy::Disabled => false,
-                };
-                if accept {
-                    accepted_remote_clipboards.push(payload);
                 }
             }
 
@@ -4842,16 +5623,113 @@ impl DesktopApp {
             self.notify(message, is_error);
         }
 
+        for (win, msg) in tracker_timeouts {
+            self.show_window_toast(win, WindowToast::error(msg, poll_now));
+        }
+
+        let focused_session = match self.input_targets.focus_owner() {
+            Some(FocusOwner::Satellite { session, .. }) => Some(session),
+            Some(FocusOwner::Main) => self.input_targets.active(),
+            None => None,
+        };
+        let current_local_seq = self.local_clipboard.change_count();
+        for (sid, label, policy, text) in inbound_plain_texts {
+            let is_fg = self.page == Page::Remote && focused_session == Some(sid);
+            let decision = self
+                .sessions
+                .iter_mut()
+                .find(|v| v.session_id == sid)
+                .map(|v| {
+                    let dec = v.clipboard_tracker.handle_inbound_text(
+                        &label,
+                        policy,
+                        is_fg,
+                        current_local_seq,
+                        text,
+                        poll_now,
+                    );
+                    if policy == ClipboardPolicy::ExplicitPullFromHost {
+                        v.allow_next_clipboard_pull = false;
+                    }
+                    dec
+                });
+            if let Some(decision) = decision {
+                match decision {
+                    InboundClipboardDecision::WriteLocal {
+                        text,
+                        target_window,
+                        notice,
+                    } => match self.local_clipboard.write_plain_text(&text) {
+                        Ok(new_seq) => {
+                            self.clipboard_sync.record_remote_write(sid, new_seq, &text);
+                            self.show_window_toast(
+                                target_window,
+                                WindowToast::info(notice, poll_now),
+                            );
+                        }
+                        Err(err) => {
+                            self.show_window_toast(
+                                target_window,
+                                WindowToast::error(err.user_message(), poll_now),
+                            );
+                        }
+                    },
+                    InboundClipboardDecision::Ignored {
+                        target_window,
+                        notice,
+                        is_error,
+                        offer_manual_pull,
+                    } => {
+                        if let (Some(win), Some(msg)) = (target_window, notice) {
+                            let toast = if offer_manual_pull {
+                                WindowToast::with_action(
+                                    msg,
+                                    is_error,
+                                    "手动取回",
+                                    ToastAction::PullRemoteClipboard { session: sid },
+                                    poll_now,
+                                )
+                            } else if is_error {
+                                WindowToast::error(msg, poll_now)
+                            } else {
+                                WindowToast::info(msg, poll_now)
+                            };
+                            self.show_window_toast(win, toast);
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut queued_paste_cmds = Vec::new();
+        for (sid, request_id, status) in paste_receipts {
+            let (feedback, next_cmds) = self
+                .paste_coordinator
+                .on_result(sid, request_id, status, poll_now);
+            if let Some(fb) = feedback {
+                let toast = if fb.is_error {
+                    WindowToast::error(fb.message, poll_now)
+                } else {
+                    WindowToast::info(fb.message, poll_now)
+                };
+                self.show_window_toast(fb.window, toast);
+            }
+            queued_paste_cmds.extend(next_cmds);
+        }
+        for cmd in queued_paste_cmds {
+            self.execute_paste_dispatch_cmd(cmd);
+        }
+        for fb in self.paste_coordinator.poll_timeouts(poll_now) {
+            self.show_window_toast(fb.window, WindowToast::error(fb.message, poll_now));
+        }
+
         for payload in accepted_remote_clipboards {
             #[cfg(windows)]
             {
                 let _ = self.os_clipboard.write_payload(&payload);
             }
-            if let ClipboardPayload::PlainText(text) = payload {
-                self.last_local_clipboard = text.clone();
-                #[cfg(not(windows))]
-                self.ctx.copy_text(text);
-            }
+            #[cfg(not(windows))]
+            let _ = payload;
         }
 
         // Only the claimed attempt is removed and rebuilt; other failed sessions keep their
@@ -4906,6 +5784,21 @@ impl DesktopApp {
             .filter(|(_, viewer)| viewer.satellites_open)
             .map(|(idx, viewer)| (idx, &viewer.satellites_rx));
         let mut pending_sat_batch: Option<(usize, bool, Vec<InputEvent>)> = None;
+        let flush_sat_batch =
+            |this: &mut Self, batch_idx: usize, batch_broadcast: bool, events: &[InputEvent]| {
+                let has_key_or_text = events.iter().any(|e| {
+                    matches!(
+                        e,
+                        InputEvent::KeyboardKey { pressed: true, .. }
+                            | InputEvent::UnicodeText { .. }
+                    )
+                });
+                if has_key_or_text {
+                    this.dispatch_ordered_input(batch_idx, batch_broadcast, events);
+                } else {
+                    this.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, events);
+                }
+            };
         for (idx, stamped) in drain_satellite_events(sources) {
             let session_id = self.sessions[idx].session_id;
             match stamped.event {
@@ -4944,22 +5837,15 @@ impl DesktopApp {
                         }
                         SatelliteInputAcceptance::ReleaseFromPreviousGeneration => false,
                     };
-                    let route = if stream_ready {
-                        self.input_targets.resolve_satellite_input(
-                            session_id,
-                            surface_id,
-                            &event,
-                            self.broadcast_input,
-                        )
-                    } else {
-                        self.input_targets.resolve_satellite_input_ready(
-                            session_id,
-                            surface_id,
-                            &event,
-                            self.broadcast_input,
-                            false,
-                        )
-                    };
+                    let route = self.input_targets.resolve_satellite_captured_input(
+                        session_id,
+                        display_id,
+                        lifecycle,
+                        &event,
+                        self.broadcast_input,
+                        stream_ready,
+                        generation,
+                    );
                     if route != InputRoute::Paused {
                         let broadcast = route == InputRoute::Broadcast;
                         match &mut pending_sat_batch {
@@ -4972,11 +5858,7 @@ impl DesktopApp {
                                 if let Some((batch_idx, batch_broadcast, events)) =
                                     pending_sat_batch.take()
                                 {
-                                    self.dispatch_coalesced_input_batch(
-                                        batch_idx,
-                                        batch_broadcast,
-                                        &events,
-                                    );
+                                    flush_sat_batch(self, batch_idx, batch_broadcast, &events);
                                 }
                                 pending_sat_batch = Some((idx, broadcast, vec![event]));
                             }
@@ -4990,13 +5872,15 @@ impl DesktopApp {
                     ..
                 } => {
                     if let Some((batch_idx, batch_broadcast, events)) = pending_sat_batch.take() {
-                        self.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, &events);
+                        flush_sat_batch(self, batch_idx, batch_broadcast, &events);
                     }
                     if self.sessions[idx].satellites.window_lifecycle(display_id) != Some(lifecycle)
                     {
                         continue;
                     }
-                    self.apply_satellite_focus_change(session_id, display_id, focused);
+                    self.apply_satellite_focus_change_with_lifecycle(
+                        session_id, display_id, lifecycle, focused,
+                    );
                 }
                 SatelliteInputEvent::WindowClosed {
                     display_id,
@@ -5004,7 +5888,7 @@ impl DesktopApp {
                     ..
                 } => {
                     if let Some((batch_idx, batch_broadcast, events)) = pending_sat_batch.take() {
-                        self.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, &events);
+                        flush_sat_batch(self, batch_idx, batch_broadcast, &events);
                     }
                     if self.sessions[idx].satellites.window_lifecycle(display_id) != Some(lifecycle)
                     {
@@ -5040,7 +5924,7 @@ impl DesktopApp {
             }
         }
         if let Some((batch_idx, batch_broadcast, events)) = pending_sat_batch.take() {
-            self.dispatch_coalesced_input_batch(batch_idx, batch_broadcast, &events);
+            flush_sat_batch(self, batch_idx, batch_broadcast, &events);
         }
     }
 
@@ -5869,9 +6753,44 @@ impl DesktopApp {
         let mut toggle_audio_session_idx: Option<usize> = None;
         let mut toggle_privacy_session_idx: Option<usize> = None;
         let mut send_cad_session_idx: Option<usize> = None;
-        let mut pasted_texts: Vec<String> = Vec::new();
-        let mut focus_secondary_claim: Option<(SessionId, u32)> = None;
-        let current_focused_satellite = self.input_targets.focused_satellite();
+        let mut sat_engage_targets: Vec<ControlTarget> = Vec::new();
+        let mut sat_release_req = false;
+        let mut sat_pull_reqs: Vec<(SessionId, WindowInstance)> = Vec::new();
+        let mut sat_push_reqs: Vec<WindowInstance> = Vec::new();
+        let mut sat_toast_actions: Vec<(WindowInstance, ToastAction)> = Vec::new();
+        let mut sat_toast_dismissed: Vec<WindowInstance> = Vec::new();
+        let mut pending_sat_frames: Vec<(
+            usize,
+            SessionId,
+            u32,
+            u64,
+            u64,
+            ResolvedKeyboardMapping,
+            bool,
+            bool,
+            bool,
+            bool,
+            egui::Rect,
+            bool,
+            bool,
+            Vec<egui::Event>,
+        )> = Vec::new();
+        let ownership = self.input_targets.ownership();
+        let sat_toasts = self.window_toasts.clone();
+        let (pill_label_global, pill_ordinal_global) = match ownership {
+            crate::input_target::ControlOwnership::RemoteActive(t) => self
+                .sessions
+                .iter()
+                .find(|v| v.session_id == t.session)
+                .map(|v| {
+                    (
+                        v.label.clone(),
+                        self.screen_ordinal_for_display(v, t.display_id),
+                    )
+                })
+                .unwrap_or_else(|| (String::new(), 1)),
+            _ => (String::new(), 1),
+        };
 
         let session_count = self.sessions.len();
         let broadcast_input = self.broadcast_input;
@@ -5890,6 +6809,8 @@ impl DesktopApp {
             let host_label = self.sessions[idx].label.clone();
             let stats = self.sessions[idx].remote.session.stats();
             let audio_enabled = self.sessions[idx].audio_enabled;
+            let clipboard_policy = self.sessions[idx].clipboard_policy;
+            let mapping = self.resolved_keyboard_mapping_for(&self.sessions[idx]);
             let bw_status = self.sessions[idx]
                 .remote
                 .bandwidth_status(&self.cfg, audio_enabled);
@@ -5917,7 +6838,8 @@ impl DesktopApp {
                 .collect();
             let is_single_track_session = active_track_ids.len() <= 1;
             let privacy_active = self.sessions[idx].privacy_mode_active;
-            let privacy_label = session_bar::short_privacy_label(self.sessions[idx].privacy.phase());
+            let privacy_label =
+                session_bar::short_privacy_label(self.sessions[idx].privacy.phase());
             let privacy_summary = self.sessions[idx].privacy.component_summary();
             let mut any_sat_hw_cursor = false;
             let mut any_sat_sw_cursor = false;
@@ -5933,8 +6855,17 @@ impl DesktopApp {
                 let viewer = &mut self.sessions[idx];
                 let mut toggle_win_fullscreen = false;
                 let mut close_this_win = false;
-                let mut unfocus_escape = false;
-                let mut request_focus = false;
+                let sat_win_instance = WindowInstance::Satellite {
+                    session: session_id,
+                    display_id: win.display_id,
+                    lifecycle: win.lifecycle,
+                };
+                let sat_ordinal = ordered_display_ids
+                    .iter()
+                    .position(|&d| d == win.display_id)
+                    .map_or(1, |i| i + 1);
+                let sat_binding_ready_flag = std::cell::Cell::new(false);
+                let sat_has_frame_flag = std::cell::Cell::new(false);
 
                 ctx.show_viewport_immediate(vp_id, builder, |ui, _class| {
                     if let Some((decorations, resizable, (px, py), (sw, sh))) = viewer
@@ -6102,6 +7033,8 @@ impl DesktopApp {
                         #[cfg(not(target_os = "macos"))]
                         let sat_has_frame = viewer.track_textures.contains_key(&win.track_id);
                         if binding_ready && sat_has_frame {
+                            sat_binding_ready_flag.set(true);
+                            sat_has_frame_flag.set(true);
                             viewer
                                 .satellite_image_rects
                                 .insert(win.track_id, (win.display_id, image_rect, vp_ppp));
@@ -6397,6 +7330,63 @@ impl DesktopApp {
                                                     );
                                                 }
 
+                                                let (cap_label, cap_ord) = if matches!(
+                                                    ownership,
+                                                    crate::input_target::ControlOwnership::RemoteActive(_)
+                                                ) {
+                                                    (pill_label_global.as_str(), pill_ordinal_global)
+                                                } else {
+                                                    (host_label.as_str(), sat_ordinal)
+                                                };
+                                                if let Some(pill_act) =
+                                                    session_bar::draw_control_ownership_pill(
+                                                        ui, ownership, cap_label, cap_ord,
+                                                    )
+                                                {
+                                                    match pill_act {
+                                                        session_bar::OwnershipPillAction::Engage => {
+                                                            sat_engage_targets.push(ControlTarget {
+                                                                session: session_id,
+                                                                window: sat_win_instance,
+                                                                display_id: win.display_id,
+                                                                binding_generation: win.generation,
+                                                            });
+                                                        }
+                                                        session_bar::OwnershipPillAction::Release => {
+                                                            sat_release_req = true;
+                                                        }
+                                                    }
+                                                }
+
+                                                let pull_ok = matches!(
+                                                    clipboard_policy,
+                                                    ClipboardPolicy::Bidirectional
+                                                        | ClipboardPolicy::ExplicitPullFromHost
+                                                );
+                                                if ui
+                                                    .add_enabled(
+                                                        pull_ok,
+                                                        egui::Button::new("取回").small(),
+                                                    )
+                                                    .on_hover_text("从该远端主机手动取回纯文本剪贴板")
+                                                    .clicked()
+                                                {
+                                                    sat_pull_reqs.push((session_id, sat_win_instance));
+                                                }
+                                                if ui
+                                                    .add_enabled(
+                                                        clipboard_policy
+                                                            != ClipboardPolicy::Disabled,
+                                                        egui::Button::new("发送").small(),
+                                                    )
+                                                    .on_hover_text("将本机纯文本剪贴板发送到该远端主机")
+                                                    .clicked()
+                                                {
+                                                    sat_push_reqs.push(sat_win_instance);
+                                                }
+
+                                                ui.separator();
+
                                                 if !telemetry.screen_label.is_empty() {
                                                     ui.label(
                                                         egui::RichText::new(
@@ -6537,157 +7527,84 @@ impl DesktopApp {
                         }
                     });
 
-                    let raw_events = ui.input(|i| i.events.clone());
-                    let any_pointer_down = ui.input(|i| i.pointer.any_down());
-                    let mut pointer_down = viewer.satellite_pointer_down.contains(&win.display_id);
-                    let mut clamp_drag =
-                        pointer_down || dragged || viewer.held_inputs.held_button_count() > 0;
-                    let effective_focused_satellite =
-                        focus_secondary_claim.or(current_focused_satellite);
-                    let mut filtered: Vec<egui::Event> = Vec::with_capacity(raw_events.len());
-                    for ev in raw_events {
-                        match &ev {
-                            egui::Event::Key {
-                                key: egui::Key::F,
-                                pressed: true,
-                                modifiers,
-                                ..
-                            } if modifiers.ctrl && modifiers.alt && modifiers.shift => {
-                                toggle_win_fullscreen = true;
-                            }
-                            egui::Event::Key {
-                                key: egui::Key::W,
-                                pressed: true,
-                                modifiers,
-                                ..
-                            } if modifiers.ctrl && modifiers.alt && modifiers.shift => {
-                                exit_projection_session = Some(idx);
-                            }
-                            egui::Event::Key {
-                                key: egui::Key::M,
-                                pressed: true,
-                                modifiers,
-                                ..
-                            } if modifiers.ctrl && modifiers.alt && modifiers.shift => {
-                                toggle_audio_session_idx = Some(idx);
-                            }
-                            egui::Event::Key {
-                                key: egui::Key::P,
-                                pressed: true,
-                                modifiers,
-                                ..
-                            } if modifiers.ctrl && modifiers.alt && modifiers.shift => {
-                                toggle_privacy_session_idx = Some(idx);
-                            }
-                            egui::Event::Key {
-                                key: egui::Key::Escape,
-                                pressed: true,
-                                modifiers,
-                                ..
-                            } if modifiers.ctrl && modifiers.alt && modifiers.shift => {
-                                unfocus_escape = true;
-                            }
-                            egui::Event::Paste(text) => {
-                                if focused && !text.is_empty() {
-                                    pasted_texts.push(text.clone());
-                                }
-                            }
-                            egui::Event::PointerButton {
-                                pos, pressed: true, ..
-                            } => {
-                                if !over_bar && (focused || hovered) {
-                                    if !focused {
-                                        request_focus = true;
-                                    }
-                                    if !focused
-                                        || effective_focused_satellite
-                                            != Some((session_id, win.display_id))
-                                    {
-                                        focus_secondary_claim = Some((session_id, win.display_id));
-                                    }
-                                    if image_rect.contains(*pos) {
-                                        viewer.satellite_pointer_down.insert(win.display_id);
-                                        pointer_down = true;
-                                        clamp_drag = true;
-                                    }
-                                    filtered.push(ev);
-                                }
-                            }
-                            egui::Event::MouseWheel { .. } => {
-                                if !over_bar {
-                                    if !focused && hovered {
-                                        request_focus = true;
-                                        focus_secondary_claim = Some((session_id, win.display_id));
-                                    }
-                                    if focused || hovered {
-                                        filtered.push(ev);
-                                    }
-                                }
-                            }
-                            egui::Event::PointerMoved(_) => {
-                                if pointer_down || dragged || (!over_bar && (focused || hovered)) {
-                                    filtered.push(ev);
-                                }
-                            }
-                            egui::Event::PointerGone => {
-                                if pointer_down && !any_pointer_down {
-                                    viewer.satellite_pointer_down.remove(&win.display_id);
-                                    pointer_down = false;
-                                }
-                                if !over_bar && (focused || hovered) {
-                                    filtered.push(ev);
-                                }
-                            }
-                            egui::Event::PointerButton { pressed: false, .. } => {
-                                if pointer_down || dragged || (!over_bar && (focused || hovered)) {
-                                    filtered.push(ev);
-                                }
-                                if !any_pointer_down {
-                                    viewer.satellite_pointer_down.remove(&win.display_id);
-                                    pointer_down = false;
-                                }
-                            }
-                            egui::Event::Key { .. }
-                            | egui::Event::Text(_)
-                            | egui::Event::Ime(_) => {
-                                if focused {
-                                    filtered.push(ev);
-                                }
-                            }
-                            _ => {}
-                        }
+                    if let Some(toast) = sat_toasts.get(&sat_win_instance)
+                        && now < toast.expires_at
+                    {
+                        let salt = ("toast_sat", session_id.0, win.display_id, win.lifecycle);
+                        egui::Area::new(egui::Id::unique(salt))
+                            .order(egui::Order::Foreground)
+                            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -18.0))
+                            .movable(false)
+                            .interactable(true)
+                            .show(ui.ctx(), |ui| {
+                                let stroke_color = if toast.is_error {
+                                    theme::STATUS_ERR
+                                } else {
+                                    theme::BORDER_HOVER
+                                };
+                                egui::Frame::new()
+                                    .fill(theme::BG_ELEVATED)
+                                    .stroke(egui::Stroke::new(1.0, stroke_color))
+                                    .corner_radius(egui::CornerRadius::same(10))
+                                    .inner_margin(egui::Margin::symmetric(12, 8))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let color = if toast.is_error {
+                                                theme::STATUS_ERR
+                                            } else {
+                                                theme::TEXT_PRIMARY
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(&toast.text)
+                                                    .color(color)
+                                                    .size(12.5),
+                                            );
+                                            if let (Some(label), Some(action)) =
+                                                (&toast.action_label, toast.action.clone())
+                                                && ui.small_button(label).clicked()
+                                            {
+                                                sat_toast_actions
+                                                    .push((sat_win_instance, action));
+                                                sat_toast_dismissed.push(sat_win_instance);
+                                            }
+                                            if ui.small_button("✕").clicked() {
+                                                sat_toast_dismissed.push(sat_win_instance);
+                                            }
+                                        });
+                                    });
+                            });
                     }
-                    if request_focus {
+
+                    let raw_events = ui.input(|i| i.events.clone());
+                    let click_requests_focus = !over_bar
+                        && !focused
+                        && raw_events.iter().any(|ev| {
+                            matches!(
+                                ev,
+                                egui::Event::PointerButton {
+                                    pos, pressed: true, ..
+                                } if image_rect.contains(*pos)
+                            )
+                        });
+                    if click_requests_focus {
                         ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
-                    if !filtered.is_empty() && image_rect.width() > 0.0 && image_rect.height() > 0.0
-                    {
-                        let sat_origin = viewer
-                            .satellite_viewport_origins
-                            .get(&win.display_id)
-                            .copied();
-                        let pointer_tracker = viewer
-                            .satellite_pointers
-                            .entry(win.display_id)
-                            .or_default();
-                        let translated = translate_satellite_viewport_events(
-                            &filtered,
-                            image_rect,
-                            win.display_id,
-                            sat_origin,
-                            &viewer.global_surface_rects,
-                            pointer_tracker,
-                            clamp_drag,
-                        );
-                        for input_ev in translated {
-                            viewer.satellites.emit_viewport_input(
-                                u64::from(win.display_id),
-                                win.generation,
-                                win.lifecycle,
-                                input_ev,
-                            );
-                        }
-                    }
+                    pending_sat_frames.push((
+                        idx,
+                        session_id,
+                        win.display_id,
+                        win.generation,
+                        win.lifecycle,
+                        mapping,
+                        focused,
+                        hovered,
+                        dragged,
+                        over_bar,
+                        image_rect,
+                        sat_binding_ready_flag.get(),
+                        sat_has_frame_flag.get(),
+                        raw_events,
+                    ));
                 });
 
                 if toggle_win_fullscreen {
@@ -6698,14 +7615,6 @@ impl DesktopApp {
                         win.display_id,
                         win.generation,
                         win.lifecycle,
-                    );
-                }
-                if unfocus_escape {
-                    viewer.satellites.emit_viewport_focus(
-                        win.display_id,
-                        win.generation,
-                        win.lifecycle,
-                        false,
                     );
                 }
             }
@@ -6722,13 +7631,299 @@ impl DesktopApp {
             }
         }
 
-        if let Some((sid, did)) = focus_secondary_claim {
-            self.apply_satellite_focus_change(sid, did, true);
+        for win in sat_toast_dismissed {
+            self.window_toasts.remove(&win);
         }
+        for (win, action) in sat_toast_actions {
+            self.handle_toast_action(win, action);
+        }
+        for target in sat_engage_targets {
+            self.apply_satellite_focus_change_with_lifecycle(
+                target.session,
+                target.display_id,
+                match target.window {
+                    WindowInstance::Satellite { lifecycle, .. } => lifecycle,
+                    WindowInstance::Main => 0,
+                },
+                true,
+            );
+            self.engage_window_capture(target);
+        }
+        if sat_release_req {
+            self.explicit_release_capture();
+        }
+        for (sid, win) in sat_pull_reqs {
+            self.trigger_manual_pull_clipboard(win, Some(sid));
+        }
+        for win in sat_push_reqs {
+            self.push_local_clipboard_to_targets_from(win, None);
+        }
+
+        for (
+            idx,
+            session_id,
+            display_id,
+            generation,
+            lifecycle,
+            mapping,
+            focused,
+            hovered,
+            dragged,
+            over_bar,
+            image_rect,
+            binding_ready,
+            sat_has_frame,
+            mut raw_events,
+        ) in pending_sat_frames
+        {
+            raw_events.retain(|ev| !self.menu_dismiss.consume_event(ev));
+            if raw_events.is_empty() || idx >= self.sessions.len() {
+                continue;
+            }
+            let sat_win = WindowInstance::Satellite {
+                session: session_id,
+                display_id,
+                lifecycle,
+            };
+
+            // Local menu open: only `⌃⌥⇧Esc` and bare `Esc` (dismiss menu) are honored.
+            if self.session_popover.is_some() {
+                let (actions, _) =
+                    self.mac_keymap
+                        .process_events(&raw_events, mapping, true, false, None);
+                for act in actions {
+                    match act {
+                        PipelineAction::Operator(OperatorAction::ReleaseCapture) => {
+                            self.explicit_release_capture();
+                        }
+                        PipelineAction::DismissMenu => {
+                            self.menu_dismiss.arm_escape();
+                            self.open_or_switch_session_popover(None, sat_win);
+                        }
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+
+            // Clicking a ready satellite surface engages capture and focuses this exact instance
+            // while allowing the single click through; hover and unfocused wheel never engage.
+            let sat_click = !over_bar
+                && raw_events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::PointerButton {
+                            pos, pressed: true, ..
+                        } if image_rect.contains(*pos)
+                    )
+                });
+            if sat_click && binding_ready && sat_has_frame {
+                self.apply_satellite_focus_change_with_lifecycle(
+                    session_id, display_id, lifecycle, true,
+                );
+                let target = ControlTarget {
+                    session: session_id,
+                    window: sat_win,
+                    display_id,
+                    binding_generation: generation,
+                };
+                self.engage_window_capture(target);
+            }
+
+            let is_sat_captured = self.input_targets.captured_target().is_some_and(|t| {
+                t.session == session_id && t.display_id == display_id && t.window == sat_win
+            });
+
+            if !is_sat_captured {
+                // While uncaptured, still honor operator chords (`⌃⌥⇧ + key`).
+                let (actions, _) =
+                    self.mac_keymap
+                        .process_events(&raw_events, mapping, false, false, None);
+                for act in actions {
+                    if let PipelineAction::Operator(op) = act {
+                        self.execute_operator_action(op, sat_win);
+                    }
+                }
+                continue;
+            }
+
+            let mut pointer_down = self.sessions[idx]
+                .satellite_pointer_down
+                .contains(&display_id);
+            let mut clamp_drag =
+                pointer_down || dragged || self.sessions[idx].held_inputs.held_button_count() > 0;
+            let mut pointer_raw: Vec<egui::Event> = Vec::new();
+            let mut non_pointer_raw: Vec<egui::Event> = Vec::new();
+            let mut sat_drag_updates: Vec<(bool, prismadesk_proto::MouseButton)> = Vec::new();
+
+            for ev in raw_events {
+                match &ev {
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed: true,
+                        ..
+                    } => {
+                        if !over_bar && (focused || hovered) && image_rect.contains(*pos) {
+                            self.sessions[idx].satellite_pointer_down.insert(display_id);
+                            pointer_down = true;
+                            clamp_drag = true;
+                            sat_drag_updates.push((true, input::mouse_button(*button)));
+                            pointer_raw.push(ev);
+                        }
+                    }
+                    egui::Event::PointerButton {
+                        button,
+                        pressed: false,
+                        ..
+                    } => {
+                        if pointer_down || dragged || (!over_bar && (focused || hovered)) {
+                            sat_drag_updates.push((false, input::mouse_button(*button)));
+                            pointer_raw.push(ev);
+                        }
+                        self.sessions[idx]
+                            .satellite_pointer_down
+                            .remove(&display_id);
+                        pointer_down = false;
+                    }
+                    egui::Event::PointerMoved(_) => {
+                        if pointer_down || dragged || (!over_bar && (focused || hovered)) {
+                            pointer_raw.push(ev);
+                        }
+                    }
+                    egui::Event::MouseWheel { .. } => {
+                        // Wheel only forwards while this satellite already owns focus; unfocused
+                        // scroll never steals focus or activates the window.
+                        if !over_bar && focused && hovered {
+                            pointer_raw.push(ev);
+                        }
+                    }
+                    egui::Event::PointerGone => {
+                        if pointer_down {
+                            self.sessions[idx]
+                                .satellite_pointer_down
+                                .remove(&display_id);
+                            pointer_down = false;
+                        }
+                        if !over_bar && (focused || hovered) {
+                            pointer_raw.push(ev);
+                        }
+                    }
+                    egui::Event::Key { .. }
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Paste(_)
+                    | egui::Event::Ime(_)
+                    | egui::Event::Text(_) => {
+                        if focused {
+                            non_pointer_raw.push(ev);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            for (pressed, btn) in sat_drag_updates {
+                if pressed {
+                    let drag = self.active_drag.get_or_insert_with(|| ActiveDragState {
+                        session: session_id,
+                        origin_window: sat_win,
+                        origin_display_id: display_id,
+                        buttons: Vec::new(),
+                    });
+                    drag.press(btn);
+                } else if let Some(drag) = &mut self.active_drag
+                    && drag.release(btn)
+                {
+                    self.active_drag = None;
+                }
+            }
+
+            if !pointer_raw.is_empty() && image_rect.width() > 0.0 && image_rect.height() > 0.0 {
+                let viewer = &mut self.sessions[idx];
+                let sat_origin = viewer.satellite_viewport_origins.get(&display_id).copied();
+                let pointer_tracker = viewer.satellite_pointers.entry(display_id).or_default();
+                let translated = translate_satellite_viewport_events(
+                    &pointer_raw,
+                    image_rect,
+                    display_id,
+                    sat_origin,
+                    &viewer.global_surface_rects,
+                    pointer_tracker,
+                    clamp_drag,
+                );
+                for input_ev in translated {
+                    viewer.satellites.emit_viewport_input(
+                        u64::from(display_id),
+                        generation,
+                        lifecycle,
+                        input_ev,
+                    );
+                }
+                self.drain_and_dispatch_satellite_events();
+            }
+
+            if !non_pointer_raw.is_empty() {
+                let current_target = self.input_targets.captured_target();
+                let (actions, _) = self.mac_keymap.process_events(
+                    &non_pointer_raw,
+                    mapping,
+                    false,
+                    true,
+                    current_target,
+                );
+                let mut pending_emit: Vec<InputEvent> = Vec::new();
+                let flush_emit = |this: &mut Self, pending: &mut Vec<InputEvent>| {
+                    if pending.is_empty() {
+                        return;
+                    }
+                    let batch = std::mem::take(pending);
+                    if let Some(viewer) = this.sessions.get(idx) {
+                        for input_ev in batch {
+                            viewer.satellites.emit_viewport_input(
+                                u64::from(display_id),
+                                generation,
+                                lifecycle,
+                                input_ev,
+                            );
+                        }
+                    }
+                    this.drain_and_dispatch_satellite_events();
+                };
+                for act in actions {
+                    match act {
+                        PipelineAction::RemoteInput(ev) => pending_emit.push(ev),
+                        PipelineAction::RemoteCopyTriggered
+                        | PipelineAction::RemoteCutTriggered => {
+                            flush_emit(self, &mut pending_emit);
+                            let local_seq = self.local_clipboard.change_count();
+                            let now = Instant::now();
+                            if let Some(viewer) = self.sessions.get_mut(idx) {
+                                viewer
+                                    .clipboard_tracker
+                                    .note_remote_copy_triggered(sat_win, local_seq, now);
+                            }
+                        }
+                        PipelineAction::SmartPaste => {
+                            flush_emit(self, &mut pending_emit);
+                            self.trigger_smart_paste(sat_win);
+                        }
+                        PipelineAction::Operator(op) => {
+                            flush_emit(self, &mut pending_emit);
+                            self.execute_operator_action(op, sat_win);
+                        }
+                        PipelineAction::DismissMenu => {
+                            flush_emit(self, &mut pending_emit);
+                            self.menu_dismiss.arm_escape();
+                            self.open_or_switch_session_popover(None, sat_win);
+                        }
+                    }
+                }
+                flush_emit(self, &mut pending_emit);
+            }
+        }
+
         self.drain_and_dispatch_satellite_events();
-        if !pasted_texts.is_empty() {
-            self.dispatch_pasted_texts(pasted_texts);
-        }
         if let Some(idx) = toggle_audio_session_idx {
             self.toggle_audio_mute_for_index(idx);
         }
@@ -6858,6 +8053,7 @@ impl eframe::App for DesktopApp {
         {
             dialogs::draw_connecting_modal(ui.ctx(), &attempt.label);
         }
+        self.draw_window_toast(ui.ctx(), WindowInstance::Main);
         self.draw_viewport_satellites(ui.ctx(), main_sw_cursor_session);
         let has_viewport_satellites = self
             .sessions
@@ -6893,6 +8089,11 @@ impl eframe::App for DesktopApp {
     /// forwarding and OS paste synthesis. Pointer events over the revealed immersive pin bar are
     /// left for egui widgets instead of being translated to the remote host.
     fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // Consume one-shot closing gestures (Esc-up / pointer-up) from a just-closed local menu.
+        raw_input
+            .events
+            .retain(|ev| !self.menu_dismiss.consume_event(ev));
+
         // Track the physical pointer even while captured so the immersive top-edge reveal gate
         // still observes motion up to the screen edge.
         for event in &raw_input.events {
@@ -6915,39 +8116,35 @@ impl eframe::App for DesktopApp {
             .events
             .iter()
             .any(|ev| matches!(ev, egui::Event::WindowFocused(true)));
-        // Real input events only arrive while this viewport owns focus; refresh attribution so a
-        // coalesced OS focus event cannot leave a stale satellite focus claim active.
-        let main_input = raw_input.events.iter().any(|ev| {
-            matches!(
-                ev,
-                egui::Event::PointerButton { pressed: true, .. }
-                    | egui::Event::Key { .. }
-                    | egui::Event::Text(_)
-                    | egui::Event::Ime(_)
-                    | egui::Event::Paste(_)
-            )
-        });
-        if !lost_focus && (gained_focus || main_input) {
+        let main_click = raw_input
+            .events
+            .iter()
+            .any(|ev| matches!(ev, egui::Event::PointerButton { pressed: true, .. }));
+        if !lost_focus && (gained_focus || main_click) {
             self.handle_main_focus_change(true);
         }
 
-        // 1. If the window loses OS focus while captured, immediately release the previous target
-        //    and any held modifiers BEFORE uncapturing so no modifier can get stuck on any remote
-        //    host. Sessions that neither owned input nor held keys stay silent.
+        // 1. On OS focus loss, release the previous target and held modifiers immediately;
+        //    if focus did not transfer to a same-session satellite drag, reset keymap & capture.
         if lost_focus {
             let old_route = self.target_route();
             let old_focus = self.input_targets.focus_owner();
-            self.input_targets.on_main_focus(false);
+            let drag_sid = self.active_drag.as_ref().map(|d| d.session);
+            self.input_targets.on_main_focus_with_drag(false, drag_sid);
             if let Some(grabber) = &self.chord_grabber {
                 grabber.set_grab_enabled(false);
             }
             self.release_after_target_change(old_route, old_focus);
             self.sync_stale_satellite_input_gates();
             let focus_owner = self.input_targets.focus_owner();
+            if focus_owner.is_none() {
+                self.mac_keymap.reset();
+                self.active_drag = None;
+            }
             for viewer in &mut self.sessions {
                 if should_release_viewer_on_main_focus_loss(focus_owner, viewer.session_id) {
                     release_viewer_input(viewer, false);
-                } else {
+                } else if self.input_targets.captured_target().is_none() {
                     viewer.captured = false;
                 }
             }
@@ -6968,152 +8165,143 @@ impl eframe::App for DesktopApp {
             bar_click_rect.is_some_and(|rect| rect.contains(pos))
                 || popover_click_rect.is_some_and(|rect| rect.contains(pos))
         };
+        let mapping = self.resolved_keyboard_mapping_for(&self.sessions[self.active_session_idx]);
 
-        // 浮层展开时：按 Escape 或点击浮层/连接栏外部自动收起，且绝不穿透给远端。
+        // 2. When a local menu/popover is open, only `⌃⌥⇧Esc` (explicit release) and bare `Esc`
+        //    or clicking outside (dismiss menu) are recognized; ordinary keys never leak remotely.
         if self.session_popover.is_some() {
-            let esc_pressed = raw_input.events.iter().any(|ev| {
+            let (actions, consumed) =
+                self.mac_keymap
+                    .process_events(&raw_input.events, mapping, true, false, None);
+            let mut release_now = false;
+            let mut dismiss_esc = false;
+            for act in actions {
+                match act {
+                    PipelineAction::Operator(OperatorAction::ReleaseCapture) => release_now = true,
+                    PipelineAction::DismissMenu => dismiss_esc = true,
+                    _ => {}
+                }
+            }
+            let esc_up_in_batch = raw_input.events.iter().any(|ev| {
                 matches!(
                     ev,
                     egui::Event::Key {
                         key: egui::Key::Escape,
-                        pressed: true,
+                        pressed: false,
                         ..
                     }
                 )
             });
-            let clicked_outside = raw_input.events.iter().any(|ev| {
-                matches!(
-                    ev,
-                    egui::Event::PointerButton {
-                        pos,
-                        pressed: true,
-                        ..
-                    } if !point_in_session_chrome(*pos)
-                )
+            let mut idx = 0usize;
+            raw_input.events.retain(|_| {
+                let drop = consumed.get(idx).copied().unwrap_or(false);
+                idx += 1;
+                !drop
             });
-            if esc_pressed || clicked_outside {
-                self.session_popover = None;
+            if release_now {
+                self.explicit_release_capture();
+                return;
+            }
+            if dismiss_esc {
+                if !esc_up_in_batch {
+                    self.menu_dismiss.arm_escape();
+                }
+                self.open_or_switch_session_popover(None, WindowInstance::Main);
+                return;
+            }
+            let outside_btn = raw_input.events.iter().find_map(|ev| match ev {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: true,
+                    ..
+                } if !point_in_session_chrome(*pos) => Some(*button),
+                _ => None,
+            });
+            if let Some(btn) = outside_btn {
+                let btn_up_in_batch = raw_input.events.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        egui::Event::PointerButton {
+                            button,
+                            pressed: false,
+                            ..
+                        } if *button == btn
+                    )
+                });
+                if !btn_up_in_batch {
+                    self.menu_dismiss.arm_pointer_button(btn);
+                }
+                self.open_or_switch_session_popover(None, WindowInstance::Main);
             }
             return;
         }
 
-        // 2. Global cockpit hotkey `Ctrl+Alt+Shift+B`: toggle Simultaneous Broadcast Mode!
-        let toggle_broadcast = raw_input.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::Key {
-                    key: egui::Key::B,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if modifiers.ctrl && modifiers.alt && modifiers.shift
-            )
-        });
-        if toggle_broadcast {
-            self.toggle_broadcast_input();
-            raw_input.events.retain(|event| {
-                !matches!(
-                    event,
-                    egui::Event::Key {
-                        key: egui::Key::B,
-                        ..
-                    }
-                )
-            });
-        }
-
-        // 2b. Global cockpit hotkey `Ctrl+Alt+Shift+F`: toggle true main-window fullscreen!
-        //     Bare F11 is intentionally NOT bound here so it keeps flowing to the remote host.
-        let toggle_fullscreen = raw_input.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::Key {
-                    key: egui::Key::F,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if modifiers.ctrl && modifiers.alt && modifiers.shift
-            )
-        });
-        if toggle_fullscreen {
-            self.toggle_fullscreen();
-            raw_input.events.retain(|event| {
-                !matches!(
-                    event,
-                    egui::Event::Key {
-                        key: egui::Key::F,
-                        ..
-                    }
-                )
-            });
-        }
-
-        // Pointer events inside the revealed connection bar or popover belong to egui widgets,
-        // not the remote desktop underneath.
         let pin_bar_click_rect = self.active_bar_rect.map(|rect| rect.expand(4.0));
         let raw_pointer_pos = self.raw_pointer_pos;
+        let track_rects = self.sessions[self.active_session_idx].track_rects.clone();
 
-        // 3. Global uncapture hotkey `Ctrl+Alt+Shift+Escape`: emit all 8 modifier key-ups +
-        //    `InputEvent::ReleaseAllKeys` BEFORE setting `captured = false`!
-        let release_capture = raw_input.events.iter().any(|event| {
-            matches!(
-                event,
-                egui::Event::Key {
-                    key: egui::Key::Escape,
-                    pressed: true,
-                    modifiers,
-                    ..
-                } if modifiers.ctrl && modifiers.alt && modifiers.shift
-            )
-        });
-        if release_capture {
-            self.release_captured_modifiers();
-            raw_input.events.retain(|event| {
-                !matches!(
-                    event,
-                    egui::Event::Key { .. }
-                        | egui::Event::Text(_)
-                        | egui::Event::Ime(_)
-                        | egui::Event::Paste(_)
-                )
+        // 3. Determine whether main window owns explicit capture. Hovering, moving, scrolling,
+        //    or gaining focus never engages capture; only clicking a ready remote frame does.
+        let captured_on_main = self
+            .input_targets
+            .captured_target()
+            .is_some_and(|t| matches!(t.window, WindowInstance::Main));
+        let mut engage_on_click = None;
+        if !captured_on_main {
+            engage_on_click = raw_input.events.iter().find_map(|event| match event {
+                egui::Event::PointerButton {
+                    pos, pressed: true, ..
+                } if !pin_bar_click_rect.is_some_and(|rect| rect.contains(*pos)) => {
+                    self.current_main_ready_target(Some(*pos))
+                }
+                _ => None,
             });
+            if let Some(target) = engage_on_click {
+                self.engage_window_capture(target);
+            }
+        }
+        let main_is_captured = engage_on_click.is_some()
+            || self
+                .input_targets
+                .captured_target()
+                .is_some_and(|t| matches!(t.window, WindowInstance::Main));
+
+        if !main_is_captured {
+            // While uncaptured, still recognize operator hotkeys (`⌃⌥⇧ + key`) without touching
+            // ordinary keys or local Mac shortcuts.
+            let (actions, consumed) =
+                self.mac_keymap
+                    .process_events(&raw_input.events, mapping, false, false, None);
+            let mut idx = 0usize;
+            raw_input.events.retain(|_| {
+                let drop = consumed.get(idx).copied().unwrap_or(false);
+                idx += 1;
+                !drop
+            });
+            for act in actions {
+                if let PipelineAction::Operator(op) = act {
+                    self.execute_operator_action(op, WindowInstance::Main);
+                }
+            }
             return;
         }
 
-        let track_rects = self.sessions[self.active_session_idx].track_rects.clone();
         if track_rects.is_empty() {
             return;
         }
 
-        // 4. First-click capture fix: clicking inside ANY remote screen tile starts capturing AND
-        //    falls straight through so the very first click is forwarded to that exact screen tile
-        //    instead of being swallowed!
-        if !self.sessions[self.active_session_idx].captured {
-            let clicked_tile = raw_input.events.iter().find_map(|event| match event {
-                egui::Event::PointerButton {
-                    pos, pressed: true, ..
-                } => {
-                    if pin_bar_click_rect.is_some_and(|rect| rect.contains(*pos)) {
-                        None
-                    } else {
-                        map_pointer_to_tile(&track_rects, *pos)
-                    }
-                }
-                _ => None,
-            });
-            if let Some((_, surface_id, _, _, _)) = clicked_tile {
-                let active = &mut self.sessions[self.active_session_idx];
-                active.captured = true;
-                active.surface_id = surface_id;
-            } else {
-                return;
-            }
-        }
+        let current_target = self.input_targets.captured_target();
+        let active_sid = self.sessions[self.active_session_idx].session_id;
 
-        // 5. Translate pointer events per hovered monitor tile, keyboard/IME events, and Paste events!
+        // 4. Process pointer events directly against ready tiles (preserving intra-session cross-
+        //    viewport drags) while collecting keyboard/shortcut/copy/cut/paste/IME events in their
+        //    original arrival order for `MacInputPipeline`.
         let mut pointer_events: Vec<InputEvent> = Vec::new();
-        let mut key_and_text_events: Vec<InputEvent> = Vec::new();
-        let mut pasted_texts: Vec<String> = Vec::new();
+        let mut non_pointer_events: Vec<egui::Event> = Vec::new();
+        let mut non_pointer_indices: Vec<usize> = Vec::new();
+        let mut drop_mask = vec![false; raw_input.events.len()];
+        let mut drag_updates: Vec<(bool, prismadesk_proto::MouseButton, u32)> = Vec::new();
 
         {
             let active = &mut self.sessions[self.active_session_idx];
@@ -7123,217 +8311,279 @@ impl eframe::App for DesktopApp {
             let main_origin = active.main_viewport_inner_origin;
             let global_surfaces = &active.global_surface_rects;
 
-            raw_input.events.retain(|event| match event {
-                egui::Event::PointerMoved(pos) => {
-                    let dragging = drag_buttons_down > 0;
-                    if !dragging && pin_bar_click_rect.is_some_and(|rect| rect.contains(*pos)) {
-                        true
-                    } else if let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
-                        map_pointer_to_tile(&track_rects, *pos)
-                    {
-                        active_surface = surface_id;
-                        let translated = input::translate_with_clamp(
-                            std::slice::from_ref(event),
-                            tile_rect,
-                            surface_id,
-                            &mut pointer,
-                            dragging,
-                        );
-                        pointer_events.extend(translated);
-                        false
-                    } else if dragging
-                        && let Some(origin) = main_origin
-                        && let Some((target_surface, norm_x, norm_y)) =
-                            resolve_cross_viewport_drag_point(
-                                origin + pos.to_vec2(),
-                                active_surface as u32,
-                                global_surfaces,
-                            )
-                    {
-                        active_surface = target_surface;
-                        pointer.set_last_position(Some(*pos));
-                        pointer_events.push(InputEvent::MouseMoveAbsolute {
-                            surface_id: target_surface,
-                            norm_x,
-                            norm_y,
-                        });
-                        false
-                    } else if dragging
-                        && let Some((_tid, surface_id, tile_rect)) = track_rects
-                            .iter()
-                            .find(|(_, (sid, _))| u64::from(*sid) == active_surface)
-                            .map(|(&tid, &(sid, rect))| (tid, u64::from(sid), rect))
-                    {
-                        let translated = input::translate_with_clamp(
-                            std::slice::from_ref(event),
-                            tile_rect,
-                            surface_id,
-                            &mut pointer,
-                            true,
-                        );
-                        pointer_events.extend(translated);
-                        false
-                    } else {
-                        true
-                    }
-                }
-                egui::Event::PointerButton {
-                    pos,
-                    button,
-                    pressed,
-                    ..
-                } => {
-                    let dragging = drag_buttons_down > 0;
-                    let is_release = !*pressed;
-                    if !(dragging && is_release)
-                        && pin_bar_click_rect.is_some_and(|rect| rect.contains(*pos))
-                    {
-                        true
-                    } else if let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
-                        map_pointer_to_tile(&track_rects, *pos)
-                    {
-                        if *pressed {
-                            drag_buttons_down += 1;
-                        } else {
-                            drag_buttons_down = drag_buttons_down.saturating_sub(1);
+            for (ev_idx, event) in raw_input.events.iter().enumerate() {
+                match event {
+                    egui::Event::PointerMoved(pos) => {
+                        let dragging = drag_buttons_down > 0;
+                        if !dragging && pin_bar_click_rect.is_some_and(|rect| rect.contains(*pos)) {
+                            continue;
+                        } else if let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
+                            map_pointer_to_tile(&track_rects, *pos)
+                        {
+                            active_surface = surface_id;
+                            let translated = input::translate_with_clamp(
+                                std::slice::from_ref(event),
+                                tile_rect,
+                                surface_id,
+                                &mut pointer,
+                                dragging,
+                            );
+                            pointer_events.extend(translated);
+                            drop_mask[ev_idx] = true;
+                        } else if dragging
+                            && let Some(origin) = main_origin
+                            && let Some((target_surface, norm_x, norm_y)) =
+                                resolve_cross_viewport_drag_point(
+                                    origin + pos.to_vec2(),
+                                    active_surface as u32,
+                                    global_surfaces,
+                                )
+                        {
+                            active_surface = target_surface;
+                            pointer.set_last_position(Some(*pos));
+                            pointer_events.push(InputEvent::MouseMoveAbsolute {
+                                surface_id: target_surface,
+                                norm_x,
+                                norm_y,
+                            });
+                            drop_mask[ev_idx] = true;
+                        } else if dragging
+                            && let Some((_tid, surface_id, tile_rect)) = track_rects
+                                .iter()
+                                .find(|(_, (sid, _))| u64::from(*sid) == active_surface)
+                                .map(|(&tid, &(sid, rect))| (tid, u64::from(sid), rect))
+                        {
+                            let translated = input::translate_with_clamp(
+                                std::slice::from_ref(event),
+                                tile_rect,
+                                surface_id,
+                                &mut pointer,
+                                true,
+                            );
+                            pointer_events.extend(translated);
+                            drop_mask[ev_idx] = true;
                         }
-                        active_surface = surface_id;
-                        let translated = input::translate_with_clamp(
-                            std::slice::from_ref(event),
-                            tile_rect,
-                            surface_id,
-                            &mut pointer,
-                            dragging && is_release,
-                        );
-                        pointer_events.extend(translated);
-                        false
-                    } else if dragging
-                        && is_release
-                        && let Some(origin) = main_origin
-                        && let Some((target_surface, norm_x, norm_y)) =
-                            resolve_cross_viewport_drag_point(
-                                origin + pos.to_vec2(),
-                                active_surface as u32,
-                                global_surfaces,
-                            )
-                    {
-                        drag_buttons_down = drag_buttons_down.saturating_sub(1);
-                        active_surface = target_surface;
-                        pointer.set_last_position(Some(*pos));
-                        pointer_events.push(InputEvent::MouseMoveAbsolute {
-                            surface_id: target_surface,
-                            norm_x,
-                            norm_y,
+                    }
+                    egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        ..
+                    } => {
+                        let dragging = drag_buttons_down > 0;
+                        let is_release = !*pressed;
+                        if !(dragging && is_release)
+                            && pin_bar_click_rect.is_some_and(|rect| rect.contains(*pos))
+                        {
+                            continue;
+                        } else if let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
+                            map_pointer_to_tile(&track_rects, *pos)
+                        {
+                            if *pressed {
+                                drag_buttons_down += 1;
+                            } else {
+                                drag_buttons_down = drag_buttons_down.saturating_sub(1);
+                            }
+                            active_surface = surface_id;
+                            drag_updates.push((
+                                *pressed,
+                                input::mouse_button(*button),
+                                surface_id as u32,
+                            ));
+                            let translated = input::translate_with_clamp(
+                                std::slice::from_ref(event),
+                                tile_rect,
+                                surface_id,
+                                &mut pointer,
+                                dragging && is_release,
+                            );
+                            pointer_events.extend(translated);
+                            drop_mask[ev_idx] = true;
+                        } else if dragging
+                            && is_release
+                            && let Some(origin) = main_origin
+                            && let Some((target_surface, norm_x, norm_y)) =
+                                resolve_cross_viewport_drag_point(
+                                    origin + pos.to_vec2(),
+                                    active_surface as u32,
+                                    global_surfaces,
+                                )
+                        {
+                            drag_buttons_down = drag_buttons_down.saturating_sub(1);
+                            active_surface = target_surface;
+                            drag_updates.push((
+                                false,
+                                input::mouse_button(*button),
+                                target_surface as u32,
+                            ));
+                            pointer.set_last_position(Some(*pos));
+                            pointer_events.push(InputEvent::MouseMoveAbsolute {
+                                surface_id: target_surface,
+                                norm_x,
+                                norm_y,
+                            });
+                            pointer_events.push(InputEvent::MouseButton {
+                                surface_id: target_surface,
+                                button: input::mouse_button(*button),
+                                pressed: false,
+                            });
+                            drop_mask[ev_idx] = true;
+                        } else if dragging
+                            && is_release
+                            && let Some((_tid, surface_id, tile_rect)) = track_rects
+                                .iter()
+                                .find(|(_, (sid, _))| u64::from(*sid) == active_surface)
+                                .map(|(&tid, &(sid, rect))| (tid, u64::from(sid), rect))
+                        {
+                            drag_buttons_down = drag_buttons_down.saturating_sub(1);
+                            drag_updates.push((
+                                false,
+                                input::mouse_button(*button),
+                                surface_id as u32,
+                            ));
+                            let translated = input::translate_with_clamp(
+                                std::slice::from_ref(event),
+                                tile_rect,
+                                surface_id,
+                                &mut pointer,
+                                true,
+                            );
+                            pointer_events.extend(translated);
+                            drop_mask[ev_idx] = true;
+                        }
+                    }
+                    egui::Event::MouseWheel { .. } => {
+                        let over_pin_bar = pin_bar_click_rect.is_some_and(|rect| {
+                            raw_pointer_pos.is_some_and(|pos| rect.contains(pos))
                         });
-                        pointer_events.push(InputEvent::MouseButton {
-                            surface_id: target_surface,
-                            button: input::mouse_button(*button),
-                            pressed: false,
-                        });
-                        false
-                    } else if dragging
-                        && is_release
-                        && let Some((_tid, surface_id, tile_rect)) = track_rects
-                            .iter()
-                            .find(|(_, (sid, _))| u64::from(*sid) == active_surface)
-                            .map(|(&tid, &(sid, rect))| (tid, u64::from(sid), rect))
-                    {
-                        drag_buttons_down = drag_buttons_down.saturating_sub(1);
-                        let translated = input::translate_with_clamp(
-                            std::slice::from_ref(event),
-                            tile_rect,
-                            surface_id,
-                            &mut pointer,
-                            true,
-                        );
-                        pointer_events.extend(translated);
-                        false
-                    } else {
-                        true
+                        if over_pin_bar {
+                            continue;
+                        } else if let Some(last_pos) = pointer.last_position()
+                            && let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
+                                map_pointer_to_tile(&track_rects, last_pos)
+                        {
+                            active_surface = surface_id;
+                            let translated = input::translate(
+                                std::slice::from_ref(event),
+                                tile_rect,
+                                surface_id,
+                                &mut pointer,
+                            );
+                            pointer_events.extend(translated);
+                            drop_mask[ev_idx] = true;
+                        }
                     }
-                }
-                egui::Event::MouseWheel { .. } => {
-                    let over_pin_bar = pin_bar_click_rect
-                        .is_some_and(|rect| raw_pointer_pos.is_some_and(|pos| rect.contains(pos)));
-                    if over_pin_bar {
-                        true
-                    } else if let Some(last_pos) = pointer.last_position()
-                        && let Some((_tid, surface_id, tile_rect, _nx, _ny)) =
-                            map_pointer_to_tile(&track_rects, last_pos)
-                    {
-                        active_surface = surface_id;
-                        let translated = input::translate(
+                    egui::Event::PointerGone => {
+                        let dummy_rect = egui::Rect::ZERO;
+                        let _ = input::translate(
                             std::slice::from_ref(event),
-                            tile_rect,
-                            surface_id,
+                            dummy_rect,
+                            active_surface,
                             &mut pointer,
                         );
-                        pointer_events.extend(translated);
-                        false
-                    } else {
-                        true
+                        drop_mask[ev_idx] = true;
                     }
-                }
-                egui::Event::PointerGone => {
-                    // PointerGone carries no position; reuse the current active surface.
-                    let dummy_rect = egui::Rect::ZERO;
-                    let _ = input::translate(
-                        std::slice::from_ref(event),
-                        dummy_rect,
-                        active_surface,
-                        &mut pointer,
-                    );
-                    false
-                }
-                egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Ime(_) => {
-                    // Keyboard events have no tile coordinate; `input::translate` only needs a
-                    // non-degenerate rect and routes them to `active_surface`.
-                    let dummy_rect =
-                        egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0));
-                    let translated = input::translate(
-                        std::slice::from_ref(event),
-                        dummy_rect,
-                        active_surface,
-                        &mut pointer,
-                    );
-                    key_and_text_events.extend(translated);
-                    false
-                }
-                egui::Event::Paste(text) => {
-                    // Policy and display-switch pause are evaluated per target during dispatch,
-                    // so Off or switching tabs never receive the payload or the synthesized paste
-                    // keystroke while other tabs still can.
-                    if !text.is_empty() {
-                        pasted_texts.push(text.clone());
+                    egui::Event::Key { .. }
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Paste(_)
+                    | egui::Event::Ime(_)
+                    | egui::Event::Text(_) => {
+                        non_pointer_events.push(event.clone());
+                        non_pointer_indices.push(ev_idx);
                     }
-                    false
+                    _ => {}
                 }
-                _ => true,
-            });
-
+            }
             active.surface_id = active_surface;
             active.pointer = pointer;
         }
 
-        // Send exact per-screen pointer events to the active session only while that session
-        // is `Connected`; failed or disconnected sessions never receive pointer or release events.
+        for (pressed, btn, did) in drag_updates {
+            if pressed {
+                let drag = self.active_drag.get_or_insert_with(|| ActiveDragState {
+                    session: active_sid,
+                    origin_window: WindowInstance::Main,
+                    origin_display_id: did,
+                    buttons: Vec::new(),
+                });
+                drag.press(btn);
+            } else if let Some(drag) = &mut self.active_drag
+                && drag.release(btn)
+            {
+                self.active_drag = None;
+            }
+        }
+
+        let (pipeline_actions, consumed) = self.mac_keymap.process_events(
+            &non_pointer_events,
+            mapping,
+            false,
+            true,
+            current_target,
+        );
+        for (k, &is_consumed) in consumed.iter().enumerate() {
+            if is_consumed {
+                drop_mask[non_pointer_indices[k]] = true;
+            }
+        }
+        let mut ev_idx = 0usize;
+        raw_input.events.retain(|_| {
+            let drop = drop_mask.get(ev_idx).copied().unwrap_or(false);
+            ev_idx += 1;
+            !drop
+        });
+
+        // Send pointer events to the active session first.
         if !pointer_events.is_empty() {
             self.dispatch_coalesced_input_batch(self.active_session_idx, false, &pointer_events);
         }
 
-        // Handle OS paste (`Ctrl+V` / `Cmd+V`): push clipboard text through each target's
-        // checked clipboard interface, then synthesize `V` only for targets that queued it.
-        if !pasted_texts.is_empty() {
-            self.dispatch_pasted_texts(pasted_texts);
+        // Flush ordered keyboard, shortcut, copy/cut confirmation, smart-paste, and operator
+        // actions strictly in arrival order so pastes and surrounding keys never reorder.
+        let mut pending_remote: Vec<InputEvent> = Vec::new();
+        let flush_remote = |this: &mut Self, pending: &mut Vec<InputEvent>| {
+            if pending.is_empty() {
+                return;
+            }
+            let batch = std::mem::take(pending);
+            if let Some((active_idx, broadcast)) = this.input_dispatch_target() {
+                this.dispatch_ordered_input(active_idx, broadcast, &batch);
+            }
+        };
+        for act in pipeline_actions {
+            match act {
+                PipelineAction::RemoteInput(ev) => pending_remote.push(ev),
+                PipelineAction::RemoteCopyTriggered | PipelineAction::RemoteCutTriggered => {
+                    flush_remote(self, &mut pending_remote);
+                    let local_seq = self.local_clipboard.change_count();
+                    let now = Instant::now();
+                    if let Some((target_idx, _)) = self.input_dispatch_target()
+                        && let Some(viewer) = self.sessions.get_mut(target_idx)
+                    {
+                        viewer.clipboard_tracker.note_remote_copy_triggered(
+                            WindowInstance::Main,
+                            local_seq,
+                            now,
+                        );
+                    }
+                }
+                PipelineAction::SmartPaste => {
+                    flush_remote(self, &mut pending_remote);
+                    self.trigger_smart_paste(WindowInstance::Main);
+                }
+                PipelineAction::Operator(op) => {
+                    flush_remote(self, &mut pending_remote);
+                    self.execute_operator_action(op, WindowInstance::Main);
+                }
+                PipelineAction::DismissMenu => {
+                    flush_remote(self, &mut pending_remote);
+                    self.menu_dismiss.arm_escape();
+                    self.open_or_switch_session_popover(None, WindowInstance::Main);
+                }
+            }
         }
-
-        // Dispatch keyboard and IME events through the per-session pause filter to the focused
-        // target, or across ALL sessions in Broadcast Mode; paused focus sends nothing.
-        if !key_and_text_events.is_empty()
-            && let Some((active_idx, broadcast)) = self.input_dispatch_target()
-        {
-            self.dispatch_input_batch(active_idx, broadcast, &key_and_text_events);
-        }
+        flush_remote(self, &mut pending_remote);
     }
 
     /// Gracefully preempts active host sessions, stops the host agent, and sweeps any persisted
@@ -7453,19 +8703,7 @@ impl GrabbedEventSink for DesktopApp {
                 }
             }
             OperatorHotkeyAction::PullRemoteClipboard => {
-                for idx in self.routed_operator_target_indices() {
-                    let Some(v) = self.sessions.get_mut(idx) else {
-                        continue;
-                    };
-                    if v.clipboard_policy == ClipboardPolicy::Disabled {
-                        continue;
-                    }
-                    v.allow_next_clipboard_pull = true;
-                    let _ = v
-                        .remote
-                        .session
-                        .request_remote_clipboard(ClipboardFormatKind::PlainText);
-                }
+                self.trigger_manual_pull_clipboard(WindowInstance::Main, None);
             }
             OperatorHotkeyAction::PushLocalClipboard => {
                 self.push_local_clipboard_to_targets();
@@ -13220,6 +14458,7 @@ mod tests {
             password: String::new(),
             label: "Host A".into(),
             pinned_host_pubkey: None,
+            known_lan_platform: None,
         };
         let resolve = |signaling: Option<&str>| Some(signaling.unwrap_or(endpoint).to_string());
 
@@ -13299,6 +14538,7 @@ mod tests {
             password: String::new(),
             label: "Host B".into(),
             pinned_host_pubkey: None,
+            known_lan_platform: None,
         };
         let target_b = manual_pin_target_for_retry_from_peers(&peers, &resolve, &request_b)
             .expect("unpinned host-b peer yields its own target");
@@ -13448,6 +14688,7 @@ mod tests {
             password: String::new(),
             label: "host-a".into(),
             pinned_host_pubkey: None,
+            known_lan_platform: None,
         };
         let result: Result<ViewerSession, String> =
             Err("连接失败：宿主采集或编码失败（encoder initialization failed）".into());
@@ -15371,6 +16612,7 @@ mod tests {
             password: "pw".into(),
             label: "host".into(),
             pinned_host_pubkey: None,
+            known_lan_platform: None,
         };
         let recovery_key = RecoveryKey::new(&route, 1);
         let remote = crate::viewer::test_viewer_session(
@@ -15440,6 +16682,7 @@ mod tests {
             clipboard_policy: ClipboardPolicy::Bidirectional,
             allow_next_clipboard_pull: false,
             last_clipboard_chars: None,
+            clipboard_tracker: SessionClipboardTracker::default(),
             track_error_reset_at: BTreeMap::new(),
             pending_auto_launch_projection: false,
         }

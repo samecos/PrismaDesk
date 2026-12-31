@@ -31,6 +31,8 @@ mod audio_out;
 mod av1;
 /// Per-target local clipboard dispatch with policy, size and queue result accounting.
 mod clipboard_dispatch;
+/// Mac clipboard synchronization, echo suppression, copy/pull tracking and reliable paste coordinator.
+mod clipboard_sync;
 /// Persistent client settings: identity, role mode, password, server and peers.
 mod config;
 /// Multi-track video decoding for the connecting side.
@@ -47,8 +49,12 @@ mod hotkey_grab;
 mod input;
 /// Stable session identifiers and focus-aware input targeting across cockpit and satellite windows.
 mod input_target;
+/// Replaceable local plain-text clipboard interface (`NSPasteboard` on macOS, Win32 on Windows).
+mod local_clipboard;
 /// Native local-display enumeration used when reconciling the host topology.
 mod local_displays;
+/// Shared macOS keyboard shortcut, operator-chord, gesture-dedup, and IME pipeline.
+mod mac_keymap;
 /// macOS zero-copy IOSurface-backed `GL_TEXTURE_RECTANGLE` presenter for `egui_glow`.
 #[cfg(target_os = "macos")]
 mod macos_gl_surface;

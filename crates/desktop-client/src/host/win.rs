@@ -164,8 +164,12 @@ pub struct WinBackend {
     input: Arc<Mutex<Win32InputInjector>>,
     /// Local power / SAS command executor, in dry-run mode as set by `PowerManager::new`.
     power: PowerManager,
-    /// Local host clipboard bridge.
-    clipboard: WinClipboardManager,
+    /// Local host clipboard bridge shared with the serial input/paste worker.
+    clipboard: Arc<Mutex<WinClipboardManager>>,
+    /// Per-session bounded deduplication cache for `PasteText`.
+    paste_cache: Arc<Mutex<prismadesk_host::clipboard_paste::PasteRequestCache>>,
+    /// Monotonic epoch bumped whenever an emergency `ReleaseAllKeys` arrives.
+    emergency_release_epoch: Arc<std::sync::atomic::AtomicU64>,
     /// Audio loopback capturer; `None` when disabled or in dry-run mode.
     audio: Option<Box<dyn AudioCaptureBackend>>,
     /// Whether audio capture is enabled for this session.
@@ -271,7 +275,11 @@ impl WinBackend {
                 gdi_last_frame_ids: BTreeMap::new(),
                 input: Arc::new(parking_lot::Mutex::new(input)),
                 power,
-                clipboard: WinClipboardManager::new().with_dry_run(dry_run),
+                clipboard: Arc::new(Mutex::new(WinClipboardManager::new().with_dry_run(dry_run))),
+                paste_cache: Arc::new(Mutex::new(
+                    prismadesk_host::clipboard_paste::PasteRequestCache::new(),
+                )),
+                emergency_release_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
                 audio: (!dry_run)
                     .then(|| create_best_audio_capturer(AudioCaptureConfig::default())),
                 audio_enabled: !dry_run,
@@ -335,7 +343,11 @@ impl WinBackend {
             gdi_last_frame_ids: BTreeMap::new(),
             input: Arc::new(parking_lot::Mutex::new(input)),
             power,
-            clipboard: WinClipboardManager::new().with_dry_run(dry_run),
+            clipboard: Arc::new(Mutex::new(WinClipboardManager::new().with_dry_run(dry_run))),
+            paste_cache: Arc::new(Mutex::new(
+                prismadesk_host::clipboard_paste::PasteRequestCache::new(),
+            )),
+            emergency_release_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             audio: (!dry_run).then(|| create_best_audio_capturer(AudioCaptureConfig::default())),
             audio_enabled: !dry_run,
             pending_dxgi_observation_id: None,
@@ -1973,6 +1985,67 @@ impl HostBackend for WinBackend {
         }))
     }
 
+    fn supports_clipboard_paste_v1(&self) -> bool {
+        true
+    }
+
+    fn host_platform(&self) -> Option<prismadesk_proto::HostPlatform> {
+        Some(prismadesk_proto::HostPlatform::Windows)
+    }
+
+    fn paste_fast_path(
+        &self,
+    ) -> Option<Arc<dyn Fn(u64, &str) -> prismadesk_proto::PasteTextStatus + Send + Sync>> {
+        let clipboard = Arc::clone(&self.clipboard);
+        let input = Arc::clone(&self.input);
+        let cache = Arc::clone(&self.paste_cache);
+        let epoch = Arc::clone(&self.emergency_release_epoch);
+        Some(Arc::new(move |request_id: u64, text: &str| {
+            let mut cache = cache.lock();
+            let mut ops = prismadesk_host::clipboard_paste::WinPasteHostOps {
+                clipboard: &clipboard,
+                input: &input,
+                emergency_release_epoch: &epoch,
+            };
+            prismadesk_host::clipboard_paste::execute_paste_text_request(
+                true,
+                request_id,
+                text,
+                &mut cache,
+                &mut ops,
+                Instant::now(),
+            )
+        }))
+    }
+
+    fn execute_paste_text(
+        &mut self,
+        request_id: u64,
+        text: &str,
+    ) -> prismadesk_proto::PasteTextStatus {
+        let mut cache = self.paste_cache.lock();
+        let mut ops = prismadesk_host::clipboard_paste::WinPasteHostOps {
+            clipboard: &self.clipboard,
+            input: &self.input,
+            emergency_release_epoch: &self.emergency_release_epoch,
+        };
+        prismadesk_host::clipboard_paste::execute_paste_text_request(
+            true,
+            request_id,
+            text,
+            &mut cache,
+            &mut ops,
+            Instant::now(),
+        )
+    }
+
+    fn emergency_release_notifier(&self) -> Option<Arc<dyn Fn() + Send + Sync>> {
+        let epoch = Arc::clone(&self.emergency_release_epoch);
+        Some(Arc::new(move || {
+            epoch.fetch_add(1, Ordering::AcqRel);
+        }))
+    }
+
     /// Returns how many input events have been injected (or recorded in dry-run mode).
     fn injected_input_count(&self) -> u64 {
         self.input.lock().injected_count()
@@ -2235,6 +2308,7 @@ impl HostBackend for WinBackend {
     /// Returns the clipboard manager error as a string.
     fn set_clipboard(&mut self, payload: ClipboardPayload) -> Result<(), String> {
         self.clipboard
+            .lock()
             .write_payload(&payload)
             .map_err(|e| e.to_string())
     }
@@ -2249,6 +2323,7 @@ impl HostBackend for WinBackend {
         format: ClipboardFormatKind,
     ) -> Result<Option<ClipboardPayload>, String> {
         self.clipboard
+            .lock()
             .read_format(format)
             .map_err(|e| e.to_string())
     }
@@ -2257,7 +2332,8 @@ impl HostBackend for WinBackend {
     fn poll_clipboard_change(
         &mut self,
     ) -> Option<(u64, Vec<ClipboardFormatKind>, u64, ClipboardPayload)> {
-        let ch = self.clipboard.poll_change()?;
+        let mut clip = self.clipboard.try_lock()?;
+        let ch = clip.poll_change()?;
         Some((ch.sequence, ch.formats, ch.byte_len, ch.payload))
     }
 
@@ -3887,7 +3963,11 @@ mod tests {
             gdi_last_frame_ids: BTreeMap::new(),
             input: Arc::new(parking_lot::Mutex::new(input)),
             power: PowerManager::new(true),
-            clipboard: WinClipboardManager::new().with_dry_run(true),
+            clipboard: Arc::new(Mutex::new(WinClipboardManager::new().with_dry_run(true))),
+            paste_cache: Arc::new(Mutex::new(
+                prismadesk_host::clipboard_paste::PasteRequestCache::new(),
+            )),
+            emergency_release_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             audio: None,
             audio_enabled: false,
             pending_dxgi_observation_id: None,
@@ -5397,7 +5477,11 @@ mod tests {
             gdi_last_frame_ids: BTreeMap::new(),
             input: Arc::new(parking_lot::Mutex::new(input)),
             power: PowerManager::new(true),
-            clipboard: WinClipboardManager::new().with_dry_run(true),
+            clipboard: Arc::new(Mutex::new(WinClipboardManager::new().with_dry_run(true))),
+            paste_cache: Arc::new(Mutex::new(
+                prismadesk_host::clipboard_paste::PasteRequestCache::new(),
+            )),
+            emergency_release_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             audio: None,
             audio_enabled: false,
             pending_dxgi_observation_id: None,
@@ -6120,7 +6204,11 @@ mod tests {
             gdi_last_frame_ids: BTreeMap::new(),
             input: Arc::new(parking_lot::Mutex::new(input)),
             power: PowerManager::new(true),
-            clipboard: WinClipboardManager::new().with_dry_run(true),
+            clipboard: Arc::new(Mutex::new(WinClipboardManager::new().with_dry_run(true))),
+            paste_cache: Arc::new(Mutex::new(
+                prismadesk_host::clipboard_paste::PasteRequestCache::new(),
+            )),
+            emergency_release_epoch: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             audio: None,
             audio_enabled: false,
             pending_dxgi_observation_id: None,

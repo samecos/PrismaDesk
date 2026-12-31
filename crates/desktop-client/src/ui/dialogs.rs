@@ -765,6 +765,7 @@ impl DesktopApp {
                     password: String::new(),
                     label: label.clone(),
                     pinned_host_pubkey: None,
+                    known_lan_platform: None,
                 };
                 self.initiate_credentialed_connect(
                     storage_key,

@@ -6,7 +6,144 @@
 //! pure state machine for both so the UI can resolve a target, detect unattributed focus and
 //! release held inputs when ownership moves.
 
-use prismadesk_proto::InputEvent;
+use prismadesk_proto::{InputEvent, MouseButton};
+
+/// Concrete local window instance presenting a remote surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WindowInstance {
+    /// Main cockpit viewport.
+    Main,
+    /// Secondary satellite viewport identified by session, display, and monotonically increasing lifecycle.
+    Satellite {
+        session: SessionId,
+        display_id: u32,
+        lifecycle: u64,
+    },
+}
+
+/// Complete remote input target binding session, window instance, display, and frame generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ControlTarget {
+    pub session: SessionId,
+    pub window: WindowInstance,
+    pub display_id: u32,
+    pub binding_generation: u64,
+}
+
+/// User-facing keyboard/mouse ownership state shared by the main window and every satellite bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlOwnership {
+    /// Input stays on the local Mac.
+    LocalMac,
+    /// Input is actively captured by a verified remote target.
+    RemoteActive(ControlTarget),
+    /// A local menu/popover is open; ordinary forwarding is temporarily paused.
+    MenuPaused,
+}
+
+/// Snapshot captured the first time a local menu opens (switching between menus reuses it).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuPauseSnapshot {
+    pub was_captured: bool,
+    pub target: Option<ControlTarget>,
+    pub focus_owner: Option<FocusOwner>,
+    pub broadcast_enabled: bool,
+    pub broadcast_targets: Vec<SessionId>,
+    pub invalidated: bool,
+}
+
+/// Target resolution for explicit menu commands (independent of ordinary input menu-pause).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MenuCommandTarget {
+    pub primary_session: Option<SessionId>,
+    pub broadcast: bool,
+    pub target_sessions: Vec<SessionId>,
+}
+
+/// Tracks an active mouse drag gesture so intra-session cross-viewport drags stay continuous.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveDragState {
+    pub session: SessionId,
+    pub origin_window: WindowInstance,
+    pub origin_display_id: u32,
+    pub buttons: Vec<MouseButton>,
+}
+
+impl ActiveDragState {
+    pub fn press(&mut self, button: MouseButton) {
+        if !self.buttons.contains(&button) {
+            self.buttons.push(button);
+        }
+    }
+
+    /// Removes `button` and returns `true` when no dragged buttons remain.
+    pub fn release(&mut self, button: MouseButton) -> bool {
+        if let Some(pos) = self.buttons.iter().position(|b| *b == button) {
+            self.buttons.remove(pos);
+        }
+        self.buttons.is_empty()
+    }
+}
+
+/// Tracks the closing gesture of a local menu so its key-up or button-up never leaks remotely.
+#[derive(Debug, Default, Clone)]
+pub struct MenuDismissSuppression {
+    pub swallow_escape_up: bool,
+    pub swallow_pointer_buttons: Vec<egui::PointerButton>,
+}
+
+impl MenuDismissSuppression {
+    pub fn arm_escape(&mut self) {
+        self.swallow_escape_up = true;
+    }
+
+    pub fn arm_pointer_button(&mut self, button: egui::PointerButton) {
+        if !self.swallow_pointer_buttons.contains(&button) {
+            self.swallow_pointer_buttons.push(button);
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.swallow_escape_up = false;
+        self.swallow_pointer_buttons.clear();
+    }
+
+    pub fn consume_event(&mut self, event: &egui::Event) -> bool {
+        match event {
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                pressed: false,
+                ..
+            } if self.swallow_escape_up => {
+                self.swallow_escape_up = false;
+                true
+            }
+            egui::Event::Key {
+                key: egui::Key::Escape,
+                repeat: true,
+                pressed: true,
+                ..
+            } if self.swallow_escape_up => true,
+            egui::Event::PointerButton {
+                button,
+                pressed: false,
+                ..
+            } => {
+                if let Some(pos) = self
+                    .swallow_pointer_buttons
+                    .iter()
+                    .position(|b| b == button)
+                {
+                    self.swallow_pointer_buttons.remove(pos);
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => false,
+        }
+    }
+}
 
 /// Stable identifier assigned to a connected session tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -73,7 +210,6 @@ pub fn is_release_event(event: &InputEvent) -> bool {
     )
 }
 
-
 /// Which targets must receive a fail-safe release batch when input ownership transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReleaseTargets {
@@ -129,8 +265,15 @@ pub struct InputTargetState {
     active: Option<SessionId>,
     /// Satellite window that most recently claimed focus, if any.
     satellite_focus: Option<(SessionId, u32)>,
+    /// Lifecycle generation of the focused satellite window, protecting against late blur events
+    /// from destroyed previous instances.
+    satellite_focus_lifecycle: Option<u64>,
     /// Whether the main cockpit window currently claims OS focus.
     main_focused: bool,
+    /// Explicit capture intent independent of raw OS window focus.
+    captured_target: Option<ControlTarget>,
+    /// Snapshot captured when the first local menu/popover opened.
+    menu_pause: Option<MenuPauseSnapshot>,
 }
 
 impl Default for InputTargetState {
@@ -140,13 +283,16 @@ impl Default for InputTargetState {
 }
 
 impl InputTargetState {
-    /// Creates an empty state with the main cockpit window assumed focused.
+    /// Creates an empty state with the main cockpit window assumed focused and input kept locally.
     pub fn new() -> Self {
         Self {
             sessions: Vec::new(),
             active: None,
             satellite_focus: None,
+            satellite_focus_lifecycle: None,
             main_focused: true,
+            captured_target: None,
+            menu_pause: None,
         }
     }
 
@@ -180,6 +326,16 @@ impl InputTargetState {
         self.sessions.remove(pos);
         if self.satellite_focus.is_some_and(|(sid, _)| sid == id) {
             self.satellite_focus = None;
+            self.satellite_focus_lifecycle = None;
+        }
+        if self.captured_target.is_some_and(|t| t.session == id) {
+            self.captured_target = None;
+        }
+        if let Some(pause) = &mut self.menu_pause
+            && (pause.target.is_some_and(|t| t.session == id)
+                || pause.broadcast_targets.contains(&id))
+        {
+            pause.invalidated = true;
         }
         if self.active == Some(id) {
             self.active = self
@@ -194,6 +350,10 @@ impl InputTargetState {
     /// Selects the tab with stable id `id` when it is connected.
     pub fn set_active(&mut self, id: SessionId) {
         if self.sessions.contains(&id) {
+            if self.active != Some(id) {
+                self.captured_target = None;
+                self.invalidate_menu_pause();
+            }
             self.active = Some(id);
         }
     }
@@ -203,6 +363,9 @@ impl InputTargetState {
         self.sessions.clear();
         self.active = None;
         self.satellite_focus = None;
+        self.satellite_focus_lifecycle = None;
+        self.captured_target = None;
+        self.menu_pause = None;
     }
 
     /// Records main cockpit window focus changes.
@@ -213,9 +376,17 @@ impl InputTargetState {
     pub fn on_main_focus(&mut self, focused: bool) {
         if focused {
             self.main_focused = true;
+            if self.satellite_focus.is_some() {
+                self.captured_target = None;
+            }
             self.satellite_focus = None;
+            self.satellite_focus_lifecycle = None;
         } else {
             self.main_focused = false;
+            if self.satellite_focus.is_none() {
+                self.captured_target = None;
+                self.invalidate_menu_pause();
+            }
         }
     }
 
@@ -223,11 +394,53 @@ impl InputTargetState {
     pub fn on_satellite_focus(&mut self, session: SessionId, display_id: u32, focused: bool) {
         if focused {
             if self.sessions.contains(&session) {
+                let changed = self.satellite_focus != Some((session, display_id));
                 self.satellite_focus = Some((session, display_id));
+                self.satellite_focus_lifecycle = None;
                 self.main_focused = false;
+                if changed && self.captured_target.is_some_and(|t| t.session != session) {
+                    self.captured_target = None;
+                    self.invalidate_menu_pause();
+                }
             }
         } else if self.satellite_focus == Some((session, display_id)) {
             self.satellite_focus = None;
+            self.satellite_focus_lifecycle = None;
+            self.captured_target = None;
+            self.invalidate_menu_pause();
+        }
+    }
+
+    /// Records a satellite window focus change tagged with window lifecycle so a late blur from a
+    /// destroyed previous window instance cannot clear focus owned by a rebuilt window.
+    pub fn on_satellite_focus_with_lifecycle(
+        &mut self,
+        session: SessionId,
+        display_id: u32,
+        lifecycle: u64,
+        focused: bool,
+    ) {
+        if focused {
+            if self.sessions.contains(&session) {
+                let same_instance = self.satellite_focus == Some((session, display_id))
+                    && self.satellite_focus_lifecycle == Some(lifecycle);
+                self.satellite_focus = Some((session, display_id));
+                self.satellite_focus_lifecycle = Some(lifecycle);
+                self.main_focused = false;
+                if !same_instance {
+                    self.captured_target = None;
+                    self.invalidate_menu_pause();
+                }
+            }
+        } else if self.satellite_focus == Some((session, display_id))
+            && self
+                .satellite_focus_lifecycle
+                .is_none_or(|cur| cur == lifecycle)
+        {
+            self.satellite_focus = None;
+            self.satellite_focus_lifecycle = None;
+            self.captured_target = None;
+            self.invalidate_menu_pause();
         }
     }
 
@@ -235,6 +448,364 @@ impl InputTargetState {
     pub fn clear_satellite_focus_for_session(&mut self, session: SessionId) {
         if self.satellite_focus.is_some_and(|(sid, _)| sid == session) {
             self.satellite_focus = None;
+            self.satellite_focus_lifecycle = None;
+            if self.captured_target.is_some_and(|t| t.session == session) {
+                self.captured_target = None;
+            }
+            self.invalidate_menu_pause();
+        }
+    }
+
+    /// Returns whether the user explicitly engaged remote keyboard/mouse capture.
+    pub fn is_captured(&self) -> bool {
+        self.captured_target.is_some()
+    }
+
+    /// Returns the currently captured remote target, if any.
+    pub fn captured_target(&self) -> Option<ControlTarget> {
+        self.captured_target
+    }
+
+    /// Returns whether a local menu/popover is currently pausing ordinary input forwarding.
+    pub fn is_menu_paused(&self) -> bool {
+        self.menu_pause.is_some()
+    }
+
+    /// Returns the current ownership status shown in main and satellite session bars.
+    pub fn ownership(&self) -> ControlOwnership {
+        if self.menu_pause.is_some() {
+            ControlOwnership::MenuPaused
+        } else if let Some(target) = self.captured_target {
+            ControlOwnership::RemoteActive(target)
+        } else {
+            ControlOwnership::LocalMac
+        }
+    }
+
+    /// Explicitly engages remote capture for `target` without sending any mouse click.
+    /// Does nothing while a local menu is open.
+    pub fn engage_capture(&mut self, target: ControlTarget) {
+        if self.menu_pause.is_some() || !self.sessions.contains(&target.session) {
+            return;
+        }
+        self.captured_target = Some(target);
+    }
+
+    /// Records main cockpit window focus changes while preserving capture across an active
+    /// intra-session cross-viewport drag.
+    pub fn on_main_focus_with_drag(
+        &mut self,
+        focused: bool,
+        active_drag_session: Option<SessionId>,
+    ) {
+        if focused {
+            self.main_focused = true;
+            if self.satellite_focus.is_some() {
+                let preserve = self.menu_pause.is_none()
+                    && active_drag_session.is_some()
+                    && self
+                        .captured_target
+                        .is_some_and(|t| Some(t.session) == active_drag_session);
+                if preserve {
+                    if let Some(target) = &mut self.captured_target {
+                        target.window = WindowInstance::Main;
+                    }
+                } else {
+                    self.captured_target = None;
+                }
+            }
+            self.satellite_focus = None;
+            self.satellite_focus_lifecycle = None;
+        } else {
+            self.on_main_focus(false);
+        }
+    }
+
+    /// Records a satellite window focus change tagged with lifecycle while preserving capture
+    /// across an active intra-session cross-viewport drag.
+    pub fn on_satellite_focus_with_drag(
+        &mut self,
+        session: SessionId,
+        display_id: u32,
+        lifecycle: u64,
+        focused: bool,
+        active_drag_session: Option<SessionId>,
+    ) {
+        if focused {
+            if self.sessions.contains(&session) {
+                let same_instance = self.satellite_focus == Some((session, display_id))
+                    && self.satellite_focus_lifecycle == Some(lifecycle);
+                let preserve = !same_instance
+                    && self.menu_pause.is_none()
+                    && active_drag_session == Some(session)
+                    && self.captured_target.is_some_and(|t| t.session == session);
+                self.satellite_focus = Some((session, display_id));
+                self.satellite_focus_lifecycle = Some(lifecycle);
+                self.main_focused = false;
+                if preserve {
+                    if let Some(target) = &mut self.captured_target {
+                        target.window = WindowInstance::Satellite {
+                            session,
+                            display_id,
+                            lifecycle,
+                        };
+                        target.display_id = display_id;
+                    }
+                } else if !same_instance {
+                    self.captured_target = None;
+                    self.invalidate_menu_pause();
+                }
+            }
+        } else {
+            self.on_satellite_focus_with_lifecycle(session, display_id, lifecycle, false);
+        }
+    }
+
+    /// Immediately hands control back to the local Mac, even while a local menu is open, and
+    /// cancels any pending menu-pause restore snapshot.
+    pub fn explicit_release(&mut self, broadcast: bool) -> ReleaseTargets {
+        let mut release = ReleaseTargets::None;
+        if let Some(pause) = self.menu_pause.take() {
+            if pause.was_captured {
+                release = if pause.broadcast_enabled || broadcast {
+                    ReleaseTargets::All
+                } else if let Some(t) = pause.target {
+                    ReleaseTargets::One(t.session)
+                } else {
+                    ReleaseTargets::None
+                };
+            }
+        }
+        if let Some(target) = self.captured_target.take() {
+            if broadcast || release == ReleaseTargets::All {
+                release = ReleaseTargets::All;
+            } else {
+                release = ReleaseTargets::One(target.session);
+            }
+        }
+        release
+    }
+
+    /// Temporarily pauses ordinary forwarding when opening a local menu. Switching between menus
+    /// preserves the first snapshot.
+    pub fn begin_menu_pause(
+        &mut self,
+        broadcast: bool,
+        connected_sessions: &[SessionId],
+    ) -> ReleaseTargets {
+        if self.menu_pause.is_some() {
+            return ReleaseTargets::None;
+        }
+        let was_captured = self.captured_target.is_some();
+        let target = self.captured_target;
+        let focus_owner = self.focus_owner();
+        let release = if was_captured {
+            if broadcast {
+                ReleaseTargets::All
+            } else if let Some(t) = target {
+                ReleaseTargets::One(t.session)
+            } else {
+                ReleaseTargets::None
+            }
+        } else {
+            ReleaseTargets::None
+        };
+        self.menu_pause = Some(MenuPauseSnapshot {
+            was_captured,
+            target,
+            focus_owner,
+            broadcast_enabled: broadcast,
+            broadcast_targets: if broadcast {
+                connected_sessions.to_vec()
+            } else {
+                Vec::new()
+            },
+            invalidated: false,
+        });
+        release
+    }
+
+    /// Marks any active menu-pause snapshot ineligible for automatic resume after closing.
+    pub fn invalidate_menu_pause(&mut self) {
+        if let Some(pause) = &mut self.menu_pause {
+            pause.invalidated = true;
+        }
+    }
+
+    /// Closes the local menu and resumes remote capture iff every safety invariant still holds.
+    /// Returns `true` when capture was resumed automatically.
+    pub fn end_menu_pause(
+        &mut self,
+        broadcast: bool,
+        connected_sessions: &[SessionId],
+        current_ready_target: Option<ControlTarget>,
+    ) -> bool {
+        let Some(pause) = self.menu_pause.take() else {
+            return self.captured_target.is_some();
+        };
+        let can_resume = pause.was_captured
+            && !pause.invalidated
+            && pause.broadcast_enabled == broadcast
+            && (!broadcast || pause.broadcast_targets == connected_sessions)
+            && pause.focus_owner == self.focus_owner()
+            && match (pause.target, current_ready_target) {
+                (Some(prev), Some(cur)) => {
+                    prev.session == cur.session
+                        && prev.window == cur.window
+                        && prev.display_id == cur.display_id
+                        && prev.binding_generation == cur.binding_generation
+                }
+                _ => false,
+            };
+        if can_resume {
+            self.captured_target = current_ready_target;
+            true
+        } else {
+            self.captured_target = None;
+            false
+        }
+    }
+
+    /// Resolves explicit menu command targets using the pre-pause snapshot (when a menu is open)
+    /// so opening a menu does not disable manual clipboard/display buttons.
+    pub fn menu_command_target(
+        &self,
+        broadcast: bool,
+        connected_sessions: &[SessionId],
+    ) -> MenuCommandTarget {
+        let primary = self
+            .menu_pause
+            .as_ref()
+            .and_then(|p| p.target.map(|t| t.session))
+            .or_else(|| {
+                self.menu_pause.as_ref().and_then(|p| match p.focus_owner {
+                    Some(FocusOwner::Satellite { session, .. }) => Some(session),
+                    _ => None,
+                })
+            })
+            .or_else(|| self.focused_or_active_session())
+            .filter(|id| connected_sessions.contains(id));
+        if broadcast {
+            MenuCommandTarget {
+                primary_session: primary,
+                broadcast: true,
+                target_sessions: connected_sessions.to_vec(),
+            }
+        } else {
+            MenuCommandTarget {
+                primary_session: primary,
+                broadcast: false,
+                target_sessions: primary.into_iter().collect(),
+            }
+        }
+    }
+
+    /// Unified gate for ordinary remote input (requires explicit capture, no open menu, matching
+    /// focus, and stream readiness).
+    pub fn resolve_captured_route(
+        &self,
+        broadcast: bool,
+        current_ready: impl FnOnce(ControlTarget) -> bool,
+    ) -> InputRoute {
+        if self.menu_pause.is_some() {
+            return InputRoute::Paused;
+        }
+        let Some(target) = self.captured_target else {
+            return InputRoute::Paused;
+        };
+        if !self.sessions.contains(&target.session) {
+            return InputRoute::Paused;
+        }
+        let focus_matches = match (self.focus_owner(), target.window) {
+            (Some(FocusOwner::Main), WindowInstance::Main) => true,
+            (
+                Some(FocusOwner::Satellite {
+                    session,
+                    display_id,
+                }),
+                WindowInstance::Satellite {
+                    session: t_sid,
+                    display_id: t_did,
+                    lifecycle,
+                },
+            ) => {
+                session == t_sid
+                    && display_id == t_did
+                    && self
+                        .satellite_focus_lifecycle
+                        .is_none_or(|cur| cur == lifecycle)
+            }
+            _ => false,
+        };
+        if !focus_matches || !current_ready(target) {
+            return InputRoute::Paused;
+        }
+        if broadcast {
+            InputRoute::Broadcast
+        } else {
+            InputRoute::Single(target.session)
+        }
+    }
+
+    /// Resolves satellite input under unified capture, lifecycle, menu-pause, and readiness gates.
+    /// Release events always pass through to the originating session so nothing sticks.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_satellite_captured_input(
+        &self,
+        session: SessionId,
+        display_id: u32,
+        lifecycle: u64,
+        event: &InputEvent,
+        broadcast: bool,
+        stream_ready: bool,
+        binding_generation: u64,
+    ) -> InputRoute {
+        if is_release_event(event) {
+            return if self.sessions.contains(&session) {
+                InputRoute::Single(session)
+            } else {
+                InputRoute::Paused
+            };
+        }
+        if self.menu_pause.is_some() || !stream_ready {
+            return InputRoute::Paused;
+        }
+        let Some((focused_session, focused_display)) = self.focused_satellite() else {
+            return InputRoute::Paused;
+        };
+        if focused_session != session || focused_display != display_id {
+            return InputRoute::Paused;
+        }
+        if let Some(cur_lc) = self.satellite_focus_lifecycle
+            && cur_lc != lifecycle
+        {
+            return InputRoute::Paused;
+        }
+        let Some(target) = self.captured_target else {
+            return InputRoute::Paused;
+        };
+        if target.session != session
+            || target.display_id != display_id
+            || target.binding_generation != binding_generation
+            || !matches!(
+                target.window,
+                WindowInstance::Satellite {
+                    session: t_sid,
+                    display_id: t_did,
+                    lifecycle: t_lc,
+                } if t_sid == session && t_did == display_id && t_lc == lifecycle
+            )
+        {
+            return InputRoute::Paused;
+        }
+        let is_key = matches!(
+            event,
+            InputEvent::KeyboardKey { .. } | InputEvent::UnicodeText { .. }
+        );
+        if broadcast && is_key {
+            InputRoute::Broadcast
+        } else {
+            InputRoute::Single(session)
         }
     }
 
@@ -1025,13 +1596,7 @@ mod tests {
             InputRoute::Single(c)
         );
         assert_eq!(
-            state.resolve_satellite_input_ready(
-                c,
-                20,
-                &InputEvent::ReleaseAllKeys,
-                false,
-                false
-            ),
+            state.resolve_satellite_input_ready(c, 20, &InputEvent::ReleaseAllKeys, false, false),
             InputRoute::Single(c)
         );
         // Releases for another surface or session stay paused.
@@ -1078,5 +1643,169 @@ mod tests {
             InputRoute::Broadcast,
             1
         ));
+    }
+
+    #[test]
+    fn f1_f7_capture_menu_pause_explicit_release_and_lifecycle_guards() {
+        let s1 = SessionId(1);
+        let s2 = SessionId(2);
+        let mut st = InputTargetState::new();
+        st.add_session(s1);
+        st.add_session(s2);
+        st.set_active(s1);
+        let main_target = ControlTarget {
+            session: s1,
+            window: WindowInstance::Main,
+            display_id: 0,
+            binding_generation: 10,
+        };
+
+        // F1: Focus alone does not capture; explicit engage_capture does.
+        assert_eq!(st.ownership(), ControlOwnership::LocalMac);
+        assert_eq!(
+            st.resolve_captured_route(false, |_| true),
+            InputRoute::Paused
+        );
+        st.engage_capture(main_target);
+        assert_eq!(st.ownership(), ControlOwnership::RemoteActive(main_target));
+        assert_eq!(
+            st.resolve_captured_route(false, |_| true),
+            InputRoute::Single(s1)
+        );
+
+        // F2: Open menu pauses input, switching menus reuses first snapshot, closing restores.
+        assert_eq!(
+            st.begin_menu_pause(false, &[s1, s2]),
+            ReleaseTargets::One(s1)
+        );
+        assert_eq!(st.ownership(), ControlOwnership::MenuPaused);
+        assert_eq!(
+            st.resolve_captured_route(false, |_| true),
+            InputRoute::Paused
+        );
+        assert_eq!(st.begin_menu_pause(false, &[s1, s2]), ReleaseTargets::None);
+        assert_eq!(
+            st.menu_command_target(false, &[s1, s2]).primary_session,
+            Some(s1)
+        );
+        assert!(st.end_menu_pause(false, &[s1, s2], Some(main_target)));
+        assert_eq!(st.ownership(), ControlOwnership::RemoteActive(main_target));
+
+        // F2 negative: binding generation change prevents auto-resume.
+        st.begin_menu_pause(false, &[s1, s2]);
+        let changed = ControlTarget {
+            binding_generation: 11,
+            ..main_target
+        };
+        assert!(!st.end_menu_pause(false, &[s1, s2], Some(changed)));
+        assert_eq!(st.ownership(), ControlOwnership::LocalMac);
+
+        // F3: Explicit release while menu is open cancels restore snapshot.
+        st.engage_capture(main_target);
+        st.begin_menu_pause(false, &[s1, s2]);
+        assert_eq!(st.explicit_release(false), ReleaseTargets::One(s1));
+        assert!(!st.end_menu_pause(false, &[s1, s2], Some(main_target)));
+        assert_eq!(st.ownership(), ControlOwnership::LocalMac);
+
+        // F3 broadcast: explicit release with broadcast enabled returns All.
+        st.engage_capture(main_target);
+        assert_eq!(st.explicit_release(true), ReleaseTargets::All);
+        assert_eq!(st.ownership(), ControlOwnership::LocalMac);
+
+        // F4: Focus loss invalidates menu restore and clears capture.
+        st.engage_capture(main_target);
+        st.begin_menu_pause(false, &[s1, s2]);
+        st.on_main_focus(false);
+        st.on_main_focus(true);
+        assert!(!st.end_menu_pause(false, &[s1, s2], Some(main_target)));
+        assert_eq!(st.ownership(), ControlOwnership::LocalMac);
+
+        // F6: Late blur from old satellite lifecycle does not clear rebuilt satellite focus.
+        st.on_satellite_focus_with_lifecycle(s1, 20, 2, true);
+        let sat_target = ControlTarget {
+            session: s1,
+            window: WindowInstance::Satellite {
+                session: s1,
+                display_id: 20,
+                lifecycle: 2,
+            },
+            display_id: 20,
+            binding_generation: 5,
+        };
+        st.engage_capture(sat_target);
+        st.on_satellite_focus_with_lifecycle(s1, 20, 1, false);
+        assert_eq!(st.focused_satellite(), Some((s1, 20)));
+        assert_eq!(
+            st.resolve_captured_route(false, |_| true),
+            InputRoute::Single(s1)
+        );
+        // Mouse never broadcasts even when broadcast=true; key does.
+        let move_ev = InputEvent::MouseMoveAbsolute {
+            surface_id: 20,
+            norm_x: 0.5,
+            norm_y: 0.5,
+        };
+        let key_ev = InputEvent::UnicodeText { text: "a".into() };
+        assert_eq!(
+            st.resolve_satellite_captured_input(s1, 20, 2, &move_ev, true, true, 5),
+            InputRoute::Single(s1)
+        );
+        assert_eq!(
+            st.resolve_satellite_captured_input(s1, 20, 2, &key_ev, true, true, 5),
+            InputRoute::Broadcast
+        );
+
+        // F7: Broadcast target set change during menu pause prevents auto-resume.
+        st.begin_menu_pause(true, &[s1, s2]);
+        assert!(!st.end_menu_pause(true, &[s1], Some(sat_target)));
+        assert_eq!(st.ownership(), ControlOwnership::LocalMac);
+
+        // Intra-session cross-viewport drag preserves capture and transfers window instance.
+        st.on_main_focus(true);
+        st.engage_capture(main_target);
+        st.on_satellite_focus_with_drag(s1, 20, 3, true, Some(s1));
+        assert_eq!(
+            st.captured_target(),
+            Some(ControlTarget {
+                session: s1,
+                window: WindowInstance::Satellite {
+                    session: s1,
+                    display_id: 20,
+                    lifecycle: 3,
+                },
+                display_id: 20,
+                binding_generation: 10,
+            })
+        );
+        st.on_main_focus_with_drag(true, Some(s1));
+        assert_eq!(
+            st.captured_target().map(|t| t.window),
+            Some(WindowInstance::Main)
+        );
+    }
+
+    #[test]
+    fn menu_dismiss_suppression_swallows_matching_release_once() {
+        let mut sup = MenuDismissSuppression::default();
+        sup.arm_escape();
+        let esc_up = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(sup.consume_event(&esc_up));
+        assert!(!sup.consume_event(&esc_up));
+
+        sup.arm_pointer_button(egui::PointerButton::Primary);
+        let btn_up = egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        assert!(sup.consume_event(&btn_up));
+        assert!(!sup.consume_event(&btn_up));
     }
 }

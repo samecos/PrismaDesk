@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::HostPlatform;
 use crate::video::DisplayDescriptor;
 
 /// Capability suffix carried by the existing `AuthResult.host_gpu_name` field.
@@ -31,6 +32,19 @@ pub const CLIENT_CODEC_CAPS_V2_MARKER: &str = ";caps=420v2";
 /// `VideoFeedback::StreamControl`.
 pub const STREAM_CONTROL_V1_MARKER: &str = ";caps=streamctrlv1";
 
+/// Capability marker appended to `AuthResult.host_gpu_name` by hosts that accept
+/// `ControlMessage::PasteText` and reply with `ControlMessage::PasteResult`.
+pub const CLIPBOARD_PASTE_V1_MARKER: &str = ";caps=clipboardpastev1";
+
+/// Capability marker advertising a Windows host platform explicitly.
+pub const HOST_OS_WINDOWS_MARKER: &str = ";caps=os-windows";
+
+/// Capability marker advertising a macOS host platform explicitly.
+pub const HOST_OS_MACOS_MARKER: &str = ";caps=os-macos";
+
+/// Capability marker advertising a Linux host platform explicitly.
+pub const HOST_OS_LINUX_MARKER: &str = ";caps=os-linux";
+
 /// Appends [`DISPLAY_RECONCILE_CAPABILITY_SUFFIX`] to `gpu_name` to advertise reconciliation
 /// support.
 ///
@@ -46,6 +60,34 @@ pub fn with_display_reconcile_capability(gpu_name: &str) -> String {
 /// the result is `"{gpu_name};caps=420v2;caps=streamctrlv1"`.
 pub fn with_host_capabilities(gpu_name: &str, display_reconciliation: bool) -> String {
     let mut tagged = format!("{gpu_name}{CLIENT_CODEC_CAPS_V2_MARKER}{STREAM_CONTROL_V1_MARKER}");
+    if display_reconciliation {
+        tagged.push_str(DISPLAY_RECONCILE_CAPABILITY_SUFFIX);
+    }
+    tagged
+}
+
+/// Builds the extended capability-tagged `AuthResult.host_gpu_name` value including optional
+/// `clipboardpastev1` and explicit host platform markers.
+///
+/// Keeps [`DISPLAY_RECONCILE_CAPABILITY_SUFFIX`] at the very end for compatibility with legacy
+/// clients that check it with `ends_with`.
+pub fn with_host_capabilities_ext(
+    gpu_name: &str,
+    display_reconciliation: bool,
+    clipboard_paste_v1: bool,
+    platform: Option<HostPlatform>,
+) -> String {
+    let mut tagged = format!("{gpu_name}{CLIENT_CODEC_CAPS_V2_MARKER}{STREAM_CONTROL_V1_MARKER}");
+    if clipboard_paste_v1 {
+        tagged.push_str(CLIPBOARD_PASTE_V1_MARKER);
+    }
+    if let Some(os) = platform {
+        match os {
+            HostPlatform::Windows => tagged.push_str(HOST_OS_WINDOWS_MARKER),
+            HostPlatform::MacOs => tagged.push_str(HOST_OS_MACOS_MARKER),
+            HostPlatform::Linux => tagged.push_str(HOST_OS_LINUX_MARKER),
+        }
+    }
     if display_reconciliation {
         tagged.push_str(DISPLAY_RECONCILE_CAPABILITY_SUFFIX);
     }
@@ -78,6 +120,35 @@ pub fn host_supports_stream_control_v1(host_gpu_name: &str) -> bool {
         return false;
     };
     host_capability_tokens(host_gpu_name).any(|candidate| candidate == token)
+}
+
+/// Returns whether `host_gpu_name` carries the exact `caps=clipboardpastev1` capability token.
+pub fn host_supports_clipboard_paste_v1(host_gpu_name: &str) -> bool {
+    let Some(token) = CLIPBOARD_PASTE_V1_MARKER.strip_prefix(';') else {
+        return false;
+    };
+    host_capability_tokens(host_gpu_name).any(|candidate| candidate == token)
+}
+
+/// Returns the explicitly advertised host platform from `host_gpu_name`, if any.
+///
+/// Never infers a platform from GPU adapter names or device labels.
+pub fn host_declared_platform(host_gpu_name: &str) -> Option<HostPlatform> {
+    let win_tok = HOST_OS_WINDOWS_MARKER.strip_prefix(';')?;
+    let mac_tok = HOST_OS_MACOS_MARKER.strip_prefix(';')?;
+    let linux_tok = HOST_OS_LINUX_MARKER.strip_prefix(';')?;
+    for token in host_capability_tokens(host_gpu_name) {
+        if token == win_tok {
+            return Some(HostPlatform::Windows);
+        }
+        if token == mac_tok {
+            return Some(HostPlatform::MacOs);
+        }
+        if token == linux_tok {
+            return Some(HostPlatform::Linux);
+        }
+    }
+    None
 }
 
 /// One client's requested member of the complete target display topology.
@@ -420,7 +491,8 @@ mod tests {
         assert!(host_supports_stream_control_v1(&full));
 
         // Marker in the opposite order is still recognized by both parsers.
-        let marker_after_suffix = format!("{gpu} + DisplayReconcileV1;caps=420v2;caps=streamctrlv1");
+        let marker_after_suffix =
+            format!("{gpu} + DisplayReconcileV1;caps=420v2;caps=streamctrlv1");
         assert!(host_supports_display_reconciliation(&marker_after_suffix));
         assert!(host_supports_client_codec_caps_v2(&marker_after_suffix));
         assert!(host_supports_stream_control_v1(&marker_after_suffix));
@@ -522,5 +594,48 @@ mod tests {
             host_capability_tokens("  ;NVIDIA  GeForce;\tcaps=420v2; ").collect();
         assert_eq!(tokens, vec!["NVIDIA", "GeForce", "caps=420v2"]);
         assert_eq!(host_capability_tokens(";;  ").count(), 0);
+    }
+
+    #[test]
+    fn extended_capabilities_advertise_clipboard_paste_and_platform_with_legacy_suffix_last() {
+        let gpu = "NVIDIA GeForce RTX 4090";
+        let full = with_host_capabilities_ext(gpu, true, true, Some(HostPlatform::Windows));
+        assert_eq!(
+            full,
+            format!(
+                "{gpu}{CLIENT_CODEC_CAPS_V2_MARKER}{STREAM_CONTROL_V1_MARKER}{CLIPBOARD_PASTE_V1_MARKER}{HOST_OS_WINDOWS_MARKER}{DISPLAY_RECONCILE_CAPABILITY_SUFFIX}"
+            )
+        );
+        assert!(full.ends_with(DISPLAY_RECONCILE_CAPABILITY_SUFFIX));
+        assert!(host_supports_client_codec_caps_v2(&full));
+        assert!(host_supports_stream_control_v1(&full));
+        assert!(host_supports_display_reconciliation(&full));
+        assert!(host_supports_clipboard_paste_v1(&full));
+        assert_eq!(host_declared_platform(&full), Some(HostPlatform::Windows));
+
+        let mac = with_host_capabilities_ext("Apple M4", false, false, Some(HostPlatform::MacOs));
+        assert!(!host_supports_clipboard_paste_v1(&mac));
+        assert_eq!(host_declared_platform(&mac), Some(HostPlatform::MacOs));
+
+        // Legacy names or spoofed substrings must never match.
+        for bad in [
+            "Windows RTX 4090",
+            "GPU;caps=clipboardpastev10",
+            "GPU;notcaps=clipboardpastev1",
+            "GPU;caps=clipboardpastev1-beta",
+            "GPU;caps=os-windows11",
+            "GPU;notcaps=os-windows",
+            "GPU;os-macos",
+        ] {
+            assert!(
+                !host_supports_clipboard_paste_v1(bad),
+                "unexpected match: {bad}"
+            );
+            assert_eq!(
+                host_declared_platform(bad),
+                None,
+                "unexpected os match: {bad}"
+            );
+        }
     }
 }

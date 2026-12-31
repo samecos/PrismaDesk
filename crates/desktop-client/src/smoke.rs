@@ -223,6 +223,7 @@ pub fn connect(
             password: cfg.password.clone(),
             label: target.to_string(),
             pinned_host_pubkey: None,
+            known_lan_platform: None,
         },
         ViewerSinks {
             tracks: Arc::clone(&tracks),

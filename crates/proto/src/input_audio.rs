@@ -206,6 +206,36 @@ pub enum ClipboardFormatKind {
     ImagePng,
 }
 
+/// Outcome returned by a host for `ControlMessage::PasteText`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PasteTextStatus {
+    /// Text was written to the remote clipboard and a full `Ctrl+V` chord was injected.
+    Injected,
+    /// Writing plain text to the remote clipboard failed explicitly; no paste key was injected.
+    WriteFailed,
+    /// Writing plain text to the remote clipboard had an unknown outcome; no paste key was injected.
+    WriteUnknown,
+    /// Foreground window, clipboard sequence, or emergency-release epoch changed after writing; no
+    /// paste key was injected.
+    TargetChanged,
+    /// Plain text was written to the clipboard, but injecting `Ctrl+V` failed (held keys cleared).
+    InjectFailed,
+    /// Request was rejected (unauthenticated, empty/oversized/NUL text, unavailable input, or
+    /// unsupported backend).
+    Rejected,
+}
+
+/// Host operating system explicitly advertised in `AuthResult.host_gpu_name` capabilities.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HostPlatform {
+    /// Microsoft Windows host.
+    Windows,
+    /// Apple macOS host.
+    MacOs,
+    /// Linux host.
+    Linux,
+}
+
 /// Clipboard data transferred between client and host.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardPayload {

@@ -63,17 +63,16 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use parking_lot::{Mutex, RwLock};
 use prismadesk_net::{
     ActivePathState, ControlAdmission, DeviceIdentity, HybridSessionTransport, InboundMediaEvent,
-    NetError,
-    SessionCipher, constant_time_eq, decode_stun_datagram, discover_local_interface_candidates,
-    encode_stun_datagram, perform_client_ephemeral_handshake, probe_nat_and_reflexive_candidates,
-    read_maybe_encrypted_signaling_frame, send_udp_dual_stack, write_signaling_frame_auto,
+    NetError, SessionCipher, constant_time_eq, decode_stun_datagram,
+    discover_local_interface_candidates, encode_stun_datagram, perform_client_ephemeral_handshake,
+    probe_nat_and_reflexive_candidates, read_maybe_encrypted_signaling_frame, send_udp_dual_stack,
+    write_signaling_frame_auto,
 };
 use prismadesk_proto::{
     AudioCodec, AudioPacket, Chroma420Caps, ChromaFormat, ClipboardFormatKind, ClipboardPayload,
-    ClipboardPolicy,
-    ControlMessage, CursorFastUpdate, DeviceRole, DisplayMappingReport, DisplayTopology,
-    DroppedFileMeta, EndpointCandidate, HostPowerCommand, InputEvent, NatType, RelayNodeConfig,
-    SeamlessClientCommand, ServerClusterConfig, SessionViewMode, SignalingMessage,
+    ClipboardPolicy, ControlMessage, CursorFastUpdate, DeviceRole, DisplayMappingReport,
+    DisplayTopology, DroppedFileMeta, EndpointCandidate, HostPowerCommand, InputEvent, NatType,
+    RelayNodeConfig, SeamlessClientCommand, ServerClusterConfig, SessionViewMode, SignalingMessage,
     StunProbeMessage, TransportTier, VideoCodec, VideoFeedback, VirtualDisplayCommand,
     decode_privacy_curtain_coverage,
 };
@@ -687,6 +686,13 @@ pub enum UiEvent {
     ClipboardReceived {
         /// Sanitized clipboard payload.
         payload: ClipboardPayload,
+    },
+    /// Host completed or rejected a `ControlMessage::PasteText` request.
+    PasteCompleted {
+        /// Request identifier echoed from `ControlMessage::PasteText`.
+        request_id: u64,
+        /// Outcome reported by the host.
+        status: prismadesk_proto::PasteTextStatus,
     },
     /// Signaling reported that the target host is offline.
     PeerOffline {
@@ -3036,6 +3042,9 @@ impl ClientSession {
                     payload: clean_payload,
                 });
             }
+            ControlMessage::PasteResult { request_id, status } => {
+                callbacks.emit_ui(UiEvent::PasteCompleted { request_id, status });
+            }
             ControlMessage::MediaSyncClock {
                 host_monotonic_us,
                 track_id,
@@ -3098,11 +3107,16 @@ impl ClientSession {
         *self.clipboard_policy.read()
     }
 
+    /// Revokes any outstanding one-shot explicit clipboard pull permit.
+    pub fn revoke_pending_clipboard_pull(&self) {
+        *self.pending_clipboard_pull.lock() = None;
+    }
+
     /// Grants a one-shot explicit pull permit and asks the host for clipboard contents.
     ///
     /// The permit records `format` and expires after `15 s` (`EXPLICIT_CLIPBOARD_PULL_TTL`); it is
     /// installed before `ControlMessage::ClipboardRequest` is enqueued and replaces any earlier
-    /// permit.
+    /// permit. If enqueueing fails the permit is immediately revoked.
     ///
     /// # Errors
     /// Returns [`ClientError::Config`] when policy forbids host-to-client pulls (`Disabled` or
@@ -3126,7 +3140,11 @@ impl ClientSession {
             format,
             expires_at: Instant::now() + EXPLICIT_CLIPBOARD_PULL_TTL,
         });
-        self.send_control(ControlMessage::ClipboardRequest { format })
+        if let Err(err) = self.send_control(ControlMessage::ClipboardRequest { format }) {
+            *self.pending_clipboard_pull.lock() = None;
+            return Err(err);
+        }
+        Ok(())
     }
 
     /// Returns the number of inbound control messages rejected by the asymmetric firewall.
@@ -3249,6 +3267,50 @@ impl ClientSession {
             )
         })?;
         self.send_control(ControlMessage::Clipboard(clean))
+    }
+
+    /// Returns `true` when the host advertised reliable atomic paste (`;caps=clipboardpastev1`).
+    pub fn supports_clipboard_paste_v1(&self) -> bool {
+        prismadesk_proto::host_supports_clipboard_paste_v1(&self.stats.read().host_gpu_name)
+    }
+
+    /// Returns the operating system explicitly advertised by the host, if any.
+    pub fn declared_host_platform(&self) -> Option<prismadesk_proto::HostPlatform> {
+        prismadesk_proto::host_declared_platform(&self.stats.read().host_gpu_name)
+    }
+
+    /// Sends an atomic plain-text write-and-paste request (`ControlMessage::PasteText`) to a host
+    /// that declared `;caps=clipboardpastev1`.
+    ///
+    /// # Errors
+    /// Returns [`ClientError::Disconnected`] when the session is not connected, or
+    /// [`ClientError::Config`] when policy is `Disabled`, the host lacks `clipboardpastev1`,
+    /// `request_id == 0`, or `text` is empty, contains NUL, or exceeds
+    /// [`MAX_CLIPBOARD_PAYLOAD_BYTES`].
+    pub fn send_paste_text(&self, request_id: u64, text: String) -> Result<(), ClientError> {
+        if !self.accepts_outbound() {
+            return Err(ClientError::Disconnected);
+        }
+        if *self.clipboard_policy.read() == ClipboardPolicy::Disabled {
+            return Err(ClientError::Config(
+                "clipboard synchronization is disabled by ClipboardPolicy".into(),
+            ));
+        }
+        if !self.supports_clipboard_paste_v1() {
+            return Err(ClientError::Config(
+                "host does not support clipboardpastev1".into(),
+            ));
+        }
+        if request_id == 0 || text.is_empty() || text.contains('\0') {
+            return Err(ClientError::Config("invalid paste text request".into()));
+        }
+        if text.len() > MAX_CLIPBOARD_PAYLOAD_BYTES {
+            return Err(ClientError::Config(
+                "paste text exceeds maximum clipboard payload bytes".into(),
+            ));
+        }
+        self.pending_pointer_move.clear();
+        self.send_control(ControlMessage::PasteText { request_id, text })
     }
 
     /// Queues an audio configuration (enable flag, codec, sample rate in hertz, channels).
@@ -3456,218 +3518,219 @@ impl Drop for ClientSession {
 mod tests {
     use super::*;
 
-#[derive(Default)]
-struct MockOutboundState {
-    accepting: bool,
-    fail_admissions: std::collections::VecDeque<bool>,
-    first_send_failures: std::collections::VecDeque<bool>,
-    reject_tracks: std::collections::BTreeSet<u16>,
-    attempts: Vec<ControlMessage>,
-    accepted: Vec<ControlMessage>,
-}
-
-/// Returns the video track targeted by a recovery feedback message, if any.
-fn recovery_message_track_id(message: &ControlMessage) -> Option<u16> {
-    match message {
-        ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
-            track_id,
-            ..
-        })
-        | ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id }) => {
-            Some(*track_id)
-        }
-        _ => None,
-    }
-}
-
-#[derive(Clone, Default)]
-struct MockOutboundTransport {
-    state: Arc<Mutex<MockOutboundState>>,
-}
-
-impl MockOutboundTransport {
-    fn admit_message(&self, msg: ControlMessage) -> Result<ControlAdmission, NetError> {
-        let mut state = self.state.lock();
-        state.attempts.push(msg.clone());
-        let rejected = !state.accepting
-            || recovery_message_track_id(&msg)
-                .is_some_and(|track_id| state.reject_tracks.contains(&track_id))
-            || state.fail_admissions.pop_front().unwrap_or(false);
-        if rejected {
-            return Err(NetError::Protocol("reliable control queue full".into()));
-        }
-        state.accepted.push(msg);
-        let first_send_result = if state.first_send_failures.pop_front().unwrap_or(false) {
-            Err(NetError::Protocol("initial send failed after admission".into()))
-        } else {
-            Ok(())
-        };
-        Ok(ControlAdmission { first_send_result })
-    }
-}
-
-impl OutboundTransport for MockOutboundTransport {
-    fn send_control_owned(
-        &self,
-        msg: ControlMessage,
-    ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
-        async move { self.admit_message(msg)?.first_send_result }
+    #[derive(Default)]
+    struct MockOutboundState {
+        accepting: bool,
+        fail_admissions: std::collections::VecDeque<bool>,
+        first_send_failures: std::collections::VecDeque<bool>,
+        reject_tracks: std::collections::BTreeSet<u16>,
+        attempts: Vec<ControlMessage>,
+        accepted: Vec<ControlMessage>,
     }
 
-    fn admit_control_for_recovery(
-        &self,
-        msg: ControlMessage,
-    ) -> impl std::future::Future<Output = Result<ControlAdmission, NetError>> + Send {
-        async move { self.admit_message(msg) }
-    }
-
-    fn send_audio_owned(
-        &self,
-        _packet: AudioPacket,
-    ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
-        async { Ok(()) }
-    }
-}
-
-/// Test transport whose `gate_attempt`-th recovery admission (1-based) waits for a permit before
-/// accepting. Every other admission is accepted immediately.
-#[derive(Clone)]
-struct GatedOutboundTransport {
-    state: Arc<Mutex<MockOutboundState>>,
-    gate: Arc<tokio::sync::Semaphore>,
-    gate_attempt: usize,
-}
-
-impl GatedOutboundTransport {
-    fn new(gate_attempt: usize) -> Self {
-        Self {
-            state: Arc::new(Mutex::new(MockOutboundState {
-                accepting: true,
-                ..MockOutboundState::default()
-            })),
-            gate: Arc::new(tokio::sync::Semaphore::new(0)),
-            gate_attempt,
-        }
-    }
-
-    fn attempts(&self) -> Vec<ControlMessage> {
-        self.state.lock().attempts.clone()
-    }
-
-    fn accepted(&self) -> Vec<ControlMessage> {
-        self.state.lock().accepted.clone()
-    }
-}
-
-impl OutboundTransport for GatedOutboundTransport {
-    fn send_control_owned(
-        &self,
-        _msg: ControlMessage,
-    ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
-        async { Ok(()) }
-    }
-
-    fn admit_control_for_recovery(
-        &self,
-        msg: ControlMessage,
-    ) -> impl std::future::Future<Output = Result<ControlAdmission, NetError>> + Send {
-        let state = Arc::clone(&self.state);
-        let gate = Arc::clone(&self.gate);
-        let gate_attempt = self.gate_attempt;
-        async move {
-            let attempt = {
-                let mut state = state.lock();
-                state.attempts.push(msg.clone());
-                state.attempts.len()
-            };
-            if attempt == gate_attempt {
-                let _permit = gate.acquire().await;
+    /// Returns the video track targeted by a recovery feedback message, if any.
+    fn recovery_message_track_id(message: &ControlMessage) -> Option<u16> {
+        match message {
+            ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
+                track_id,
+                ..
+            })
+            | ControlMessage::VideoFeedback(VideoFeedback::RequestKeyframe { track_id }) => {
+                Some(*track_id)
             }
-            let mut state = state.lock();
-            if !state.accepting {
-                return Err(NetError::Protocol("gated admission rejected".into()));
+            _ => None,
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct MockOutboundTransport {
+        state: Arc<Mutex<MockOutboundState>>,
+    }
+
+    impl MockOutboundTransport {
+        fn admit_message(&self, msg: ControlMessage) -> Result<ControlAdmission, NetError> {
+            let mut state = self.state.lock();
+            state.attempts.push(msg.clone());
+            let rejected = !state.accepting
+                || recovery_message_track_id(&msg)
+                    .is_some_and(|track_id| state.reject_tracks.contains(&track_id))
+                || state.fail_admissions.pop_front().unwrap_or(false);
+            if rejected {
+                return Err(NetError::Protocol("reliable control queue full".into()));
             }
             state.accepted.push(msg);
-            Ok(ControlAdmission {
-                first_send_result: Ok(()),
-            })
+            let first_send_result = if state.first_send_failures.pop_front().unwrap_or(false) {
+                Err(NetError::Protocol(
+                    "initial send failed after admission".into(),
+                ))
+            } else {
+                Ok(())
+            };
+            Ok(ControlAdmission { first_send_result })
         }
     }
 
-    fn send_audio_owned(
-        &self,
-        _packet: AudioPacket,
-    ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
-        async { Ok(()) }
-    }
-}
+    impl OutboundTransport for MockOutboundTransport {
+        fn send_control_owned(
+            &self,
+            msg: ControlMessage,
+        ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
+            async move { self.admit_message(msg)?.first_send_result }
+        }
 
-async fn wait_for_recovery_completion(
-    recovery: &Arc<Mutex<KeyframeRecoveryState>>,
-    transport: &MockOutboundTransport,
-    expected_messages: usize,
-) {
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let complete = recovery.lock().by_track.is_empty()
-                && transport.state.lock().accepted.len() >= expected_messages;
-            if complete {
-                break;
+        fn admit_control_for_recovery(
+            &self,
+            msg: ControlMessage,
+        ) -> impl std::future::Future<Output = Result<ControlAdmission, NetError>> + Send {
+            async move { self.admit_message(msg) }
+        }
+
+        fn send_audio_owned(
+            &self,
+            _packet: AudioPacket,
+        ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
+            async { Ok(()) }
+        }
+    }
+
+    /// Test transport whose `gate_attempt`-th recovery admission (1-based) waits for a permit before
+    /// accepting. Every other admission is accepted immediately.
+    #[derive(Clone)]
+    struct GatedOutboundTransport {
+        state: Arc<Mutex<MockOutboundState>>,
+        gate: Arc<tokio::sync::Semaphore>,
+        gate_attempt: usize,
+    }
+
+    impl GatedOutboundTransport {
+        fn new(gate_attempt: usize) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(MockOutboundState {
+                    accepting: true,
+                    ..MockOutboundState::default()
+                })),
+                gate: Arc::new(tokio::sync::Semaphore::new(0)),
+                gate_attempt,
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-    })
-    .await
-    .expect("timed out waiting for persistent keyframe recovery");
-}
 
-async fn wait_for_condition(mut condition: impl FnMut() -> bool, what: &str) {
-    timeout(Duration::from_secs(2), async {
-        while !condition() {
-            tokio::time::sleep(Duration::from_millis(5)).await;
+        fn attempts(&self) -> Vec<ControlMessage> {
+            self.state.lock().attempts.clone()
         }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
-}
 
-fn event_recorder() -> (SessionCallbacks, Arc<Mutex<Vec<UiEvent>>>) {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&events);
-    let callbacks = SessionCallbacks {
-        on_ui_event: Some(Arc::new(move |event| sink.lock().push(event))),
-        ..SessionCallbacks::default()
-    };
-    (callbacks, events)
-}
+        fn accepted(&self) -> Vec<ControlMessage> {
+            self.state.lock().accepted.clone()
+        }
+    }
 
-fn dispatch_inbound_control(
-    message: ControlMessage,
-    demuxer: &Arc<Mutex<MultiTrackVideoDemuxer>>,
-    keyframe_recovery: &Arc<Mutex<KeyframeRecoveryState>>,
-    callbacks: &SessionCallbacks,
-) {
-    let (tx_cmd, _rx_cmd) = mpsc::unbounded_channel();
-    ClientSession::handle_inbound_control(
-        message,
-        demuxer,
-        &Arc::default(), // stats
-        &Arc::default(), // seamless
-        &Arc::default(), // topology
-        &Arc::default(), // display_mapping
-        &Arc::default(), // clipboard_policy
-        &Arc::default(), // pending_clipboard_pull
-        &Arc::default(), // rejected_reverse_commands
-        &Arc::default(), // rejected_clipboard_payloads
-        &Arc::default(), // media_sync_clock
-        keyframe_recovery,
-        callbacks,
-        &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
-        ClientCodecCapabilitiesSpec::default(),
-        &tx_cmd,
-    );
-}
+    impl OutboundTransport for GatedOutboundTransport {
+        fn send_control_owned(
+            &self,
+            _msg: ControlMessage,
+        ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
+            async { Ok(()) }
+        }
 
+        fn admit_control_for_recovery(
+            &self,
+            msg: ControlMessage,
+        ) -> impl std::future::Future<Output = Result<ControlAdmission, NetError>> + Send {
+            let state = Arc::clone(&self.state);
+            let gate = Arc::clone(&self.gate);
+            let gate_attempt = self.gate_attempt;
+            async move {
+                let attempt = {
+                    let mut state = state.lock();
+                    state.attempts.push(msg.clone());
+                    state.attempts.len()
+                };
+                if attempt == gate_attempt {
+                    let _permit = gate.acquire().await;
+                }
+                let mut state = state.lock();
+                if !state.accepting {
+                    return Err(NetError::Protocol("gated admission rejected".into()));
+                }
+                state.accepted.push(msg);
+                Ok(ControlAdmission {
+                    first_send_result: Ok(()),
+                })
+            }
+        }
+
+        fn send_audio_owned(
+            &self,
+            _packet: AudioPacket,
+        ) -> impl std::future::Future<Output = Result<(), NetError>> + Send {
+            async { Ok(()) }
+        }
+    }
+
+    async fn wait_for_recovery_completion(
+        recovery: &Arc<Mutex<KeyframeRecoveryState>>,
+        transport: &MockOutboundTransport,
+        expected_messages: usize,
+    ) {
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let complete = recovery.lock().by_track.is_empty()
+                    && transport.state.lock().accepted.len() >= expected_messages;
+                if complete {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("timed out waiting for persistent keyframe recovery");
+    }
+
+    async fn wait_for_condition(mut condition: impl FnMut() -> bool, what: &str) {
+        timeout(Duration::from_secs(2), async {
+            while !condition() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    fn event_recorder() -> (SessionCallbacks, Arc<Mutex<Vec<UiEvent>>>) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let callbacks = SessionCallbacks {
+            on_ui_event: Some(Arc::new(move |event| sink.lock().push(event))),
+            ..SessionCallbacks::default()
+        };
+        (callbacks, events)
+    }
+
+    fn dispatch_inbound_control(
+        message: ControlMessage,
+        demuxer: &Arc<Mutex<MultiTrackVideoDemuxer>>,
+        keyframe_recovery: &Arc<Mutex<KeyframeRecoveryState>>,
+        callbacks: &SessionCallbacks,
+    ) {
+        let (tx_cmd, _rx_cmd) = mpsc::unbounded_channel();
+        ClientSession::handle_inbound_control(
+            message,
+            demuxer,
+            &Arc::default(), // stats
+            &Arc::default(), // seamless
+            &Arc::default(), // topology
+            &Arc::default(), // display_mapping
+            &Arc::default(), // clipboard_policy
+            &Arc::default(), // pending_clipboard_pull
+            &Arc::default(), // rejected_reverse_commands
+            &Arc::default(), // rejected_clipboard_payloads
+            &Arc::default(), // media_sync_clock
+            keyframe_recovery,
+            callbacks,
+            &Arc::new(Mutex::new(IdleWatch::new(Instant::now()))),
+            ClientCodecCapabilitiesSpec::default(),
+            &tx_cmd,
+        );
+    }
 
     #[test]
     fn privacy_status_caches_only_verified_full_curtain_coverage() {
@@ -3988,7 +4051,6 @@ fn dispatch_inbound_control(
         );
     }
 
-
     #[tokio::test]
     async fn outbound_retries_partial_recovery_after_admission_failure_while_idle() {
         let transport = MockOutboundTransport::default();
@@ -4017,7 +4079,11 @@ fn dispatch_inbound_control(
 
         let state = transport.state.lock();
         let accepted = &state.accepted;
-        assert_eq!(accepted.len(), 2, "only the rejected second message is retried");
+        assert_eq!(
+            accepted.len(),
+            2,
+            "only the rejected second message is retried"
+        );
         assert_eq!(state.attempts.len(), 3, "one retry occurs on a later tick");
         assert!(matches!(
             accepted[0],
@@ -4065,8 +4131,16 @@ fn dispatch_inbound_control(
 
         let state = transport.state.lock();
         assert!(recovery.lock().by_track.is_empty());
-        assert_eq!(state.accepted.len(), 2, "the whole pair is enqueued exactly once");
-        assert_eq!(state.attempts.len(), 2, "no admitted message is enqueued twice");
+        assert_eq!(
+            state.accepted.len(),
+            2,
+            "the whole pair is enqueued exactly once"
+        );
+        assert_eq!(
+            state.attempts.len(),
+            2,
+            "no admitted message is enqueued twice"
+        );
         assert!(matches!(
             state.accepted[0],
             ControlMessage::VideoFeedback(VideoFeedback::InvalidateReferenceFrame {
@@ -5559,7 +5633,11 @@ fn dispatch_inbound_control(
         // A new connection starts unknown, so generation one is not compared with the old three.
         let mut next_connection = AudioGenerationFilter::default();
         let mut next_stats = SessionStats::default();
-        assert!(accept_audio_generation(&mut next_connection, &mut next_stats, 1));
+        assert!(accept_audio_generation(
+            &mut next_connection,
+            &mut next_stats,
+            1
+        ));
         assert_eq!(next_connection.current, Some(1));
         assert_eq!(next_stats.audio_generation_dropped_packets, 0);
         assert_eq!(next_stats.audio_generation_switches, 0);

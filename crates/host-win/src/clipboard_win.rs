@@ -559,6 +559,38 @@ where
 /// data.
 const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 
+/// Outcome of writing plain text specifically for an atomic `ControlMessage::PasteText` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteClipboardWriteOutcome {
+    /// Text was committed to the clipboard with post-write sequence `sequence`.
+    Written { sequence: u32 },
+    /// The write explicitly failed (validation error, lock busy, commit failure, etc.).
+    Failed,
+    /// The clipboard owner thread had already claimed the write when waiting failed, so whether
+    /// the text was written is unknown.
+    Unknown,
+}
+
+/// Normalizes `\r\n`, `\r`, and `\n` line endings to Windows `\r\n` while preserving leading and
+/// trailing whitespace, tabs, empty lines, and Unicode characters.
+pub fn normalize_windows_newlines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    let _ = chars.next();
+                }
+                out.push_str("\r\n");
+            }
+            '\n' => out.push_str("\r\n"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 /// Errors returned by clipboard reads, writes, and payload conversions.
 #[derive(Debug, Error)]
 pub enum ClipboardError {
@@ -1897,6 +1929,72 @@ impl WinClipboardManager {
     /// Returns the OS clipboard sequence number recorded after the last `write_payload`.
     pub fn last_written_seq(&self) -> Option<u32> {
         self.last_written_seq
+    }
+
+    /// Returns the current clipboard sequence number without modifying clipboard state.
+    pub fn current_sequence_number(&self) -> u32 {
+        if self.dry_run {
+            self.dry_run_seq
+        } else {
+            Self::os_sequence_number()
+        }
+    }
+
+    /// Writes plain text for `ControlMessage::PasteText` and preserves whether an error was
+    /// explicitly failed or had an unknown outcome.
+    pub fn write_plain_text_for_paste(&mut self, text: &str) -> PasteClipboardWriteOutcome {
+        if text.is_empty() || text.contains('\0') {
+            return PasteClipboardWriteOutcome::Failed;
+        }
+        let normalized = normalize_windows_newlines(text);
+        if normalized.len() > MAX_CLIPBOARD_SYNC_BYTES {
+            return PasteClipboardWriteOutcome::Failed;
+        }
+        let payload = ClipboardPayload::PlainText(normalized);
+        let digest = hash_clipboard_payload(&payload);
+        if self.dry_run {
+            self.dry_run_seq = self.dry_run_seq.wrapping_add(1).max(1);
+            self.dry_run_slot = Some(payload);
+            self.last_observed_seq = self.dry_run_seq;
+            self.last_written_seq = Some(self.dry_run_seq);
+            self.last_written_hash = Some(digest);
+            #[cfg(any(windows, test))]
+            let unknown_job_unfinished = self.has_unfinished_unknown_job();
+            #[cfg(not(any(windows, test)))]
+            let unknown_job_unfinished = false;
+            if !unknown_job_unfinished {
+                self.pending_baseline_rebase = false;
+                #[cfg(any(windows, test))]
+                {
+                    self.pending_unknown_job = None;
+                }
+            }
+            return PasteClipboardWriteOutcome::Written {
+                sequence: self.dry_run_seq,
+            };
+        }
+        #[cfg(windows)]
+        {
+            let outcome = win32_clip::write_os_clipboard(&payload);
+            let mapped = match &outcome {
+                ClipboardWriteOutcome::Written { sequence } => {
+                    PasteClipboardWriteOutcome::Written {
+                        sequence: *sequence,
+                    }
+                }
+                ClipboardWriteOutcome::Unknown { .. } => PasteClipboardWriteOutcome::Unknown,
+                ClipboardWriteOutcome::Untouched(_)
+                | ClipboardWriteOutcome::RestoreAttempted { .. } => {
+                    PasteClipboardWriteOutcome::Failed
+                }
+            };
+            let _ = self.apply_write_outcome(outcome, digest);
+            mapped
+        }
+        #[cfg(not(windows))]
+        {
+            PasteClipboardWriteOutcome::Failed
+        }
     }
 
     /// Samples the sequence number used to re-baseline when leaving dry-run mode.

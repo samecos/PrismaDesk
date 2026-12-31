@@ -827,12 +827,30 @@ struct BackendInfo {
     supports_display_reconciliation: bool,
     /// Optional lock-independent input injector used by the dedicated input thread.
     input_fast_path: Option<InputFastPath>,
+    /// Whether the backend supports atomic `ControlMessage::PasteText` + `PasteResult`.
+    supports_clipboard_paste_v1: bool,
+    /// Operating system explicitly declared by the backend (never inferred from adapter name).
+    host_platform: Option<prismadesk_proto::HostPlatform>,
+    /// Optional off-media-thread handler executing `PasteText` serially with input events.
+    paste_fast_path:
+        Option<Arc<dyn Fn(u64, &str) -> prismadesk_proto::PasteTextStatus + Send + Sync>>,
+    /// Optional hook invoked immediately when an emergency `ReleaseAllKeys` arrives.
+    emergency_release_notifier: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 /// Advertises V2 decoder feedback first while preserving the legacy reconciliation suffix at the
 /// very end for clients that detect it with ends_with.
 fn advertised_host_gpu_name(info: &BackendInfo) -> String {
-    prismadesk_proto::with_host_capabilities(&info.name, info.supports_display_reconciliation)
+    if !info.supports_clipboard_paste_v1 && info.host_platform.is_none() {
+        prismadesk_proto::with_host_capabilities(&info.name, info.supports_display_reconciliation)
+    } else {
+        prismadesk_proto::with_host_capabilities_ext(
+            &info.name,
+            info.supports_display_reconciliation,
+            info.supports_clipboard_paste_v1,
+            info.host_platform,
+        )
+    }
 }
 
 type PrivacyComponents = (bool, u32, bool, bool);
@@ -1909,6 +1927,9 @@ enum MediaCmd {
     /// Reads the local host clipboard in `format`; any payload is sent as
     /// `ControlMessage::Clipboard`.
     RequestClipboard { format: ClipboardFormatKind },
+    /// Executes an atomic `PasteText` request on the media thread (fallback when no serial input
+    /// worker is active).
+    PasteText { request_id: u64, text: String },
     /// Configures or toggles host audio loopback capture.
     AudioConfig {
         enabled: bool,
@@ -1918,6 +1939,12 @@ enum MediaCmd {
     },
     /// Stops the media loop and drops the backend.
     Shutdown,
+}
+
+/// Ordered input and atomic paste commands sent to the dedicated serial input worker thread.
+enum FastInputCmd {
+    Input(Vec<InputEvent>),
+    PasteText { request_id: u64, text: String },
 }
 
 /// Mutable control-plane state owned by the session loop.
@@ -2613,25 +2640,61 @@ async fn run_inner(
     // Single sender: control, flush barriers, 0ms cursor fast-path, audio, and retransmits take
     // priority over bulk video shards. The stop watch mirrors the join result so any control-plane
     // wait for a media reply can abandon that wait as soon as egress ends.
-    // Dedicated OS input thread when the backend supports off-lock injection so pointer/keyboard
-    // events never stall behind screen capture, encoding, FEC, clipboard PNG, or IDD waits.
+    // Dedicated serial input/paste thread when the backend supports off-lock injection so
+    // pointer/keyboard events never stall behind screen capture, encoding, FEC, clipboard PNG, or
+    // IDD waits while `PasteText` stays strictly ordered with surrounding discrete inputs.
     let (fast_input_tx, fast_input_thread) = if let Some(inject_fn) = info.input_fast_path.clone() {
-        let (tx, rx) = std_mpsc::channel::<Vec<InputEvent>>();
+        let (tx, rx) = std_mpsc::channel::<FastInputCmd>();
         let session_id = params.session_id;
+        let paste_fn = info.paste_fast_path.clone();
+        let paste_ctl_tx = ctl_tx.clone();
         match std::thread::Builder::new()
             .name(format!("prisma-input-{session_id}"))
             .spawn(move || {
-                while let Ok(mut batch) = rx.recv() {
-                    while let Ok(more) = rx.try_recv() {
-                        batch.extend(more);
+                let mut pending: Vec<InputEvent> = Vec::new();
+                let flush_inputs = |pending: &mut Vec<InputEvent>| {
+                    if pending.is_empty() {
+                        return;
                     }
-                    let merged = crate::input::coalesce_input_events(&batch);
+                    let merged = crate::input::coalesce_input_events(pending);
+                    pending.clear();
                     if !merged.is_empty()
                         && let Err(err) = inject_fn(&merged)
                     {
                         warn!("fast-path input injection failed: {err}");
                     }
+                };
+                let run_paste = |request_id: u64, text: String| {
+                    let status = if let Some(ref handler) = paste_fn {
+                        handler(request_id, &text)
+                    } else {
+                        prismadesk_proto::PasteTextStatus::Rejected
+                    };
+                    let _ = paste_ctl_tx.send(ControlMessage::PasteResult { request_id, status });
+                };
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        FastInputCmd::Input(events) => {
+                            pending.extend(events);
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    FastInputCmd::Input(more) => pending.extend(more),
+                                    FastInputCmd::PasteText { request_id, text } => {
+                                        flush_inputs(&mut pending);
+                                        run_paste(request_id, text);
+                                        break;
+                                    }
+                                }
+                            }
+                            flush_inputs(&mut pending);
+                        }
+                        FastInputCmd::PasteText { request_id, text } => {
+                            flush_inputs(&mut pending);
+                            run_paste(request_id, text);
+                        }
+                    }
                 }
+                flush_inputs(&mut pending);
             }) {
             Ok(thread) => (Some(tx), Some(thread)),
             Err(error) => {
@@ -3496,7 +3559,7 @@ async fn handle_event_with_fast_input<S: ControlSend + Sync>(
     state: &mut CtlState,
     event: InboundMediaEvent,
     media_tx: &std_mpsc::Sender<MediaCmd>,
-    fast_input_tx: Option<&std_mpsc::Sender<Vec<InputEvent>>>,
+    fast_input_tx: Option<&std_mpsc::Sender<FastInputCmd>>,
     ctl_tx: &S,
     retx_tx: &mpsc::Sender<(u64, u16, u64, EncodedVideoShard)>,
     now: Instant,
@@ -3876,13 +3939,46 @@ async fn handle_event_with_fast_input<S: ControlSend + Sync>(
                 if let Some(focused) = focused_display_from_input_batch(&events) {
                     state.media.note_focused_display(focused);
                 }
+                if events
+                    .iter()
+                    .any(|e| matches!(e, InputEvent::ReleaseAllKeys))
+                    && let Some(notify) = &info.emergency_release_notifier
+                {
+                    notify();
+                    if let Some(inject_fn) = &info.input_fast_path {
+                        if let Err(err) = inject_fn(&[InputEvent::ReleaseAllKeys]) {
+                            warn!("emergency key release failed: {err}");
+                        }
+                        return Ok(());
+                    }
+                }
                 if let Some(tx) = fast_input_tx {
-                    if tx.send(events).is_err() {
+                    if tx.send(FastInputCmd::Input(events)).is_err() {
                         debug!("fast-path input channel closed");
                     }
                 } else {
                     let _ = media_tx.send(MediaCmd::Input(events));
                 }
+            }
+        }
+        ControlMessage::PasteText { request_id, text } => {
+            if !info.supports_clipboard_paste_v1 {
+                let _ = ctl_tx.send(ControlMessage::PasteResult {
+                    request_id,
+                    status: prismadesk_proto::PasteTextStatus::Rejected,
+                });
+            } else if let Some(tx) = fast_input_tx {
+                if tx
+                    .send(FastInputCmd::PasteText { request_id, text })
+                    .is_err()
+                {
+                    let _ = ctl_tx.send(ControlMessage::PasteResult {
+                        request_id,
+                        status: prismadesk_proto::PasteTextStatus::Rejected,
+                    });
+                }
+            } else {
+                let _ = media_tx.send(MediaCmd::PasteText { request_id, text });
             }
         }
         ControlMessage::SwitchViewMode(mode) => {
@@ -5655,6 +5751,10 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
         topology: backend.topology(),
         supports_display_reconciliation: backend.supports_display_reconciliation(),
         input_fast_path: backend.input_fast_path(),
+        supports_clipboard_paste_v1: backend.supports_clipboard_paste_v1(),
+        host_platform: backend.host_platform(),
+        paste_fast_path: backend.paste_fast_path(),
+        emergency_release_notifier: backend.emergency_release_notifier(),
     };
     if init_tx.send(Ok(info)).is_err() {
         return;
@@ -5997,6 +6097,10 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                 Ok(None) => {}
                 Err(err) => warn!("get_clipboard failed: {err}"),
             },
+            Ok(MediaCmd::PasteText { request_id, text }) => {
+                let status = backend.execute_paste_text(request_id, &text);
+                let _ = ctl_tx.send(ControlMessage::PasteResult { request_id, status });
+            }
             Ok(MediaCmd::AudioConfig {
                 enabled,
                 codec,
@@ -7141,6 +7245,10 @@ mod tests {
             },
             supports_display_reconciliation: false,
             input_fast_path: None,
+            supports_clipboard_paste_v1: false,
+            host_platform: None,
+            paste_fast_path: None,
+            emergency_release_notifier: None,
         };
         (params, info)
     }
@@ -7590,7 +7698,11 @@ mod tests {
                 privacy_blank_screen: false,
             },
             supports_display_reconciliation: false,
+            supports_clipboard_paste_v1: false,
+            host_platform: None,
             input_fast_path: None,
+            paste_fast_path: None,
+            emergency_release_notifier: None,
         }
     }
 
@@ -14630,6 +14742,132 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn desktop_host_paste_text_obeys_capability_and_serial_order() {
+        let mut info = f05_info();
+        let (params, _) = test_params(0xE070_0001, "Secret99");
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel::<ControlMessage>();
+        let (retx_tx, _retx_rx) = mpsc::channel(4);
+        let (media_tx, media_rx) = std_mpsc::channel::<MediaCmd>();
+        let mut state = test_state(
+            &info,
+            direct_ip(60),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+
+        // Unauthenticated PasteText is dropped silently.
+        handle_event_with_fast_input(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::PasteText {
+                request_id: 1,
+                text: "blocked".into(),
+            }),
+            &media_tx,
+            None,
+            &ctl_tx,
+            &retx_tx,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert!(ctl_rx.try_recv().is_err());
+
+        // Authenticated without clipboardpastev1 replies Rejected.
+        state.authenticated = true;
+        handle_event_with_fast_input(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::PasteText {
+                request_id: 2,
+                text: "legacy".into(),
+            }),
+            &media_tx,
+            None,
+            &ctl_tx,
+            &retx_tx,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ctl_rx.try_recv().ok(),
+            Some(ControlMessage::PasteResult {
+                request_id: 2,
+                status: prismadesk_proto::PasteTextStatus::Rejected
+            })
+        );
+
+        // With clipboardpastev1 advertised, PasteText routes strictly in order with InputBatch.
+        info.supports_clipboard_paste_v1 = true;
+        info.host_platform = Some(prismadesk_proto::HostPlatform::Windows);
+        let adv = advertised_host_gpu_name(&info);
+        assert!(prismadesk_proto::host_supports_clipboard_paste_v1(&adv));
+        assert_eq!(
+            prismadesk_proto::host_declared_platform(&adv),
+            Some(prismadesk_proto::HostPlatform::Windows)
+        );
+        handle_event_with_fast_input(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::InputBatch(vec![InputEvent::UnicodeText {
+                text: "A".into(),
+            }])),
+            &media_tx,
+            None,
+            &ctl_tx,
+            &retx_tx,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        handle_event_with_fast_input(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::PasteText {
+                request_id: 3,
+                text: "B".into(),
+            }),
+            &media_tx,
+            None,
+            &ctl_tx,
+            &retx_tx,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        handle_event_with_fast_input(
+            &params,
+            &params.settings,
+            &info,
+            &mut state,
+            InboundMediaEvent::Control(ControlMessage::InputBatch(vec![InputEvent::UnicodeText {
+                text: "C".into(),
+            }])),
+            &media_tx,
+            None,
+            &ctl_tx,
+            &retx_tx,
+            Instant::now(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(media_rx.try_recv().unwrap(), MediaCmd::Input(_)));
+        assert!(matches!(
+            media_rx.try_recv().unwrap(),
+            MediaCmd::PasteText { request_id: 3, .. }
+        ));
+        assert!(matches!(media_rx.try_recv().unwrap(), MediaCmd::Input(_)));
+    }
+
     fn physical_descriptor(
         display_id: u32,
         is_primary: bool,
@@ -15408,6 +15646,10 @@ mod tests {
             },
             supports_display_reconciliation: false,
             input_fast_path: None,
+            supports_clipboard_paste_v1: false,
+            host_platform: None,
+            paste_fast_path: None,
+            emergency_release_notifier: None,
         };
         let (params, _) = test_params(0xE060_0014, "Secret99");
         let (media_tx, media_log, thread) = spawn_fake_media_thread();
@@ -15789,7 +16031,11 @@ mod tests {
                 privacy_blank_screen: false,
             },
             supports_display_reconciliation: false,
+            supports_clipboard_paste_v1: false,
+            host_platform: None,
             input_fast_path: None,
+            paste_fast_path: None,
+            emergency_release_notifier: None,
         }
     }
 
@@ -16490,6 +16736,10 @@ mod tests {
             },
             supports_display_reconciliation: false,
             input_fast_path: None,
+            supports_clipboard_paste_v1: false,
+            host_platform: None,
+            paste_fast_path: None,
+            emergency_release_notifier: None,
         };
         let (params, _) = test_params(0xE060_001B, "Secret99");
         let (media_tx, _media_rx) = std_mpsc::channel::<MediaCmd>();
@@ -16581,7 +16831,11 @@ mod tests {
                 privacy_blank_screen: false,
             },
             supports_display_reconciliation: false,
+            supports_clipboard_paste_v1: false,
+            host_platform: None,
             input_fast_path: None,
+            paste_fast_path: None,
+            emergency_release_notifier: None,
         }
     }
 

@@ -15,8 +15,9 @@ use super::{
     is_rdp_session_error, projection, should_prompt_rdp_handoff_auth, theme,
 };
 use crate::config::{
-    MAX_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_FPS, MIN_SUPPORTED_BITRATE_KBPS, MIN_SUPPORTED_FPS,
-    ProjectionDisplayMode, RoleMode, SessionLaunchMode, generate_random_password,
+    KeyboardMappingMode, MAX_SUPPORTED_BITRATE_KBPS, MAX_SUPPORTED_FPS, MIN_SUPPORTED_BITRATE_KBPS,
+    MIN_SUPPORTED_FPS, ProjectionDisplayMode, RoleMode, SessionLaunchMode,
+    generate_random_password,
 };
 
 const NAV_RAIL_WIDTH: f32 = 212.0;
@@ -1106,6 +1107,32 @@ impl DesktopApp {
                     &mut self.draft.clipboard_policy,
                 );
             });
+            ui.horizontal(|ui| {
+                ui.label("全局默认键盘映射");
+                egui::ComboBox::from_id_salt("settings-keyboard-mapping")
+                    .width(240.0)
+                    .selected_text(self.draft.keyboard_mapping_mode.label())
+                    .show_ui(ui, |ui| {
+                        for mode in KeyboardMappingMode::ALL {
+                            ui.selectable_value(
+                                &mut self.draft.keyboard_mapping_mode,
+                                mode,
+                                mode.label(),
+                            );
+                        }
+                    });
+            });
+            ui.checkbox(
+                &mut self.draft.mac_auto_clipboard_sync,
+                "Mac 自动同步本机纯文本剪贴板（默认关闭；仅在已接管且未暂停时同步新变化）",
+            );
+            ui.label(
+                RichText::new(
+                    "本期仅自动同步纯文本（中文、英文、表情、换行与制表符），不含图片、富文本与文件。",
+                )
+                .size(11.5)
+                .color(theme::TEXT_MUTED),
+            );
         });
 
         ui.add_space(12.0);
@@ -1296,6 +1323,10 @@ impl DesktopApp {
                         next.display_modes = self.draft.display_modes.clone();
                         next.audio_enabled = self.draft.audio_enabled;
                         next.clipboard_policy = self.draft.clipboard_policy;
+                        next.keyboard_mapping_mode = self.draft.keyboard_mapping_mode;
+                        next.mac_auto_clipboard_sync = self.draft.mac_auto_clipboard_sync;
+                        next.mac_auto_clipboard_prompted = self.draft.mac_auto_clipboard_prompted
+                            || self.draft.mac_auto_clipboard_sync;
                         next.server = self.draft.server.clone();
                         next.quality = self.draft.quality.clone();
                         next.max_fps = self.draft.max_fps;

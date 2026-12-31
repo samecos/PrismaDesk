@@ -14,8 +14,7 @@ use std::time::Instant;
 use egui::{Align2, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
 use prismadesk_client_core::session::SessionStats;
 use prismadesk_proto::{
-    ClipboardFormatKind, ClipboardPolicy, ControlMessage, EncodeQualityMode, HostPowerCommand,
-    VideoTrackConfig,
+    ClipboardPolicy, ControlMessage, EncodeQualityMode, HostPowerCommand, VideoTrackConfig,
 };
 
 use super::display_switch::{self, DisplaySelection};
@@ -31,9 +30,73 @@ use super::{
     format_track_metrics_line, humanize_disconnect_reason, pin_bar_top_offset, quality, theme,
 };
 use crate::config::{
-    AppConfig, BandwidthProfile, MAX_REMOTE_BANDWIDTH_CAP_MBPS, MIN_REMOTE_BANDWIDTH_CAP_MBPS,
-    ProjectionDisplayMode,
+    AppConfig, BandwidthProfile, KeyboardMappingMode, MAX_REMOTE_BANDWIDTH_CAP_MBPS,
+    MIN_REMOTE_BANDWIDTH_CAP_MBPS, ProjectionDisplayMode,
 };
+use crate::input_target::{ControlOwnership, SessionId, WindowInstance};
+
+/// Action clicked on the shared control-ownership capsule shown in main and satellite bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OwnershipPillAction {
+    Engage,
+    Release,
+}
+
+/// Renders the shared control-ownership status capsule (`键鼠在 Mac` / `正在控制 ...` / `菜单打开 · 已暂停`).
+pub(super) fn draw_control_ownership_pill(
+    ui: &mut egui::Ui,
+    ownership: ControlOwnership,
+    target_label: &str,
+    screen_ordinal: usize,
+) -> Option<OwnershipPillAction> {
+    let mut action = None;
+    match ownership {
+        ControlOwnership::LocalMac => {
+            ui.label(
+                RichText::new("键鼠在 Mac")
+                    .color(theme::TEXT_SECONDARY)
+                    .size(12.0),
+            );
+            if ui
+                .small_button("接管")
+                .on_hover_text("将键鼠控制权切换到当前就绪的远端画面（不会发送鼠标点击）")
+                .clicked()
+            {
+                action = Some(OwnershipPillAction::Engage);
+            }
+        }
+        ControlOwnership::RemoteActive(_) => {
+            ui.label(
+                RichText::new(format!("正在控制 {target_label} · 屏 {screen_ordinal}"))
+                    .color(Color32::from_rgb(100, 215, 255))
+                    .strong()
+                    .size(12.0),
+            );
+            if ui
+                .small_button("交还 Mac")
+                .on_hover_text("立即释放所有远端按键并将键鼠交还给 Mac（Ctrl+Alt+Shift+Esc）")
+                .clicked()
+            {
+                action = Some(OwnershipPillAction::Release);
+            }
+        }
+        ControlOwnership::MenuPaused => {
+            ui.label(
+                RichText::new("菜单打开 · 已暂停")
+                    .color(theme::STATUS_WARN)
+                    .size(12.0),
+            );
+            if ui
+                .small_button("交还 Mac")
+                .on_hover_text("立即取消菜单恢复并把键鼠交还给 Mac（Ctrl+Alt+Shift+Esc）")
+                .clicked()
+            {
+                action = Some(OwnershipPillAction::Release);
+            }
+        }
+    }
+    action
+}
 
 /// 单屏顶部悬浮栏实时信息快照（主屏与全部副屏共用同一套口径与配色）。
 #[derive(Debug, Clone, PartialEq)]
@@ -455,6 +518,25 @@ impl DesktopApp {
         let mut toggle_pin = false;
         let mut toggle_fs_or_proj = false;
         let mut disconnect_active = false;
+        let mut pill_action: Option<OwnershipPillAction> = None;
+        let ownership = self.input_targets.ownership();
+        let (pill_label, pill_ordinal) = {
+            let target_viewer = match ownership {
+                ControlOwnership::RemoteActive(t) => self
+                    .sessions
+                    .iter()
+                    .find(|v| v.session_id == t.session)
+                    .map(|v| (v, t.display_id)),
+                _ => self
+                    .sessions
+                    .get(active_idx)
+                    .map(|v| (v, v.surface_id as u32)),
+            };
+            match target_viewer {
+                Some((v, did)) => (v.label.clone(), self.screen_ordinal_for_display(v, did)),
+                None => (label.clone(), 1),
+            }
+        };
 
         let bar_area = egui::Area::new(egui::Id::unique("unified_session_bar"))
             .order(egui::Order::Foreground)
@@ -497,6 +579,14 @@ impl DesktopApp {
                             )
                             .on_hover_text("当前键盘与剪贴板输入正在同步广播到所有已连接主机");
                         }
+
+                        if let Some(act) =
+                            draw_control_ownership_pill(ui, ownership, &pill_label, pill_ordinal)
+                        {
+                            pill_action = Some(act);
+                        }
+
+                        ui.separator();
 
                         if !telemetry.screen_label.is_empty() {
                             ui.label(
@@ -617,17 +707,27 @@ impl DesktopApp {
         let bar_rect = bar_area.response.rect;
         self.active_bar_rect = Some(bar_rect);
 
-        // 先应用连接栏按钮切换。
+        // 先应用控制权胶囊和连接栏按钮切换。
+        match pill_action {
+            Some(OwnershipPillAction::Engage) => {
+                if let Some(target) = self.current_main_ready_target(None) {
+                    self.engage_window_capture(target);
+                } else {
+                    self.notify("当前画面尚未就绪，请等待首帧出现后再接管", true);
+                }
+            }
+            Some(OwnershipPillAction::Release) => {
+                self.explicit_release_capture();
+            }
+            None => {}
+        }
         if let Some(pop) = toggle_popover {
             let next = if self.session_popover == Some(pop) {
                 None
             } else {
                 Some(pop)
             };
-            if next.is_some() {
-                self.release_captured_modifiers();
-            }
-            self.session_popover = next;
+            self.open_or_switch_session_popover(next, WindowInstance::Main);
         }
         if toggle_pin {
             if is_immersive {
@@ -685,18 +785,41 @@ impl DesktopApp {
         let mut toggle_satellites = false;
         let mut pending_projection_mode: Option<ProjectionDisplayMode> = None;
         let mut request_push_clip = false;
+        let mut request_pull_clip: Option<SessionId> = None;
         let mut fire_chord: Option<SystemChord> = None;
         let mut fire_power: Option<HostPowerCommand> = None;
         let mut close_popover = false;
         let mut bandwidth_changed = false;
+        let mut updated_device_keymap: Option<(String, KeyboardMappingMode)> = None;
+        let mut confirm_enable_auto_sync = false;
+        let mut cancel_auto_sync_confirm = false;
+        let mut disable_auto_sync = false;
+        let mut request_auto_sync_toggle_on = false;
 
-        let push_clip_enabled = self.clipboard_push_has_allowed_target(self.clipboard_scope());
+        let connected_ids: Vec<SessionId> = self.sessions.iter().map(|v| v.session_id).collect();
+        let cmd_target = self
+            .input_targets
+            .menu_command_target(self.broadcast_input, &connected_ids);
+        let cmd_primary_idx = cmd_target
+            .primary_session
+            .and_then(|sid| self.sessions.iter().position(|v| v.session_id == sid));
+        let push_clip_enabled = cmd_target.target_sessions.iter().any(|sid| {
+            self.sessions
+                .iter()
+                .find(|v| v.session_id == *sid)
+                .is_some_and(|v| v.clipboard_policy != ClipboardPolicy::Disabled)
+        });
         let operator_only = !self.cfg.is_hosting_enabled();
         let active_idx = self.active_session_idx;
         let broadcast_now = self.broadcast_input;
         let current_proj_mode = self.cfg.projection_display_mode;
         let requested_quality = self.cfg.quality_mode();
         let all_at_once = self.cfg.multi_screen_all_at_once;
+        let global_keymap_mode = self.cfg.keyboard_mapping_mode;
+        let auto_sync_enabled = self.cfg.mac_auto_clipboard_sync;
+        let auto_sync_prompted = self.cfg.mac_auto_clipboard_prompted;
+        let pending_auto_sync_confirm = self.pending_mac_auto_sync_confirm;
+        let device_keymap_override_snapshot = self.cfg.device_keyboard_mappings.clone();
 
         let area = egui::Area::new(egui::Id::unique("unified_session_popover"))
             .order(egui::Order::Foreground)
@@ -1236,33 +1359,57 @@ impl DesktopApp {
                             });
 
                             ui.separator();
-                            if let Some(viewer) = self.sessions.get_mut(active_idx) {
+                            let target_idx = cmd_primary_idx.unwrap_or(active_idx);
+                            if let Some(viewer) = self.sessions.get_mut(target_idx) {
+                                let target_sid = viewer.session_id;
+                                let profile_key = viewer.remote.display_profile_key();
+                                let mut selected_keymap = device_keymap_override_snapshot
+                                    .get(&profile_key)
+                                    .copied()
+                                    .unwrap_or(global_keymap_mode);
                                 ui.horizontal(|ui| {
                                     ui.label("剪贴板策略");
+                                    let prev_policy = viewer.clipboard_policy;
                                     clipboard_policy_combo(
                                         ui,
                                         "live-clip-policy",
                                         &mut viewer.clipboard_policy,
                                     );
+                                    if viewer.clipboard_policy != prev_policy {
+                                        viewer
+                                            .clipboard_tracker
+                                            .on_policy_changed(viewer.clipboard_policy);
+                                        viewer.allow_next_clipboard_pull = false;
+                                        viewer.remote.session.revoke_pending_clipboard_pull();
+                                    }
                                 });
-                                let pull_tip = match viewer.last_clipboard_chars {
-                                    Some(n) => format!("拉取远端纯文本剪贴板（最近 {n} 字符）"),
-                                    None => "主动向受控主机拉取当前纯文本剪贴板".to_owned(),
+                                let pull_allowed = matches!(
+                                    viewer.clipboard_policy,
+                                    ClipboardPolicy::Bidirectional
+                                        | ClipboardPolicy::ExplicitPullFromHost
+                                );
+                                let pull_tip = match viewer.clipboard_policy {
+                                    ClipboardPolicy::Disabled => {
+                                        "当前剪贴板策略已禁用跨端收发".to_owned()
+                                    }
+                                    ClipboardPolicy::ClientToHostOnly => {
+                                        "当前策略仅允许发送到远端，不允许从远端拉取".to_owned()
+                                    }
+                                    _ => match viewer.clipboard_tracker.last_chars.or(viewer.last_clipboard_chars) {
+                                        Some(n) => format!("拉取远端纯文本剪贴板（最近 {n} 字符）"),
+                                        None => "主动向受控主机拉取当前纯文本剪贴板".to_owned(),
+                                    },
                                 };
                                 ui.horizontal(|ui| {
                                     if ui
                                         .add_enabled(
-                                            viewer.clipboard_policy != ClipboardPolicy::Disabled,
+                                            pull_allowed,
                                             egui::Button::new("📥 拉取远端剪贴板"),
                                         )
                                         .on_hover_text(pull_tip)
                                         .clicked()
                                     {
-                                        viewer.allow_next_clipboard_pull = true;
-                                        let _ = viewer
-                                            .remote
-                                            .session
-                                            .request_remote_clipboard(ClipboardFormatKind::PlainText);
+                                        request_pull_clip = Some(target_sid);
                                         close_popover = true;
                                     }
                                     if ui
@@ -1276,16 +1423,89 @@ impl DesktopApp {
                                         close_popover = true;
                                     }
                                 });
+                                if viewer.clipboard_tracker.pending_unapplied_remote_text
+                                    && pull_allowed
+                                {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new("远端有未覆盖到 Mac 的文本")
+                                                .size(11.5)
+                                                .color(theme::STATUS_WARN),
+                                        );
+                                        if ui.small_button("取回最新远端文本").clicked() {
+                                            request_pull_clip = Some(target_sid);
+                                            close_popover = true;
+                                        }
+                                    });
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.label("本设备键盘映射");
+                                    egui::ComboBox::from_id_salt("live-device-keymap")
+                                        .width(210.0)
+                                        .selected_text(selected_keymap.label())
+                                        .show_ui(ui, |ui| {
+                                            for mode in KeyboardMappingMode::ALL {
+                                                ui.selectable_value(
+                                                    &mut selected_keymap,
+                                                    mode,
+                                                    mode.label(),
+                                                );
+                                            }
+                                        });
+                                    if selected_keymap != device_keymap_override_snapshot
+                                        .get(&profile_key)
+                                        .copied()
+                                        .unwrap_or(global_keymap_mode)
+                                    {
+                                        updated_device_keymap =
+                                            Some((profile_key, selected_keymap));
+                                    }
+                                });
+                                let mut want_auto_sync = auto_sync_enabled;
+                                if ui
+                                    .checkbox(&mut want_auto_sync, "Mac 自动同步本机纯文本剪贴板")
+                                    .clicked()
+                                {
+                                    if want_auto_sync && !auto_sync_prompted {
+                                        request_auto_sync_toggle_on = true;
+                                    } else if want_auto_sync {
+                                        confirm_enable_auto_sync = true;
+                                    } else {
+                                        disable_auto_sync = true;
+                                    }
+                                }
+                                if pending_auto_sync_confirm {
+                                    ui.group(|ui| {
+                                        ui.label(
+                                            RichText::new(
+                                                "确认后，仅在已接管远端且未暂停时自动将新复制的纯文本同步给当前控制目标（不含图片、富文本与文件）。",
+                                            )
+                                            .size(11.5)
+                                            .color(theme::STATUS_WARN),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("确认开启").clicked() {
+                                                confirm_enable_auto_sync = true;
+                                            }
+                                            if ui.small_button("取消").clicked() {
+                                                cancel_auto_sync_confirm = true;
+                                            }
+                                        });
+                                    });
+                                }
                                 ui.separator();
                                 ui.horizontal(|ui| {
-                                    let cap_text = if viewer.captured {
-                                        "键鼠状态：已捕获至远端"
+                                    let cap_text = if self.input_targets.is_menu_paused() {
+                                        "键鼠状态：菜单打开 · 已暂停（关闭菜单自动恢复）"
+                                    } else if self.input_targets.is_captured() {
+                                        "键鼠状态：正在控制远端"
                                     } else {
-                                        "键鼠状态：点击画面即可捕获"
+                                        "键鼠状态：键鼠在 Mac（点击画面即可接管）"
                                     };
                                     ui.label(RichText::new(cap_text).color(theme::TEXT_SECONDARY));
-                                    if viewer.captured
-                                        && ui.button("释放捕获 (Ctrl+Alt+Shift+Esc)").clicked()
+                                    if (self.input_targets.is_captured()
+                                        || self.input_targets.is_menu_paused())
+                                        && ui.button("交还 Mac (Ctrl+Alt+Shift+Esc)").clicked()
                                     {
                                         uncapture_active = true;
                                         close_popover = true;
@@ -1298,8 +1518,41 @@ impl DesktopApp {
 
         self.active_popover_rect = Some(area.response.rect);
 
+        if let Some((profile_key, mode)) = updated_device_keymap {
+            self.cfg.device_keyboard_mappings.insert(profile_key, mode);
+            self.save_config();
+        }
+        if request_auto_sync_toggle_on {
+            self.pending_mac_auto_sync_confirm = true;
+        }
+        if cancel_auto_sync_confirm {
+            self.pending_mac_auto_sync_confirm = false;
+        }
+        if confirm_enable_auto_sync {
+            self.pending_mac_auto_sync_confirm = false;
+            self.cfg.mac_auto_clipboard_sync = true;
+            self.cfg.mac_auto_clipboard_prompted = true;
+            self.clipboard_sync
+                .rebase_baseline(self.local_clipboard.change_count());
+            self.save_config();
+            self.notify("已开启 Mac 自动同步纯文本剪贴板", false);
+        }
+        if disable_auto_sync {
+            self.pending_mac_auto_sync_confirm = false;
+            self.cfg.mac_auto_clipboard_sync = false;
+            self.clipboard_sync
+                .rebase_baseline(self.local_clipboard.change_count());
+            self.save_config();
+        }
+        if let Some(sid) = request_pull_clip {
+            self.trigger_manual_pull_clipboard(WindowInstance::Main, Some(sid));
+        }
         if close_popover {
-            self.session_popover = None;
+            if uncapture_active {
+                self.explicit_release_capture();
+            } else {
+                self.open_or_switch_session_popover(None, WindowInstance::Main);
+            }
         }
         if let Some(next_idx) = switch_to_tab {
             self.switch_active_session_tab(next_idx);
@@ -1310,7 +1563,7 @@ impl DesktopApp {
         if open_devices {
             self.exit_active_projection(None);
             self.set_fullscreen(false);
-            self.release_captured_modifiers();
+            self.explicit_release_capture();
             self.page = Page::Devices;
             return;
         }
@@ -1324,8 +1577,8 @@ impl DesktopApp {
                 return;
             }
         }
-        if uncapture_active {
-            self.release_captured_modifiers();
+        if uncapture_active && !close_popover {
+            self.explicit_release_capture();
         }
         if request_match_res {
             self.match_client_native_resolution();

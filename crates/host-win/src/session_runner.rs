@@ -43,12 +43,12 @@ use prismadesk_net::{
     write_signaling_frame_auto,
 };
 use prismadesk_proto::{
-    AudioCaptureScope, AudioPacket, ChromaFormat, ClipboardFormatKind, ClipboardPayload,
-    ColorBitDepth, ControlMessage, CursorFastUpdate, DEFAULT_SIGNALING_PORT,
-    DEFAULT_STUN_PRIMARY_PORT, DEFAULT_STUN_SECONDARY_PORT, DeviceRole, DisplayDescriptor,
-    DisplayMappingReport, DisplayMappingStatus, DisplayTopology, EncodeQualityMode,
-    SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode, SignalingMessage, VideoCodec,
-    VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
+    AudioCaptureScope, AudioPacket, ChromaFormat, ClipboardPayload, ColorBitDepth, ControlMessage,
+    CursorFastUpdate, DEFAULT_SIGNALING_PORT, DEFAULT_STUN_PRIMARY_PORT,
+    DEFAULT_STUN_SECONDARY_PORT, DeviceRole, DisplayDescriptor, DisplayMappingReport,
+    DisplayMappingStatus, DisplayTopology, EncodeQualityMode, SeamlessClientCommand,
+    SeamlessWindowEvent, SessionViewMode, SignalingMessage, VideoCodec, VideoFeedback,
+    VideoTrackConfig, VirtualDisplayCommand,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -63,6 +63,7 @@ use crate::capture_dxgi_wgc::{
     BatchDisplayBinding, CaptureError, CaptureTarget, FrameCaptureBackend, IddOsIdentity,
     PhysicalTopologyObservation, PhysicalTopologyRefresh, SyntheticTestCaptureBackend,
 };
+use crate::clipboard_paste::{PasteRequestCache, WinPasteHostOps, execute_paste_text_request};
 use crate::clipboard_win::{ClipboardError, WinClipboardManager};
 use crate::control_banner::{ControlBannerGuard, show_control_banner};
 use crate::encode_nvenc::{
@@ -804,8 +805,13 @@ pub struct HostSessionEngine {
     last_visible_cursor_surface: Option<u64>,
     /// Host power command handler.
     power: PowerManager,
-    /// Win32 clipboard manager (or isolated dry-run memory).
-    clipboard: WinClipboardManager,
+    /// Win32 clipboard manager (or isolated dry-run memory), shared with the serial input worker
+    /// so `PasteText` never blocks the media or video pipelines.
+    clipboard: Arc<Mutex<WinClipboardManager>>,
+    /// Per-session bounded deduplication cache for `PasteText` requests.
+    paste_cache: Arc<Mutex<PasteRequestCache>>,
+    /// Monotonic counter bumped when an emergency `ReleaseAllKeys` arrives.
+    emergency_release_epoch: Arc<AtomicU64>,
     /// Most recent clipboard payload written from the remote or polled from the local OS.
     last_clipboard: Option<ClipboardPayload>,
     /// Queued per-track control messages (`ConfigureVideoTrack` fallback announcements and
@@ -2996,7 +3002,9 @@ impl HostSessionEngine {
             input,
             last_visible_cursor_surface: None,
             power,
-            clipboard,
+            clipboard: Arc::new(Mutex::new(clipboard)),
+            paste_cache: Arc::new(Mutex::new(PasteRequestCache::new())),
+            emergency_release_epoch: Arc::new(AtomicU64::new(0)),
             last_clipboard: None,
             pending_track_configs: Vec::new(),
         };
@@ -4860,19 +4868,24 @@ impl HostSessionEngine {
         &self.power
     }
 
-    /// Returns the clipboard manager.
-    pub fn clipboard_manager(&self) -> &WinClipboardManager {
-        &self.clipboard
+    /// Returns the shared clipboard manager handle.
+    pub fn clipboard_handle(&self) -> Arc<Mutex<WinClipboardManager>> {
+        Arc::clone(&self.clipboard)
     }
 
-    /// Returns the clipboard manager for direct configuration or inspection.
-    pub fn clipboard_manager_mut(&mut self) -> &mut WinClipboardManager {
-        &mut self.clipboard
+    /// Returns the shared `PasteText` deduplication cache handle.
+    pub fn paste_cache_handle(&self) -> Arc<Mutex<PasteRequestCache>> {
+        Arc::clone(&self.paste_cache)
+    }
+
+    /// Returns the shared emergency-release epoch counter handle.
+    pub fn emergency_release_epoch_handle(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.emergency_release_epoch)
     }
 
     /// Switches between isolated dry-run clipboard memory and real Win32 OS clipboard access.
     pub fn set_real_os_clipboard(&mut self, enabled: bool) {
-        self.clipboard.set_dry_run(!enabled);
+        self.clipboard.lock().set_dry_run(!enabled);
     }
 
     /// Returns the most recent clipboard payload written from the remote or polled locally.
@@ -5216,13 +5229,17 @@ impl HostSessionEngine {
                 } else {
                     ClientCodecNegotiationState::Inactive
                 };
-                // Advertise DisplayReconcileV1 and ClientCodecCapabilitiesV2 in the GPU name field.
+                // Advertise DisplayReconcileV1, ClientCodecCapabilitiesV2, StreamControlV1,
+                // ClipboardPasteV1, and explicit platform in the GPU name field.
+                let host_platform = Some(prismadesk_proto::HostPlatform::Windows);
                 actions.push(SessionOutboundAction::Control(ControlMessage::AuthResult {
                     accepted,
                     reason,
-                    host_gpu_name: prismadesk_proto::with_host_capabilities(
+                    host_gpu_name: prismadesk_proto::with_host_capabilities_ext(
                         &self.gpu_profile.adapter_name,
                         true,
+                        true,
+                        host_platform,
                     ),
                     topology: if accepted {
                         let mut topology = self.virtual_display.topology().clone();
@@ -5629,36 +5646,48 @@ impl HostSessionEngine {
             }
             ControlMessage::Clipboard(payload) => {
                 debug!("received remote clipboard synchronization payload");
-                if let Err(err) = self.clipboard.write_payload(&payload) {
-                    warn!("failed to synchronize remote clipboard to OS: {err}");
+                match self.clipboard.lock().write_payload(&payload) {
+                    Ok(()) => self.last_clipboard = Some(payload),
+                    Err(err) => {
+                        warn!("failed to synchronize remote clipboard to OS: {err}");
+                    }
                 }
-                self.last_clipboard = Some(payload);
             }
             ControlMessage::ClipboardRequest { format } => {
-                let from_os = self.clipboard.read_format(format).ok().flatten();
-                // If the OS clipboard no longer holds this format, fall back to the last payload
-                // exchanged in this session.
-                let fallback = if from_os.is_none() {
-                    match (&self.last_clipboard, format) {
-                        (Some(ClipboardPayload::PlainText(s)), ClipboardFormatKind::PlainText) => {
-                            Some(ClipboardPayload::PlainText(s.clone()))
-                        }
-                        (Some(ClipboardPayload::Html(h)), ClipboardFormatKind::Html) => {
-                            Some(ClipboardPayload::Html(h.clone()))
-                        }
-                        (Some(ClipboardPayload::ImagePng(b)), ClipboardFormatKind::ImagePng) => {
-                            Some(ClipboardPayload::ImagePng(b.clone()))
-                        }
-                        _ => None,
+                // Never return a stale cached `last_clipboard` when reading the real OS clipboard
+                // fails or no longer holds the requested format.
+                match self.clipboard.lock().read_format(format) {
+                    Ok(Some(payload)) => {
+                        actions.push(SessionOutboundAction::Control(ControlMessage::Clipboard(
+                            payload,
+                        )));
                     }
-                } else {
-                    None
-                };
-                if let Some(payload) = from_os.or(fallback) {
-                    actions.push(SessionOutboundAction::Control(ControlMessage::Clipboard(
-                        payload,
-                    )));
+                    Ok(None) => {}
+                    Err(err) => {
+                        warn!("failed to read OS clipboard for request: {err}");
+                    }
                 }
+            }
+            ControlMessage::PasteText { request_id, text } => {
+                let status = {
+                    let mut cache = self.paste_cache.lock();
+                    let mut ops = WinPasteHostOps {
+                        clipboard: &self.clipboard,
+                        input: &self.input,
+                        emergency_release_epoch: &self.emergency_release_epoch,
+                    };
+                    execute_paste_text_request(
+                        true,
+                        request_id,
+                        &text,
+                        &mut cache,
+                        &mut ops,
+                        Instant::now(),
+                    )
+                };
+                actions.push(SessionOutboundAction::Control(
+                    ControlMessage::PasteResult { request_id, status },
+                ));
             }
             ControlMessage::AudioConfig {
                 enabled,
@@ -5706,7 +5735,8 @@ impl HostSessionEngine {
             | ControlMessage::PrivacyModeStatus { .. }
             | ControlMessage::SeamlessEvent(_)
             | ControlMessage::ClipboardOffer { .. }
-            | ControlMessage::MediaSyncClock { .. } => {}
+            | ControlMessage::MediaSyncClock { .. }
+            | ControlMessage::PasteResult { .. } => {}
         }
 
         Ok(actions)
@@ -5741,9 +5771,13 @@ impl HostSessionEngine {
         if !self.is_authenticated() {
             return Vec::new();
         }
-        let Some(change) = self.clipboard.poll_change() else {
+        let Some(mut clip) = self.clipboard.try_lock() else {
             return Vec::new();
         };
+        let Some(change) = clip.poll_change() else {
+            return Vec::new();
+        };
+        drop(clip);
         self.last_clipboard = Some(change.payload.clone());
         vec![
             ControlMessage::ClipboardOffer {
@@ -8149,6 +8183,9 @@ async fn run_peer_session(
     let capture_handle = initial_engine.capture_handle();
     let audio_handle = initial_engine.audio_handle();
     let input_handle = initial_engine.input_handle();
+    let clipboard_handle = initial_engine.clipboard_handle();
+    let paste_cache_handle = initial_engine.paste_cache_handle();
+    let emergency_release_epoch = initial_engine.emergency_release_epoch_handle();
     let authenticated_flag = Arc::new(AtomicBool::new(initial_engine.is_authenticated()));
     let audio_lifecycle = AudioLifecycle::spawn(Arc::clone(&media));
     initial_engine.set_audio_lifecycle(audio_lifecycle.clone());
@@ -8159,6 +8196,98 @@ async fn run_peer_session(
     // senders can never multiply a burst.
     let (control_tx, control_rx) = tokio::sync::mpsc::unbounded_channel::<EgressItem>();
     let (retransmit_tx, retransmit_rx) = tokio::sync::mpsc::channel::<EgressItem>(8);
+    // Dedicated serial input/paste worker so `PasteText` preserves order with surrounding discrete
+    // inputs without blocking the video/audio pipeline or emergency `ReleaseAllKeys`.
+    enum HostFastInputCmd {
+        Input(Vec<prismadesk_proto::InputEvent>),
+        PasteText { request_id: u64, text: String },
+    }
+    let (fast_input_tx, fast_input_thread) = {
+        let (tx, rx) = std::sync::mpsc::channel::<HostFastInputCmd>();
+        let worker_input = Arc::clone(&input_handle);
+        let worker_clipboard = Arc::clone(&clipboard_handle);
+        let worker_cache = Arc::clone(&paste_cache_handle);
+        let worker_epoch = Arc::clone(&emergency_release_epoch);
+        let worker_ctl_tx = control_tx.clone();
+        let handle = std::thread::Builder::new()
+            .name(format!("prisma-host-input-{session_id}"))
+            .spawn(move || {
+                let mut pending_input: Vec<prismadesk_proto::InputEvent> = Vec::new();
+                let flush_inputs = |pending: &mut Vec<prismadesk_proto::InputEvent>| {
+                    if pending.is_empty() {
+                        return;
+                    }
+                    let merged = coalesce_host_input_events(pending);
+                    pending.clear();
+                    if !merged.is_empty()
+                        && let Err(err) = worker_input.lock().inject_batch(&merged)
+                    {
+                        warn!("serial input injection failed: {err}");
+                    }
+                };
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        HostFastInputCmd::Input(events) => {
+                            pending_input.extend(events);
+                            while let Ok(next) = rx.try_recv() {
+                                match next {
+                                    HostFastInputCmd::Input(more) => pending_input.extend(more),
+                                    HostFastInputCmd::PasteText { request_id, text } => {
+                                        flush_inputs(&mut pending_input);
+                                        let status = {
+                                            let mut cache = worker_cache.lock();
+                                            let mut ops = WinPasteHostOps {
+                                                clipboard: &worker_clipboard,
+                                                input: &worker_input,
+                                                emergency_release_epoch: &worker_epoch,
+                                            };
+                                            execute_paste_text_request(
+                                                true,
+                                                request_id,
+                                                &text,
+                                                &mut cache,
+                                                &mut ops,
+                                                Instant::now(),
+                                            )
+                                        };
+                                        let _ = worker_ctl_tx.send(EgressItem::Control(
+                                            ControlMessage::PasteResult { request_id, status },
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                            flush_inputs(&mut pending_input);
+                        }
+                        HostFastInputCmd::PasteText { request_id, text } => {
+                            flush_inputs(&mut pending_input);
+                            let status = {
+                                let mut cache = worker_cache.lock();
+                                let mut ops = WinPasteHostOps {
+                                    clipboard: &worker_clipboard,
+                                    input: &worker_input,
+                                    emergency_release_epoch: &worker_epoch,
+                                };
+                                execute_paste_text_request(
+                                    true,
+                                    request_id,
+                                    &text,
+                                    &mut cache,
+                                    &mut ops,
+                                    Instant::now(),
+                                )
+                            };
+                            let _ = worker_ctl_tx.send(EgressItem::Control(
+                                ControlMessage::PasteResult { request_id, status },
+                            ));
+                        }
+                    }
+                }
+                flush_inputs(&mut pending_input);
+            })
+            .ok();
+        (tx, handle)
+    };
     // Per-track latest slots prevent one large keyframe from blocking unrelated tracks.
     let media_queue = LatestMediaQueue::new(Arc::clone(&media));
     // Set only after the media task flushed its terminal rejection through the reliable control
@@ -8591,18 +8720,51 @@ async fn run_peer_session(
                             "control ping reached the host"
                         );
                     }
-                    // Off-lock input fast path: never stall mouse/keyboard behind capture/encode.
+                    // Serial input/paste path: never stall mouse/keyboard behind capture/encode,
+                    // while keeping `PasteText` strictly ordered with surrounding discrete inputs.
+                    // Emergency `ReleaseAllKeys` bumps the epoch and bypasses the queue so a slow
+                    // clipboard write can never delay key release.
                     if let ControlMessage::InputBatch(events) = &ctrl_msg
                         && authenticated_flag.load(Ordering::Acquire)
                     {
                         if let Some(focused) = focused_display_from_input_batch(events) {
                             media.note_focused_display(focused);
                         }
-                        let merged = coalesce_host_input_events(events);
-                        if !merged.is_empty()
-                            && let Err(err) = input_handle.lock().inject_batch(&merged)
+                        if events
+                            .iter()
+                            .any(|e| matches!(e, prismadesk_proto::InputEvent::ReleaseAllKeys))
                         {
-                            warn!("off-lock input injection failed: {err}");
+                            emergency_release_epoch.fetch_add(1, Ordering::AcqRel);
+                            if let Err(err) = input_handle
+                                .lock()
+                                .inject_batch(&[prismadesk_proto::InputEvent::ReleaseAllKeys])
+                            {
+                                warn!("emergency key release failed: {err}");
+                            }
+                        } else if fast_input_tx
+                            .send(HostFastInputCmd::Input(events.clone()))
+                            .is_err()
+                        {
+                            debug!("host serial input worker closed");
+                        }
+                        continue;
+                    }
+                    if let ControlMessage::PasteText { request_id, text } = &ctrl_msg
+                        && authenticated_flag.load(Ordering::Acquire)
+                    {
+                        if fast_input_tx
+                            .send(HostFastInputCmd::PasteText {
+                                request_id: *request_id,
+                                text: text.clone(),
+                            })
+                            .is_err()
+                        {
+                            let _ = control_tx.send(EgressItem::Control(
+                                ControlMessage::PasteResult {
+                                    request_id: *request_id,
+                                    status: prismadesk_proto::PasteTextStatus::Rejected,
+                                },
+                            ));
                         }
                         continue;
                     }
@@ -8742,6 +8904,13 @@ async fn run_peer_session(
     // Lower this session's banner entry as soon as the control loop ends, before the media and
     // egress tasks are torn down.
     drop(banner_guard);
+    drop(fast_input_tx);
+    if let Some(handle) = fast_input_thread {
+        let _ = tokio::task::spawn_blocking(move || {
+            let _ = handle.join();
+        })
+        .await;
+    }
     drop(fec_tx);
     media_task.abort();
     fec_task.abort();
@@ -9677,8 +9846,8 @@ mod tests {
                 .poll_physical_topology_updates(complete_physical_observation(full_swapped.clone()))
                 .is_empty()
         );
-        let actions = engine
-            .poll_physical_topology_updates(complete_physical_observation(full_swapped));
+        let actions =
+            engine.poll_physical_topology_updates(complete_physical_observation(full_swapped));
         assert!(actions.iter().any(|action| matches!(
             action,
             SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topo))
@@ -17364,8 +17533,12 @@ mod tests {
                 _ => None,
             })
             .expect("accepted AuthResult");
-        let expected =
-            prismadesk_proto::with_host_capabilities(&engine.gpu_profile.adapter_name, true);
+        let expected = prismadesk_proto::with_host_capabilities_ext(
+            &engine.gpu_profile.adapter_name,
+            true,
+            true,
+            Some(prismadesk_proto::HostPlatform::Windows),
+        );
         assert_eq!(host_gpu_name, expected);
         assert!(prismadesk_proto::host_supports_client_codec_caps_v2(
             &host_gpu_name
@@ -17373,10 +17546,99 @@ mod tests {
         assert!(prismadesk_proto::host_supports_display_reconciliation(
             &host_gpu_name
         ));
+        assert!(prismadesk_proto::host_supports_clipboard_paste_v1(
+            &host_gpu_name
+        ));
+        assert_eq!(
+            prismadesk_proto::host_declared_platform(&host_gpu_name),
+            Some(prismadesk_proto::HostPlatform::Windows)
+        );
         assert!(
             host_gpu_name.ends_with(prismadesk_proto::DISPLAY_RECONCILE_CAPABILITY_SUFFIX),
             "DisplayReconcileV1 must remain the final suffix for existing clients"
         );
+    }
+
+    #[test]
+    fn paste_text_and_clipboard_failure_never_poison_cache_or_replay_stale_content() {
+        let cfg = HostConfig {
+            access_password: None,
+            ..HostConfig::default()
+        };
+        let mut engine =
+            HostSessionEngine::new_synthetic_rtx5070ti(cfg, 640, 360).expect("synthetic engine");
+        let _ = engine
+            .handle_control_message(ControlMessage::Authenticate {
+                device_id: "ctl".into(),
+                password_proof_sha256: [0; 32],
+                requested_mode: SessionViewMode::FullDesktop {
+                    active_display_ids: vec![],
+                },
+            })
+            .expect("auth");
+
+        // Writing an oversized clipboard payload must fail and must NOT update last_clipboard.
+        let oversized = ClipboardPayload::PlainText("x".repeat(17 * 1024 * 1024));
+        let _ = engine
+            .handle_control_message(ControlMessage::Clipboard(oversized))
+            .expect("oversized clipboard ignored safely");
+        assert_eq!(engine.last_clipboard(), None);
+
+        // Requesting clipboard when OS slot is empty must NOT fabricate from last_clipboard.
+        engine.last_clipboard = Some(ClipboardPayload::PlainText("STALE".into()));
+        let req_actions = engine
+            .handle_control_message(ControlMessage::ClipboardRequest {
+                format: prismadesk_proto::ClipboardFormatKind::PlainText,
+            })
+            .expect("clipboard request");
+        assert!(
+            !req_actions.iter().any(|a| matches!(
+                a,
+                SessionOutboundAction::Control(ControlMessage::Clipboard(_))
+            )),
+            "empty/failed OS clipboard must not fall back to stale cache"
+        );
+
+        // Valid PasteText writes, injects once, and deduplicates repeat request_id.
+        let before_input = engine.input_handle().lock().injected_count();
+        let paste_actions = engine
+            .handle_control_message(ControlMessage::PasteText {
+                request_id: 101,
+                text: "NEW\nLINE".into(),
+            })
+            .expect("paste text");
+        assert!(paste_actions.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::PasteResult {
+                request_id: 101,
+                status: prismadesk_proto::PasteTextStatus::Injected,
+            })
+        )));
+        let after_first = engine.input_handle().lock().injected_count();
+        assert_eq!(after_first - before_input, 4);
+        assert_eq!(
+            engine
+                .clipboard_handle()
+                .lock()
+                .read_format(prismadesk_proto::ClipboardFormatKind::PlainText)
+                .expect("read dry-run"),
+            Some(ClipboardPayload::PlainText("NEW\r\nLINE".into()))
+        );
+
+        let dup_actions = engine
+            .handle_control_message(ControlMessage::PasteText {
+                request_id: 101,
+                text: "NEW\nLINE".into(),
+            })
+            .expect("dup paste text");
+        assert!(dup_actions.iter().any(|a| matches!(
+            a,
+            SessionOutboundAction::Control(ControlMessage::PasteResult {
+                request_id: 101,
+                status: prismadesk_proto::PasteTextStatus::Injected,
+            })
+        )));
+        assert_eq!(engine.input_handle().lock().injected_count(), after_first);
     }
 
     #[test]

@@ -1919,3 +1919,253 @@ async fn max_clipboard_payload_fits_transport_reliable_framing() {
         "max clipboard must be queued as reliable seq 1 without a sequence gap"
     );
 }
+
+#[tokio::test]
+async fn paste_text_capability_validation_firewall_and_pull_revoke() {
+    let session_id = 0x7711_u64;
+    let c_id = DeviceIdentity::generate();
+    let h_id = DeviceIdentity::generate();
+    let c_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+    let h_sock = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+    let c_addr: SocketAddr = format!("127.0.0.1:{}", c_sock.local_addr().unwrap().port())
+        .parse()
+        .unwrap();
+    let h_addr: SocketAddr = format!("127.0.0.1:{}", h_sock.local_addr().unwrap().port())
+        .parse()
+        .unwrap();
+    let c_cipher =
+        Arc::new(SessionCipher::from_ecdh(&c_id, &h_id.public_bytes(), session_id, true).unwrap());
+    let h_cipher =
+        Arc::new(SessionCipher::from_ecdh(&h_id, &c_id.public_bytes(), session_id, false).unwrap());
+    let c_tx = Arc::new(HybridSessionTransport::new(
+        c_sock, session_id, "client", c_cipher, 11,
+    ));
+    let h_tx = Arc::new(HybridSessionTransport::new(
+        h_sock, session_id, "host", h_cipher, 11,
+    ));
+    c_tx.set_direct_peer(h_addr, TransportTier::LanDirect);
+    h_tx.set_direct_peer(c_addr, TransportTier::LanDirect);
+    let initial_path = c_tx.active_path().unwrap();
+
+    let ui_events: Arc<Mutex<Vec<UiEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ui_clone = Arc::clone(&ui_events);
+    let callbacks = SessionCallbacks {
+        on_ui_event: Some(Arc::new(move |ev| ui_clone.lock().push(ev))),
+        ..SessionCallbacks::default()
+    };
+
+    // First verify legacy host (no clipboardpastev1 marker) rejects send_paste_text.
+    let session = ClientSession::from_established_transport(
+        Arc::clone(&c_tx),
+        session_id,
+        "host".into(),
+        "client".into(),
+        NatType::OpenInternet,
+        initial_path,
+        "pw".into(),
+        SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        },
+        ClientCodecCapabilitiesSpec::default(),
+        Arc::new(SeamlessStateStore::new()),
+        callbacks,
+    )
+    .await
+    .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), h_tx.recv_event())
+        .await
+        .unwrap()
+        .unwrap();
+    h_tx.send_control(&ControlMessage::AuthResult {
+        accepted: true,
+        reason: "ok".into(),
+        host_gpu_name: prismadesk_proto::with_host_capabilities("Legacy GPU", true),
+        topology: Some(sample_topology()),
+    })
+    .await
+    .unwrap();
+    let _ = recv_capability_after_auth(&h_tx).await;
+    for _ in 0..50 {
+        if session.stats().state == SessionConnectionState::Connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(!session.supports_clipboard_paste_v1());
+    assert!(session.send_paste_text(1, "hello".into()).is_err());
+
+    // Host reversing PasteText must be blocked by the asymmetric firewall.
+    let before_reject = session.rejected_reverse_command_count();
+    h_tx.send_control(&ControlMessage::PasteText {
+        request_id: 99,
+        text: "evil".into(),
+    })
+    .await
+    .unwrap();
+    for _ in 0..50 {
+        if session.rejected_reverse_command_count() > before_reject {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(session.rejected_reverse_command_count(), before_reject + 1);
+    session.disconnect();
+
+    // Now test a host declaring clipboardpastev1 and Windows platform.
+    let c_sock2 = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+    let h_sock2 = Arc::new(HybridSessionTransport::bind_any_ipv4(0).unwrap());
+    let c_addr2: SocketAddr = format!("127.0.0.1:{}", c_sock2.local_addr().unwrap().port())
+        .parse()
+        .unwrap();
+    let h_addr2: SocketAddr = format!("127.0.0.1:{}", h_sock2.local_addr().unwrap().port())
+        .parse()
+        .unwrap();
+    let c_cipher2 = Arc::new(
+        SessionCipher::from_ecdh(&c_id, &h_id.public_bytes(), session_id + 1, true).unwrap(),
+    );
+    let h_cipher2 = Arc::new(
+        SessionCipher::from_ecdh(&h_id, &c_id.public_bytes(), session_id + 1, false).unwrap(),
+    );
+    let c_tx2 = Arc::new(HybridSessionTransport::new(
+        c_sock2,
+        session_id + 1,
+        "client",
+        c_cipher2,
+        11,
+    ));
+    let h_tx2 = Arc::new(HybridSessionTransport::new(
+        h_sock2,
+        session_id + 1,
+        "host",
+        h_cipher2,
+        11,
+    ));
+    c_tx2.set_direct_peer(h_addr2, TransportTier::LanDirect);
+    h_tx2.set_direct_peer(c_addr2, TransportTier::LanDirect);
+    let path2 = c_tx2.active_path().unwrap();
+    let ui_events2: Arc<Mutex<Vec<UiEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let ui_clone2 = Arc::clone(&ui_events2);
+    let session2 = ClientSession::from_established_transport(
+        c_tx2,
+        session_id + 1,
+        "host".into(),
+        "client".into(),
+        NatType::OpenInternet,
+        path2,
+        "pw".into(),
+        SessionViewMode::FullDesktop {
+            active_display_ids: vec![0],
+        },
+        ClientCodecCapabilitiesSpec::default(),
+        Arc::new(SeamlessStateStore::new()),
+        SessionCallbacks {
+            on_ui_event: Some(Arc::new(move |ev| ui_clone2.lock().push(ev))),
+            ..SessionCallbacks::default()
+        },
+    )
+    .await
+    .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(2), h_tx2.recv_event())
+        .await
+        .unwrap()
+        .unwrap();
+    h_tx2
+        .send_control(&ControlMessage::AuthResult {
+            accepted: true,
+            reason: "ok".into(),
+            host_gpu_name: prismadesk_proto::with_host_capabilities_ext(
+                "RTX 5070 Ti",
+                true,
+                true,
+                Some(prismadesk_proto::HostPlatform::Windows),
+            ),
+            topology: Some(sample_topology()),
+        })
+        .await
+        .unwrap();
+    let _ = recv_capability_after_auth(&h_tx2).await;
+    for _ in 0..50 {
+        if session2.stats().state == SessionConnectionState::Connected {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(session2.supports_clipboard_paste_v1());
+    assert_eq!(
+        session2.declared_host_platform(),
+        Some(prismadesk_proto::HostPlatform::Windows)
+    );
+
+    // Invalid requests rejected locally.
+    assert!(session2.send_paste_text(0, "ok".into()).is_err());
+    assert!(session2.send_paste_text(1, "".into()).is_err());
+    assert!(session2.send_paste_text(1, "a\0b".into()).is_err());
+    assert!(
+        session2
+            .send_paste_text(1, "x".repeat(MAX_CLIPBOARD_PAYLOAD_BYTES + 1))
+            .is_err()
+    );
+    session2.set_clipboard_policy(ClipboardPolicy::Disabled);
+    assert!(session2.send_paste_text(1, "ok".into()).is_err());
+
+    // Valid paste round-trip (drain any preceding background keepalive/control frames).
+    session2.set_clipboard_policy(ClipboardPolicy::Bidirectional);
+    session2.send_paste_text(7, "你好🌍".into()).unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut got_paste = false;
+    while tokio::time::Instant::now() < deadline {
+        let ev = tokio::time::timeout_at(deadline, h_tx2.recv_event())
+            .await
+            .expect("timed out waiting for PasteText")
+            .unwrap();
+        if let InboundMediaEvent::Control(ControlMessage::PasteText { request_id, text }) = ev {
+            assert_eq!(request_id, 7);
+            assert_eq!(text, "你好🌍");
+            got_paste = true;
+            break;
+        }
+    }
+    assert!(
+        got_paste,
+        "expected PasteText control frame on host transport"
+    );
+    h_tx2
+        .send_control(&ControlMessage::PasteResult {
+            request_id: 7,
+            status: prismadesk_proto::PasteTextStatus::Injected,
+        })
+        .await
+        .unwrap();
+    for _ in 0..50 {
+        if ui_events2.lock().iter().any(|ev| {
+            matches!(
+                ev,
+                UiEvent::PasteCompleted {
+                    request_id: 7,
+                    status: prismadesk_proto::PasteTextStatus::Injected
+                }
+            )
+        }) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(ui_events2.lock().iter().any(|ev| {
+        matches!(
+            ev,
+            UiEvent::PasteCompleted {
+                request_id: 7,
+                status: prismadesk_proto::PasteTextStatus::Injected
+            }
+        )
+    }));
+
+    // Explicit pull failure must revoke permit (disconnecting before request returns Err).
+    session2.set_clipboard_policy(ClipboardPolicy::ExplicitPullFromHost);
+    session2.disconnect();
+    assert!(
+        session2
+            .request_remote_clipboard(ClipboardFormatKind::PlainText)
+            .is_err()
+    );
+}

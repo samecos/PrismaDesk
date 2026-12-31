@@ -1554,6 +1554,10 @@ impl HostBackend for MacBackend {
         "Apple VideoToolbox（硬件编码）".into()
     }
 
+    fn host_platform(&self) -> Option<prismadesk_proto::HostPlatform> {
+        Some(prismadesk_proto::HostPlatform::MacOs)
+    }
+
     fn topology(&self) -> DisplayTopology {
         self.topology.clone()
     }

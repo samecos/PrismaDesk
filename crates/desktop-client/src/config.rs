@@ -390,6 +390,39 @@ pub const MIN_REMOTE_BANDWIDTH_CAP_MBPS: u16 = 3;
 /// Maximum configurable controller-side total wire bandwidth cap (Mbps).
 pub const MAX_REMOTE_BANDWIDTH_CAP_MBPS: u16 = 300;
 
+/// Keyboard shortcut translation mode for macOS controllers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeyboardMappingMode {
+    /// Automatically enable Mac-to-Windows editing shortcuts only when the host explicitly
+    /// declares Windows; otherwise preserve raw key forwarding.
+    #[default]
+    Auto,
+    /// Map common Mac editing shortcuts (`Cmd+C/X/V/A/S/F/Z`, `Cmd+Shift+Z`) to Windows.
+    MacToWindows,
+    /// Forward raw key positions without Mac-to-Windows shortcut translation.
+    Raw,
+}
+
+impl KeyboardMappingMode {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::MacToWindows, Self::Raw];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "自动（仅 Windows 目标启用）",
+            Self::MacToWindows => "Mac 常用快捷键",
+            Self::Raw => "原始键位",
+        }
+    }
+}
+
+/// Concrete resolved shortcut mapping applied by the input pipeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedKeyboardMapping {
+    MacToWindows,
+    Raw,
+}
+
 /// Desktop client configuration persisted to `client.json`.
 ///
 /// Missing JSON fields deserialize from [`AppConfig::default`] because of `#[serde(default)]`,
@@ -467,6 +500,16 @@ pub struct AppConfig {
     pub saved_device_passwords: BTreeMap<String, String>,
     /// 用户明确标记为「免密直接连接」的设备键集合。
     pub passwordless_devices: BTreeSet<String>,
+    /// Global Mac-to-Windows keyboard shortcut translation preference.
+    pub keyboard_mapping_mode: KeyboardMappingMode,
+    /// Optional per-device override for keyboard shortcut translation mode.
+    pub device_keyboard_mappings: BTreeMap<String, KeyboardMappingMode>,
+    /// Whether macOS controller automatically pushes local plain-text clipboard edits while
+    /// actively controlling a host whose policy allows client-to-host sync. Off by default.
+    pub mac_auto_clipboard_sync: bool,
+    /// Whether the user has already seen and confirmed the first-time prompt for Mac automatic
+    /// clipboard sync.
+    pub mac_auto_clipboard_prompted: bool,
     /// Preferred encode quality mode: `444`, `lossless` or `adaptive`.
     ///
     /// Any other value falls back to 4:4:4 in [`Self::quality_mode`].
@@ -521,6 +564,10 @@ impl Default for AppConfig {
             device_aliases: BTreeMap::new(),
             saved_device_passwords: BTreeMap::new(),
             passwordless_devices: BTreeSet::new(),
+            keyboard_mapping_mode: KeyboardMappingMode::Auto,
+            device_keyboard_mappings: BTreeMap::new(),
+            mac_auto_clipboard_sync: false,
+            mac_auto_clipboard_prompted: false,
             quality: "444".into(),
             max_fps: 160,
             max_bitrate_kbps: 120_000,
@@ -664,6 +711,31 @@ impl AppConfig {
             "lossless" => EncodeQualityMode::HardwareLossless,
             "adaptive" => EncodeQualityMode::AdaptiveWan,
             _ => EncodeQualityMode::VisualLossless444,
+        }
+    }
+
+    /// Resolves the effective shortcut translation mode for `device_key`.
+    /// Never infers a platform from device names or GPU strings.
+    pub fn effective_keyboard_mapping(
+        &self,
+        device_key: &str,
+        detected_platform: Option<prismadesk_proto::HostPlatform>,
+    ) -> ResolvedKeyboardMapping {
+        let mode = self
+            .device_keyboard_mappings
+            .get(device_key)
+            .copied()
+            .unwrap_or(self.keyboard_mapping_mode);
+        match mode {
+            KeyboardMappingMode::MacToWindows => ResolvedKeyboardMapping::MacToWindows,
+            KeyboardMappingMode::Raw => ResolvedKeyboardMapping::Raw,
+            KeyboardMappingMode::Auto => {
+                if detected_platform == Some(prismadesk_proto::HostPlatform::Windows) {
+                    ResolvedKeyboardMapping::MacToWindows
+                } else {
+                    ResolvedKeyboardMapping::Raw
+                }
+            }
         }
     }
 }

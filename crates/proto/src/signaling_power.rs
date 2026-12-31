@@ -14,8 +14,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AudioCodec, ClipboardFormatKind, ClipboardPayload, DisplayMappingReport, DisplayTopology,
-    InputEvent, SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode, VideoFeedback,
-    VideoTrackConfig, VirtualDisplayCommand,
+    InputEvent, PasteTextStatus, SeamlessClientCommand, SeamlessWindowEvent, SessionViewMode,
+    VideoFeedback, VideoTrackConfig, VirtualDisplayCommand,
 };
 
 /// Detected NAT mapping behavior from dual-port STUN probing (no Tailscale required).
@@ -650,6 +650,25 @@ pub enum ControlMessage {
     },
     /// Host -> Client per-display result for ReconcileClientDisplays.
     DisplayMappingReport(DisplayMappingReport),
+    /// Client -> Host atomic plain-text clipboard write followed by `Ctrl+V` injection.
+    ///
+    /// Appended after `DisplayMappingReport` (discriminant 22) to keep all earlier enum
+    /// discriminants unchanged.
+    PasteText {
+        /// Session-unique identifier echoed in `PasteResult`.
+        request_id: u64,
+        /// Plain-text snapshot captured at the paste gesture.
+        text: String,
+    },
+    /// Host -> Client outcome for a previous `PasteText` request.
+    ///
+    /// Appended as discriminant 23.
+    PasteResult {
+        /// Identifier echoed from `PasteText`.
+        request_id: u64,
+        /// Outcome of the write-then-paste sequence.
+        status: PasteTextStatus,
+    },
 }
 
 impl ControlMessage {
@@ -667,6 +686,7 @@ impl ControlMessage {
                 | Self::ClipboardRequest { .. }
                 | Self::AudioConfig { .. }
                 | Self::Power(_)
+                | Self::PasteText { .. }
         )
     }
 
@@ -690,6 +710,7 @@ impl ControlMessage {
                 | Self::MediaSyncClock { .. }
                 | Self::PromoteTransport { .. }
                 | Self::DisplayMappingReport(_)
+                | Self::PasteResult { .. }
         )
     }
 
@@ -841,5 +862,54 @@ mod tests {
         assert_eq!(curtain_monitors, encode_privacy_curtain_coverage(1, 2));
         assert!(physical_input_blocked);
         assert!(!local_speakers_muted);
+    }
+
+    #[test]
+    fn paste_text_and_paste_result_are_appended_with_strict_direction_and_auth() {
+        let paste = ControlMessage::PasteText {
+            request_id: 42,
+            text: "你好🌍\nline2\t!".to_owned(),
+        };
+        let paste_raw = encode_bincode(&paste).expect("encode PasteText");
+        assert_eq!(paste_raw[0], 22, "PasteText must be discriminant 22");
+        assert_eq!(
+            decode_bincode::<ControlMessage>(&paste_raw).expect("decode PasteText"),
+            paste
+        );
+        assert!(paste.is_client_to_host_only());
+        assert!(!paste.is_host_to_client_allowed());
+        assert!(paste.requires_authenticated_session());
+
+        for status in [
+            PasteTextStatus::Injected,
+            PasteTextStatus::WriteFailed,
+            PasteTextStatus::WriteUnknown,
+            PasteTextStatus::TargetChanged,
+            PasteTextStatus::InjectFailed,
+            PasteTextStatus::Rejected,
+        ] {
+            let result = ControlMessage::PasteResult {
+                request_id: 42,
+                status,
+            };
+            let result_raw = encode_bincode(&result).expect("encode PasteResult");
+            assert_eq!(result_raw[0], 23, "PasteResult must be discriminant 23");
+            assert_eq!(
+                decode_bincode::<ControlMessage>(&result_raw).expect("decode PasteResult"),
+                result
+            );
+            assert!(!result.is_client_to_host_only());
+            assert!(result.is_host_to_client_allowed());
+            assert!(result.requires_authenticated_session());
+        }
+
+        let mapping_raw = encode_bincode(&ControlMessage::DisplayMappingReport(
+            DisplayMappingReport::failed(1, &[], "test"),
+        ))
+        .expect("encode DisplayMappingReport");
+        assert_eq!(
+            mapping_raw[0], 21,
+            "DisplayMappingReport must keep discriminant 21"
+        );
     }
 }

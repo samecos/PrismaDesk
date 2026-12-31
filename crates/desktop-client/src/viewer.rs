@@ -1022,6 +1022,18 @@ pub struct ConnectRequest {
     /// record [`ClientSession::host_pubkey_x25519`] for subsequent connections. Direct-LAN
     /// routes keep verifying the beacon key through `Route::Lan::host_pubkey_x25519`.
     pub pinned_host_pubkey: Option<[u8; 32]>,
+    /// Explicitly advertised LAN beacon platform, if any (never inferred from device/GPU names).
+    pub known_lan_platform: Option<prismadesk_proto::HostPlatform>,
+}
+
+/// Parses an explicit OS identifier advertised by a LAN discovery beacon.
+pub fn parse_beacon_platform(raw: &str) -> Option<prismadesk_proto::HostPlatform> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "windows" | "win" | "win10" | "win11" => Some(prismadesk_proto::HostPlatform::Windows),
+        "macos" | "mac" | "darwin" | "osx" => Some(prismadesk_proto::HostPlatform::MacOs),
+        "linux" => Some(prismadesk_proto::HostPlatform::Linux),
+        _ => None,
+    }
 }
 
 impl ConnectRequest {
@@ -1059,6 +1071,10 @@ pub struct ViewerSession {
     /// Received clipboard payloads retained for explicit pulls
     /// (capped at `CLIPBOARD_QUEUE_CAPACITY`).
     pub clipboard_inbox: Arc<Mutex<VecDeque<ClipboardPayload>>>,
+    /// Pending `PasteCompleted` receipts drained by the UI thread in arrival order.
+    pub paste_results_inbox: Arc<Mutex<VecDeque<(u64, prismadesk_proto::PasteTextStatus)>>>,
+    /// Explicit platform from the LAN beacon used to open this session, if any.
+    pub known_lan_platform: Option<prismadesk_proto::HostPlatform>,
     /// Receiving end of the bounded audio packet channel.
     pub audio_rx: Mutex<std_mpsc::Receiver<AudioPacket>>,
     /// Total audio packets delivered by the session callbacks.
@@ -1499,6 +1515,7 @@ impl ViewerSession {
     /// Drops queued media so a failed session cannot replay old input-adjacent clipboard data.
     pub fn clear_pending_media(&self) {
         self.clipboard_inbox.lock().clear();
+        self.paste_results_inbox.lock().clear();
         while self.audio_rx.lock().try_recv().is_ok() {}
     }
 
@@ -1506,6 +1523,20 @@ impl ViewerSession {
     pub fn drain_clipboard(&self) -> Vec<ClipboardPayload> {
         let mut guard = self.clipboard_inbox.lock();
         guard.drain(..).collect()
+    }
+
+    /// Drains all newly received `PasteCompleted` receipts in arrival order.
+    pub fn drain_paste_results(&self) -> Vec<(u64, prismadesk_proto::PasteTextStatus)> {
+        let mut guard = self.paste_results_inbox.lock();
+        guard.drain(..).collect()
+    }
+
+    /// Returns the explicitly declared host platform from `AuthResult`, falling back only to an
+    /// explicit LAN beacon platform field. Never infers a platform from device names or GPU strings.
+    pub fn effective_host_platform(&self) -> Option<prismadesk_proto::HostPlatform> {
+        self.session
+            .declared_host_platform()
+            .or(self.known_lan_platform)
     }
 
     /// Drains buffered `AudioPacket`s from the bounded 256-packet receiver without blocking.
@@ -1725,6 +1756,7 @@ pub(crate) async fn connect_with_recovery(
     let tracks = Arc::clone(&sinks.tracks);
     let events = Arc::clone(&sinks.events);
     let clipboard_inbox = Arc::new(Mutex::new(VecDeque::with_capacity(16)));
+    let paste_results_inbox = Arc::new(Mutex::new(VecDeque::with_capacity(16)));
     let (audio_tx, audio_rx) = std_mpsc::sync_channel::<AudioPacket>(AUDIO_QUEUE_CAPACITY);
     let audio_packets_received = Arc::new(AtomicU64::new(0));
     let audio_packets_dropped = Arc::new(AtomicU64::new(0));
@@ -1735,6 +1767,7 @@ pub(crate) async fn connect_with_recovery(
         Arc::clone(&events),
         Some(Arc::clone(&cursor)),
         Arc::clone(&clipboard_inbox),
+        Arc::clone(&paste_results_inbox),
         audio_tx,
         Arc::clone(&audio_packets_received),
         Arc::clone(&audio_packets_dropped),
@@ -1869,12 +1902,15 @@ pub(crate) async fn connect_with_recovery(
             recovery
         }
     };
+    let known_lan_platform = retry_request.known_lan_platform;
     let viewer_session = ViewerSession {
         session,
         tracks,
         cursor,
         events,
         clipboard_inbox,
+        paste_results_inbox,
+        known_lan_platform,
         audio_rx: Mutex::new(audio_rx),
         audio_packets_received,
         audio_packets_dropped,
@@ -1935,11 +1971,13 @@ pub fn build_callbacks(
     audio_packets_dropped: Arc<AtomicU64>,
     audio_last_pts_us: Arc<AtomicU64>,
 ) -> SessionCallbacks {
+    let paste_results_inbox = Arc::new(Mutex::new(VecDeque::new()));
     build_callbacks_with_audio_sink(
         tracks,
         events,
         cursor,
         clipboard_inbox,
+        paste_results_inbox,
         audio_tx,
         audio_packets_received,
         audio_packets_dropped,
@@ -1956,6 +1994,7 @@ pub fn build_callbacks_with_audio_sink(
     events: Arc<Mutex<Vec<UiEvent>>>,
     cursor: Option<Arc<RemoteCursorSlot>>,
     clipboard_inbox: Arc<Mutex<VecDeque<ClipboardPayload>>>,
+    paste_results_inbox: Arc<Mutex<VecDeque<(u64, prismadesk_proto::PasteTextStatus)>>>,
     audio_tx: std_mpsc::SyncSender<AudioPacket>,
     audio_packets_received: Arc<AtomicU64>,
     audio_packets_dropped: Arc<AtomicU64>,
@@ -2011,6 +2050,13 @@ pub fn build_callbacks_with_audio_sink(
                     inbox.pop_front();
                 }
                 inbox.push_back(payload.clone());
+            }
+            if let UiEvent::PasteCompleted { request_id, status } = &event {
+                let mut inbox = paste_results_inbox.lock();
+                if inbox.len() >= CLIPBOARD_QUEUE_CAPACITY {
+                    inbox.pop_front();
+                }
+                inbox.push_back((*request_id, *status));
             }
             let mut guard = events.lock();
             if guard.len() >= 256 {
@@ -2094,12 +2140,15 @@ pub(crate) fn test_viewer_session(
     let mut recovery = connection_recovery::RecoveryState::new(retry_request.route.describe(), now);
     recovery.authenticating(now);
     recovery.authenticated(now);
+    let known_lan_platform = retry_request.known_lan_platform;
     ViewerSession {
         session,
         tracks,
         cursor,
         events,
         clipboard_inbox,
+        paste_results_inbox: Arc::new(Mutex::new(VecDeque::new())),
+        known_lan_platform,
         audio_rx: Mutex::new(audio_rx),
         audio_packets_received,
         audio_packets_dropped,
@@ -3105,6 +3154,7 @@ mod tests {
             password: "test-password".into(),
             label: "host".into(),
             pinned_host_pubkey: None,
+            known_lan_platform: None,
         };
 
         request.pin_first_use_host_key(Some(saved_key));
