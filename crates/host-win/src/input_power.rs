@@ -84,6 +84,10 @@ pub struct SurfaceCoordinateMapper {
     pub virtual_desktop: VirtualDesktopBounds,
     /// Display surfaces are replaced atomically whenever the OS topology generation changes.
     display_surfaces: BTreeMap<u64, WindowBounds>,
+    /// Real Win32 GDI source device names (`\\.\DISPLAYx`) for live OS bounds self-calibration.
+    display_device_names: BTreeMap<u64, String>,
+    /// Most recent live `SM_*VIRTUALSCREEN` snapshot already synchronized via OS bounds query.
+    last_synced_os_vd: Option<VirtualDesktopBounds>,
     /// Seamless HWND surfaces have an independent lifetime and survive display reconfiguration.
     surfaces: BTreeMap<u64, WindowBounds>,
 }
@@ -96,6 +100,8 @@ impl SurfaceCoordinateMapper {
     /// `virtual_desktop`.
     pub fn update_from_topology(&mut self, topology: &DisplayTopology) {
         self.display_surfaces.clear();
+        self.display_device_names.clear();
+        self.last_synced_os_vd = None;
         if topology.displays.is_empty() {
             return;
         }
@@ -109,8 +115,9 @@ impl SurfaceCoordinateMapper {
             min_y = min_y.min(d.desktop_y);
             max_x = max_x.max(d.desktop_x + d.width as i32);
             max_y = max_y.max(d.desktop_y + d.height as i32);
+            let surface_id = d.display_id as u64;
             self.display_surfaces.insert(
-                d.display_id as u64,
+                surface_id,
                 WindowBounds {
                     x: d.desktop_x,
                     y: d.desktop_y,
@@ -118,6 +125,9 @@ impl SurfaceCoordinateMapper {
                     height: d.height,
                 },
             );
+            if d.name.starts_with(r"\\.\") && !d.name.starts_with(r"\\.\PRISMA_") {
+                self.display_device_names.insert(surface_id, d.name.clone());
+            }
         }
 
         self.virtual_desktop = VirtualDesktopBounds {
@@ -126,6 +136,66 @@ impl SurfaceCoordinateMapper {
             width: (max_x - min_x).max(1) as u32,
             height: (max_y - min_y).max(1) as u32,
         };
+    }
+
+    /// Returns `true` when `live_vd` differs from both the cached topology bounding box and the
+    /// last live snapshot that was already synchronized from the OS.
+    pub fn needs_os_bounds_resync(&self, live_vd: VirtualDesktopBounds) -> bool {
+        !self.display_device_names.is_empty()
+            && live_vd != self.virtual_desktop
+            && self.last_synced_os_vd != Some(live_vd)
+    }
+
+    /// Recomputes cached display rectangles using `query_bounds` for each known GDI device name
+    /// so pointer mapping stays pixel-accurate immediately after an OS primary swap without
+    /// waiting for the debounced topology poll.
+    pub fn resync_display_surfaces_with<F>(
+        &mut self,
+        live_vd: VirtualDesktopBounds,
+        mut query_bounds: F,
+    ) -> usize
+    where
+        F: FnMut(&str) -> Option<WindowBounds>,
+    {
+        let mut updated = 0usize;
+        for (&surface_id, device_name) in &self.display_device_names {
+            let Some(bounds) = query_bounds(device_name) else {
+                continue;
+            };
+            if bounds.width == 0 || bounds.height == 0 {
+                continue;
+            }
+            if self.display_surfaces.get(&surface_id) != Some(&bounds) {
+                self.display_surfaces.insert(surface_id, bounds);
+                updated += 1;
+            }
+        }
+        if !self.display_surfaces.is_empty() {
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            let mut max_x = i32::MIN;
+            let mut max_y = i32::MIN;
+            for b in self.display_surfaces.values() {
+                min_x = min_x.min(b.x);
+                min_y = min_y.min(b.y);
+                max_x = max_x.max(b.x.saturating_add(b.width as i32));
+                max_y = max_y.max(b.y.saturating_add(b.height as i32));
+            }
+            self.virtual_desktop = VirtualDesktopBounds {
+                left: min_x,
+                top: min_y,
+                width: (max_x - min_x).max(1) as u32,
+                height: (max_y - min_y).max(1) as u32,
+            };
+        }
+        self.last_synced_os_vd = Some(live_vd);
+        updated
+    }
+
+    /// Queries live Win32 `DEVMODEW` bounds for every tracked GDI device name.
+    #[cfg(windows)]
+    pub fn resync_display_surfaces_from_os(&mut self, live_vd: VirtualDesktopBounds) -> usize {
+        self.resync_display_surfaces_with(live_vd, windows_input::query_gdi_device_bounds)
     }
 
     /// Registers or updates the bounds of a seamless window surface keyed by `window_id`.
@@ -319,6 +389,86 @@ mod surface_coordinate_tests {
             let got_py = (abs_y as i64 * 1080) / 65536;
             assert_eq!(got_py, py as i64, "y mismatch at py={py} abs_y={abs_y}");
         }
+    }
+
+    #[test]
+    fn live_os_bounds_resync_aligns_three_screens_immediately_after_primary_swap() {
+        let mut d0 = display(0, 0, 0, 1920, 1080);
+        d0.name = r"\\.\DISPLAY1".into();
+        let mut d100 = display(100, 1920, 0, 1920, 1080);
+        d100.name = r"\\.\DISPLAY2".into();
+        d100.is_virtual_idd = true;
+        let mut d101 = display(101, 3840, 0, 2560, 1440);
+        d101.name = r"\\.\DISPLAY3".into();
+        d101.is_virtual_idd = true;
+        let mut mapper = SurfaceCoordinateMapper::default();
+        mapper.update_from_topology(&topology(vec![d0, d100, d101]));
+
+        // Host swaps primary to DISPLAY2 (id 100) before the debounced poll commits.
+        let live_vd = VirtualDesktopBounds {
+            left: -1920,
+            top: 0,
+            width: 6400,
+            height: 1440,
+        };
+        assert!(mapper.needs_os_bounds_resync(live_vd));
+        let updated = mapper.resync_display_surfaces_with(live_vd, |name| match name {
+            r"\\.\DISPLAY1" => Some(WindowBounds {
+                x: -1920,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }),
+            r"\\.\DISPLAY2" => Some(WindowBounds {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            }),
+            r"\\.\DISPLAY3" => Some(WindowBounds {
+                x: 1920,
+                y: 0,
+                width: 2560,
+                height: 1440,
+            }),
+            _ => None,
+        });
+        assert_eq!(updated, 3);
+        assert!(!mapper.needs_os_bounds_resync(live_vd));
+
+        // Verify corners and center of every display round-trip with 0 pixel error.
+        let expected_rects = [
+            (0u64, -1920i32, 0i32, 1920u32, 1080u32),
+            (100u64, 0, 0, 1920, 1080),
+            (101u64, 1920, 0, 2560, 1440),
+        ];
+        for (sid, rx, ry, rw, rh) in expected_rects {
+            for (nx, ny) in [(0.0f32, 0.0f32), (0.5, 0.5), (1.0, 1.0)] {
+                let (abs_x, abs_y) = mapper
+                    .map_to_win32_virtual_desktop_with_bounds(sid, nx, ny, live_vd)
+                    .unwrap();
+                let target_x = rx + (f64::from(nx) * f64::from(rw - 1)).round() as i32;
+                let target_y = ry + (f64::from(ny) * f64::from(rh - 1)).round() as i32;
+                let got_x =
+                    live_vd.left + ((i64::from(abs_x) * i64::from(live_vd.width)) / 65536) as i32;
+                let got_y =
+                    live_vd.top + ((i64::from(abs_y) * i64::from(live_vd.height)) / 65536) as i32;
+                assert!(
+                    (got_x - target_x).abs() <= 1 && (got_y - target_y).abs() <= 1,
+                    "sid={sid} n=({nx},{ny}) expected=({target_x},{target_y}) got=({got_x},{got_y})"
+                );
+            }
+        }
+        // Excluded extra monitor keeps live_vd != virtual_desktop, yet does not re-query endlessly.
+        let vd_with_excluded = VirtualDesktopBounds {
+            left: -3840,
+            top: 0,
+            width: 8320,
+            height: 1440,
+        };
+        assert!(mapper.needs_os_bounds_resync(vd_with_excluded));
+        let _ = mapper.resync_display_surfaces_with(vd_with_excluded, |_| None);
+        assert!(!mapper.needs_os_bounds_resync(vd_with_excluded));
     }
 }
 
@@ -637,6 +787,9 @@ impl Win32InputInjector {
             windows_input::sync_thread_to_input_desktop();
             let vd = windows_input::live_win32_virtual_desktop_bounds()
                 .unwrap_or(self.mapper.virtual_desktop);
+            if self.mapper.needs_os_bounds_resync(vd) {
+                let _ = self.mapper.resync_display_surfaces_from_os(vd);
+            }
             let mut all_inputs = Vec::with_capacity(events.len() * 2);
             for (index, ev) in events.iter().enumerate() {
                 self.injected_count += 1;
@@ -942,6 +1095,44 @@ pub mod windows_input {
                 None
             }
         }
+    }
+
+    /// Queries the live Win32 virtual-desktop rectangle of one GDI display device name.
+    pub fn query_gdi_device_bounds(device_name: &str) -> Option<prismadesk_proto::WindowBounds> {
+        use windows::Win32::Graphics::Gdi::{
+            DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_FLAGS, EnumDisplaySettingsExW,
+        };
+        use windows::core::PCWSTR;
+
+        let wide: Vec<u16> = device_name
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        // SAFETY: `wide` is NUL-terminated for the call and `dm.dmSize` is initialized.
+        let ok = unsafe {
+            EnumDisplaySettingsExW(
+                PCWSTR(wide.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+                ENUM_DISPLAY_SETTINGS_FLAGS(0),
+            )
+            .as_bool()
+        };
+        if !ok || dm.dmPelsWidth == 0 || dm.dmPelsHeight == 0 {
+            return None;
+        }
+        // SAFETY: successful `EnumDisplaySettingsExW` populates the `dmPosition` arm.
+        let pos = unsafe { dm.Anonymous1.Anonymous2.dmPosition };
+        Some(prismadesk_proto::WindowBounds {
+            x: pos.x,
+            y: pos.y,
+            width: dm.dmPelsWidth,
+            height: dm.dmPelsHeight,
+        })
     }
 
     /// Switches the calling thread to the currently active input desktop (`WinSta0\Default` or

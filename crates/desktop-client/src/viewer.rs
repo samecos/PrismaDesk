@@ -33,9 +33,9 @@ use prismadesk_client_core::{
 use prismadesk_net::DeviceIdentity;
 use prismadesk_proto::{
     AudioCodec, AudioPacket, ChromaFormat, ClientMonitorSpec, ClipboardPayload, ControlMessage,
-    CursorFastUpdate, CursorPixelFormat, CursorShapePayload, DisplayDescriptor, DisplayMappingReport,
-    DisplayMappingStatus, DisplayTopology, ServerClusterConfig, SessionViewMode, VideoCodec,
-    VirtualDisplayCommand,
+    CursorFastUpdate, CursorPixelFormat, CursorShapePayload, DisplayDescriptor,
+    DisplayMappingReport, DisplayMappingStatus, DisplayTopology, ServerClusterConfig,
+    SessionViewMode, VideoCodec, VirtualDisplayCommand,
 };
 
 pub(crate) mod bandwidth;
@@ -657,7 +657,10 @@ impl MultiTrackSink {
 
     /// Returns the active generation for a track, or `None` after it was removed.
     pub fn track_generation(&self, track_id: u16) -> Option<u64> {
-        self.tracks.lock().get(&track_id).map(|sink| sink.meta.generation)
+        self.tracks
+            .lock()
+            .get(&track_id)
+            .map(|sink| sink.meta.generation)
     }
 
     /// Removes a closed track, stops its decoder thread, and rejects all late frames.
@@ -1196,6 +1199,14 @@ struct DisplayStateTracker {
     /// The host sees the requested resolution, but satellite windows need the original rectangles.
     pending_layout: Option<(u64, Vec<LocalDisplay>)>,
     bound_layout: Vec<LocalDisplay>,
+    /// Last accepted satellite placement report kept alive across remote-only primary/layout swaps
+    /// (cleared immediately on local changes or when any mapped display ID disappears).
+    retained_satellite_report: Option<DisplayMappingReport>,
+    /// Accepted display IDs kept alive across remote-only primary/layout swaps when the host's
+    /// non-sandbox display ID set is unchanged.
+    retained_mapped_ids: Option<Vec<u32>>,
+    /// Remote non-sandbox display ID set observed on the previous `observe` call.
+    last_remote_non_sandbox_ids: Option<BTreeSet<u32>>,
 }
 
 impl DisplayStateTracker {
@@ -1213,6 +1224,13 @@ impl DisplayStateTracker {
     ) -> DisplayStateDelta {
         let next_remote = topology.map(remote_topology_fingerprint);
         let next_local = local_monitors_fingerprint(local_monitors);
+        let remote_ids: Option<BTreeSet<u32>> = topology.map(|topo| {
+            topo.displays
+                .iter()
+                .filter(|d| !d.is_seamless_sandbox)
+                .map(|d| d.display_id)
+                .collect()
+        });
         let remote_changed = update_display_fingerprint(
             &mut self.remote_fingerprint,
             &mut self.remote_generation,
@@ -1226,6 +1244,25 @@ impl DisplayStateTracker {
         if remote_changed || local_changed {
             self.bound_report = None;
         }
+        if local_changed {
+            self.retained_satellite_report = None;
+            self.retained_mapped_ids = None;
+        } else if remote_changed {
+            let ids_unchanged = remote_ids.is_some()
+                && self.last_remote_non_sandbox_ids.is_some()
+                && remote_ids == self.last_remote_non_sandbox_ids;
+            let mapped_still_present = match (&self.retained_mapped_ids, &remote_ids) {
+                (Some(mapped), Some(present)) if !mapped.is_empty() => {
+                    mapped.iter().all(|id| present.contains(id))
+                }
+                _ => false,
+            };
+            if !ids_unchanged || !mapped_still_present {
+                self.retained_satellite_report = None;
+                self.retained_mapped_ids = None;
+            }
+        }
+        self.last_remote_non_sandbox_ids = remote_ids;
         let mut mapping_receipt_changed = false;
         if let Some(report) = report
             && self.last_report_request_id != Some(report.request_id)
@@ -1247,6 +1284,14 @@ impl DisplayStateTracker {
                 remote_fingerprint: self.remote_fingerprint,
                 local_fingerprint: self.local_fingerprint,
             });
+            let mapped_ids = display_ids_from_mapping_report(report);
+            if mapped_ids.is_empty() {
+                self.retained_satellite_report = None;
+                self.retained_mapped_ids = None;
+            } else {
+                self.retained_mapped_ids = Some(mapped_ids);
+                self.retained_satellite_report = self.for_satellites(report.clone());
+            }
             mapping_receipt_changed = true;
         }
         DisplayStateDelta {
@@ -1282,6 +1327,30 @@ impl DisplayStateTracker {
             }
         }
         Some(report)
+    }
+
+    /// Returns the retained mapped IDs only when the live remote non-sandbox display ID set is
+    /// unchanged and still contains every mapped display.
+    fn retained_mapped_ids_for(&self, topology: &DisplayTopology) -> Option<Vec<u32>> {
+        let mapped = self.retained_mapped_ids.as_ref()?;
+        if mapped.is_empty() {
+            return None;
+        }
+        let present: BTreeSet<u32> = topology
+            .displays
+            .iter()
+            .filter(|d| !d.is_seamless_sandbox)
+            .map(|d| d.display_id)
+            .collect();
+        let ids_unchanged = self
+            .last_remote_non_sandbox_ids
+            .as_ref()
+            .is_some_and(|last| last == &present);
+        if ids_unchanged && mapped.iter().all(|id| present.contains(id)) {
+            Some(mapped.clone())
+        } else {
+            None
+        }
     }
 }
 
@@ -1406,8 +1475,13 @@ impl ViewerSession {
     }
 
     pub fn satellite_mapping_report(&self) -> Option<DisplayMappingReport> {
-        let report = self.session.display_mapping_report()?;
-        self.display_state.lock().for_satellites(report)
+        let tracker = self.display_state.lock();
+        if let Some(report) = self.session.display_mapping_report()
+            && let Some(projected) = tracker.for_satellites(report)
+        {
+            return Some(projected);
+        }
+        tracker.retained_satellite_report.clone()
     }
 
     /// Match receipts to the outputs visible in the editor, even after a change in numbering.
@@ -1496,9 +1570,12 @@ impl ViewerSession {
         Some(display_ids_from_mapping_report(&report))
     }
 
-    /// Uses a valid reconciled session subset when present; otherwise exposes every non-sandbox display.
+    /// Uses a valid reconciled session subset when present (or the retained subset across
+    /// remote-only primary/layout swaps with the same display ID set); otherwise exposes every
+    /// non-sandbox display.
     pub fn preferred_display_ids(&self, topology: &DisplayTopology) -> Vec<u32> {
         self.mapped_display_ids()
+            .or_else(|| self.display_state.lock().retained_mapped_ids_for(topology))
             .unwrap_or_else(|| all_non_sandbox_display_ids(topology))
     }
 
@@ -2594,7 +2671,9 @@ mod tests {
         frame.host_encode_us = 700;
         sink.push_assembled_frame(&frame);
         assert_eq!(
-            sink.track_metadata(7).expect("track metadata").capture_pts_us,
+            sink.track_metadata(7)
+                .expect("track metadata")
+                .capture_pts_us,
             0
         );
     }
@@ -2786,9 +2865,10 @@ mod tests {
                 av1: false,
             }),
         };
-        let mut legacy_gate = DecodeGate::from_capabilities(Some(
-            decode_capabilities_for_host(final_v2, Some("Legacy GPU")),
-        ));
+        let mut legacy_gate = DecodeGate::from_capabilities(Some(decode_capabilities_for_host(
+            final_v2,
+            Some("Legacy GPU"),
+        )));
         assert!(
             !legacy_gate.accepts(&early_chunk),
             "the old legacy thread gate would reject this stream"
@@ -3189,7 +3269,10 @@ mod tests {
         // The first observation establishes independent baselines without reporting a change.
         let delta = tracker.observe(Some(&topo), &monitors, None);
         assert_eq!(delta, DisplayStateDelta::default());
-        assert_eq!((tracker.remote_generation, tracker.local_generation), (1, 1));
+        assert_eq!(
+            (tracker.remote_generation, tracker.local_generation),
+            (1, 1)
+        );
         assert!(!tracker.report_is_valid(7));
 
         // A new report request id binds to the current remote/local generations.
@@ -3217,8 +3300,16 @@ mod tests {
         assert!(delta.remote_changed);
         assert!(!delta.local_changed);
         assert!(!delta.mapping_receipt_changed);
-        assert_eq!((tracker.remote_generation, tracker.local_generation), (2, 1));
+        assert_eq!(
+            (tracker.remote_generation, tracker.local_generation),
+            (2, 1)
+        );
         assert!(!tracker.report_is_valid(7));
+        // Satellite placement and mapped IDs stay stable across remote-only layout swaps when
+        // the non-sandbox display ID set is unchanged. Note `report(7)` had empty entries, so
+        // test with a populated report separately below.
+        assert!(tracker.retained_satellite_report.is_none());
+        assert_eq!(tracker.retained_mapped_ids_for(&changed_topo), None);
 
         // A fresh report after the remote change binds to the new remote generation.
         let receipt_after_remote = report(8);
@@ -3243,7 +3334,10 @@ mod tests {
         assert!(!delta.remote_changed);
         assert!(delta.local_changed);
         assert!(!delta.mapping_receipt_changed);
-        assert_eq!((tracker.remote_generation, tracker.local_generation), (2, 2));
+        assert_eq!(
+            (tracker.remote_generation, tracker.local_generation),
+            (2, 2)
+        );
         assert!(!tracker.report_is_valid(8));
 
         // Replacing a monitor with another physical display at the same rectangle also expires.
@@ -3254,7 +3348,10 @@ mod tests {
             Some(&receipt_after_remote),
         );
         assert!(delta.local_changed);
-        assert_eq!((tracker.remote_generation, tracker.local_generation), (2, 3));
+        assert_eq!(
+            (tracker.remote_generation, tracker.local_generation),
+            (2, 3)
+        );
         assert!(!tracker.report_is_valid(8));
 
         // A new report binds to the local-changed state; reordering remote displays or toggling
@@ -3276,14 +3373,20 @@ mod tests {
             Some(&receipt_after_local),
         );
         assert_eq!(delta, DisplayStateDelta::default());
-        assert_eq!((tracker.remote_generation, tracker.local_generation), (2, 3));
+        assert_eq!(
+            (tracker.remote_generation, tracker.local_generation),
+            (2, 3)
+        );
         assert!(tracker.report_is_valid(9));
 
         // Removing local monitors clears the local fingerprint; reappearing after a baseline
         // bumps the local generation again and counts as a change.
         let delta = tracker.observe(Some(&reordered), &[], Some(&receipt_after_local));
         assert!(delta.local_changed);
-        assert_eq!((tracker.remote_generation, tracker.local_generation), (2, 4));
+        assert_eq!(
+            (tracker.remote_generation, tracker.local_generation),
+            (2, 4)
+        );
         assert!(!tracker.report_is_valid(9));
         let delta = tracker.observe(
             Some(&reordered),
@@ -3291,7 +3394,128 @@ mod tests {
             Some(&receipt_after_local),
         );
         assert!(delta.local_changed);
-        assert_eq!((tracker.remote_generation, tracker.local_generation), (2, 5));
+        assert_eq!(
+            (tracker.remote_generation, tracker.local_generation),
+            (2, 5)
+        );
+    }
+
+    #[test]
+    fn retained_satellite_mapping_survives_remote_primary_swap_and_clears_on_local_or_id_change() {
+        let descriptor = |display_id: u32, desktop_x: i32, is_primary: bool| DisplayDescriptor {
+            display_id,
+            name: format!("DISPLAY{display_id}"),
+            gpu_adapter_name: "test".into(),
+            is_primary,
+            is_virtual_idd: display_id >= 100,
+            is_seamless_sandbox: false,
+            desktop_x,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let topology = |displays: Vec<DisplayDescriptor>| DisplayTopology {
+            displays,
+            privacy_blank_screen: false,
+        };
+        let monitor = |device_id: u64, left: i32| LocalMonitorRect {
+            device_id,
+            left,
+            top: 0,
+            right: left + 1920,
+            bottom: 1080,
+            work_left: left,
+            work_top: 0,
+            work_right: left + 1920,
+            work_bottom: 1040,
+            is_primary: left == 0,
+            os_monitor_index: None,
+        };
+        let spec = |idx: u32, x: i32, is_primary: bool| ClientMonitorSpec {
+            display_index: idx,
+            desktop_x: x,
+            desktop_y: 0,
+            width: 1920,
+            height: 1080,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            is_primary,
+        };
+        let initial_displays = vec![
+            descriptor(100, 0, true),
+            descriptor(101, 1920, false),
+            descriptor(0, 3840, false), // excluded physical monitor
+        ];
+        let initial_topo = topology(initial_displays.clone());
+        let monitors = vec![monitor(1, 0), monitor(2, 1920)];
+        let report = DisplayMappingReport {
+            request_id: 21,
+            entries: vec![
+                DisplayMappingEntry {
+                    display_index: 0,
+                    requested: spec(0, 0, true),
+                    applied: Some(initial_displays[0].clone()),
+                    status: DisplayMappingStatus::Exact,
+                    detail: String::new(),
+                },
+                DisplayMappingEntry {
+                    display_index: 1,
+                    requested: spec(1, 1920, false),
+                    applied: Some(initial_displays[1].clone()),
+                    status: DisplayMappingStatus::Exact,
+                    detail: String::new(),
+                },
+            ],
+        };
+
+        let mut tracker = DisplayStateTracker::default();
+        let _ = tracker.observe(Some(&initial_topo), &monitors, Some(&report));
+        assert!(tracker.report_is_valid(21));
+        assert!(tracker.retained_satellite_report.is_some());
+        assert_eq!(
+            tracker.retained_mapped_ids_for(&initial_topo),
+            Some(vec![100, 101])
+        );
+
+        // Remote-only primary swap keeps the exact same display ID set: receipt expires per
+        // contract, while retained satellite report & mapped ID subset stay intact.
+        let swapped_topo = topology(vec![
+            descriptor(100, -1920, false),
+            descriptor(101, 0, true),
+            descriptor(0, 1920, false),
+        ]);
+        let delta = tracker.observe(Some(&swapped_topo), &monitors, Some(&report));
+        assert!(delta.remote_changed);
+        assert!(!delta.local_changed);
+        assert!(!tracker.report_is_valid(21));
+        assert!(tracker.retained_satellite_report.is_some());
+        assert_eq!(
+            tracker.retained_mapped_ids_for(&swapped_topo),
+            Some(vec![100, 101])
+        );
+
+        // Local monitor move invalidates retained satellite placement immediately.
+        let moved_monitors = vec![monitor(1, 0), monitor(2, -1920)];
+        let delta_local = tracker.observe(Some(&swapped_topo), &moved_monitors, Some(&report));
+        assert!(delta_local.local_changed);
+        assert!(tracker.retained_satellite_report.is_none());
+        assert_eq!(tracker.retained_mapped_ids_for(&swapped_topo), None);
+
+        // Re-bind and verify removing a remote display also clears retained placement.
+        let report2 = DisplayMappingReport {
+            request_id: 22,
+            ..report
+        };
+        let _ = tracker.observe(Some(&swapped_topo), &moved_monitors, Some(&report2));
+        assert!(tracker.retained_satellite_report.is_some());
+        let shrunk_topo = topology(vec![descriptor(100, 0, true)]);
+        let delta_shrink = tracker.observe(Some(&shrunk_topo), &moved_monitors, Some(&report2));
+        assert!(delta_shrink.remote_changed);
+        assert!(tracker.retained_satellite_report.is_none());
+        assert_eq!(tracker.retained_mapped_ids_for(&shrunk_topo), None);
     }
 
     #[test]
@@ -3318,24 +3542,22 @@ mod tests {
             displays: vec![descriptor(10, 0), descriptor(20, 1920)],
             privacy_blank_screen: false,
         };
-        let monitor = |device_id: u64,
-                       left: i32,
-                       top: i32,
-                       right: i32,
-                       bottom: i32,
-                       work_bottom: i32| LocalMonitorRect {
-            device_id,
-            left,
-            top,
-            right,
-            bottom,
-            work_left: left,
-            work_top: top,
-            work_right: right,
-            work_bottom,
-            is_primary: left == 0,
-            os_monitor_index: None,
-        };
+        let monitor =
+            |device_id: u64, left: i32, top: i32, right: i32, bottom: i32, work_bottom: i32| {
+                LocalMonitorRect {
+                    device_id,
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    work_left: left,
+                    work_top: top,
+                    work_right: right,
+                    work_bottom,
+                    is_primary: left == 0,
+                    os_monitor_index: None,
+                }
+            };
         let report = |request_id: u64| DisplayMappingReport {
             request_id,
             entries: Vec::new(),

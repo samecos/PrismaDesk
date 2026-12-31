@@ -494,7 +494,13 @@ mod authoritative_cursor_tests {
     use super::*;
     use prismadesk_proto::CursorPixelFormat;
 
-    fn cur(surface_id: u64, x: i32, visible: bool, hash: u64, with_shape: bool) -> CursorFastUpdate {
+    fn cur(
+        surface_id: u64,
+        x: i32,
+        visible: bool,
+        hash: u64,
+        with_shape: bool,
+    ) -> CursorFastUpdate {
         CursorFastUpdate {
             surface_id,
             x,
@@ -531,7 +537,8 @@ mod authoritative_cursor_tests {
         assert_eq!(owner, Some(0));
 
         // Active monitor 0 hiding its cursor clears ownership and emits the hide.
-        let out = select_authoritative_cursor_updates(vec![cur(0, 120, false, 7, false)], &mut owner);
+        let out =
+            select_authoritative_cursor_updates(vec![cur(0, 120, false, 7, false)], &mut owner);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].surface_id, 0);
         assert!(!out[0].visible);
@@ -656,6 +663,81 @@ impl BatchDisplayBinding {
             }
         }
         subset
+    }
+}
+
+/// Hardware-keyed table keeping physical display IDs stable across primary swaps that reorder
+/// DXGI `EnumOutputs` ordinals.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct PhysicalStableKey {
+    adapter_luid_high: i32,
+    adapter_luid_low: u32,
+    monitor_device_path: String,
+    container_id: u128,
+}
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+struct StablePhysicalIdTable {
+    assigned: BTreeMap<PhysicalStableKey, u32>,
+    used_ids: BTreeSet<u32>,
+}
+
+#[cfg(any(windows, test))]
+impl StablePhysicalIdTable {
+    fn resolve_id(&mut self, key: PhysicalStableKey, preferred_ordinal: u32) -> u32 {
+        if let Some(&existing) = self.assigned.get(&key) {
+            return existing;
+        }
+        const VIRTUAL_ID_BASE: u32 = 100;
+        let chosen =
+            if preferred_ordinal < VIRTUAL_ID_BASE && !self.used_ids.contains(&preferred_ordinal) {
+                preferred_ordinal
+            } else {
+                (0..u32::MAX)
+                    .find(|candidate| {
+                        *candidate != VIRTUAL_ID_BASE
+                            && (*candidate < VIRTUAL_ID_BASE || !self.used_ids.contains(candidate))
+                            && !self.used_ids.contains(candidate)
+                    })
+                    .unwrap_or(preferred_ordinal)
+            };
+        self.used_ids.insert(chosen);
+        self.assigned.insert(key, chosen);
+        chosen
+    }
+}
+
+#[cfg(test)]
+mod stable_physical_id_tests {
+    use super::*;
+
+    fn key(path: &str, container: u128) -> PhysicalStableKey {
+        PhysicalStableKey {
+            adapter_luid_high: 0,
+            adapter_luid_low: 42,
+            monitor_device_path: path.to_string(),
+            container_id: container,
+        }
+    }
+
+    #[test]
+    fn physical_ids_stay_stable_when_dxgi_ordinals_swap_and_avoid_collisions() {
+        let mut table = StablePhysicalIdTable::default();
+        let mon_a = key(r"\\?\DISPLAY#MON_A", 0x1111);
+        let mon_b = key(r"\\?\DISPLAY#MON_B", 0x2222);
+        let mon_c = key(r"\\?\DISPLAY#MON_C", 0x3333);
+
+        assert_eq!(table.resolve_id(mon_a.clone(), 0), 0);
+        assert_eq!(table.resolve_id(mon_b.clone(), 1), 1);
+
+        // Primary swap reverses DXGI enumeration order: mon_b is now ordinal 0, mon_a is ordinal 1.
+        assert_eq!(table.resolve_id(mon_b.clone(), 0), 1);
+        assert_eq!(table.resolve_id(mon_a.clone(), 1), 0);
+
+        // Hotplugged monitor claiming an occupied ordinal receives the next free non-virtual ID.
+        assert_eq!(table.resolve_id(mon_c, 0), 2);
     }
 }
 
@@ -1118,22 +1200,19 @@ pub mod windows_dxgi {
         DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
         DISPLAYCONFIG_DEVICE_INFO_HEADER, DISPLAYCONFIG_MODE_INFO,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPONENT_VIDEO,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_COMPOSITE_VIDEO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL,
         DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_USB_TUNNEL,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_D_JPN,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED,
-        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL, DISPLAYCONFIG_PATH_INFO,
-        DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
-        DisplayConfigGetDeviceInfo, GUID_DEVINTERFACE_MONITOR, GetDisplayConfigBufferSizes,
-        QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_LVDS, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SDI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_SVIDEO,
+        DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EMBEDDED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_UDI_EXTERNAL,
+        DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME,
+        DISPLAYCONFIG_TARGET_DEVICE_NAME, DisplayConfigGetDeviceInfo, GUID_DEVINTERFACE_MONITOR,
+        GetDisplayConfigBufferSizes, QDC_ONLY_ACTIVE_PATHS, QueryDisplayConfig,
     };
     use windows::Win32::Devices::Properties::{DEVPKEY_Device_ContainerId, DEVPROP_TYPE_GUID};
     use windows::Win32::Foundation::{
@@ -2120,7 +2199,13 @@ pub mod windows_dxgi {
         adapters: &Result<BTreeMap<(i32, u32), String>, String>,
         container_lookup: &mut dyn FnMut(&str) -> Result<Option<u128>, String>,
     ) -> GdiDisplayIdentity {
-        correlate_gdi_display_identity_with_proof(device_name, qdc_paths, adapters, container_lookup).0
+        correlate_gdi_display_identity_with_proof(
+            device_name,
+            qdc_paths,
+            adapters,
+            container_lookup,
+        )
+        .0
     }
 
     /// Correlates one GDI device name and also returns the monitor device path and ContainerId
@@ -2155,9 +2240,7 @@ pub mod windows_dxgi {
             .filter(|path| path.source_device_name.eq_ignore_ascii_case(device_name));
         let Some(path) = matches.next() else {
             return (
-                GdiDisplayIdentity::Unresolved(format!(
-                    "no active QDC path maps to {device_name}"
-                )),
+                GdiDisplayIdentity::Unresolved(format!("no active QDC path maps to {device_name}")),
                 None,
             );
         };
@@ -2282,8 +2365,8 @@ pub mod windows_dxgi {
     /// Reads adapter LUID-to-description pairs from all DXGI adapters.
     fn collect_dxgi_adapter_descriptions() -> Result<BTreeMap<(i32, u32), String>, String> {
         // SAFETY: returns an owned COM factory on success; no pointers are passed in.
-        let factory: IDXGIFactory1 = unsafe { CreateDXGIFactory1() }
-            .map_err(|err| format!("CreateDXGIFactory1: {err}"))?;
+        let factory: IDXGIFactory1 =
+            unsafe { CreateDXGIFactory1() }.map_err(|err| format!("CreateDXGIFactory1: {err}"))?;
         let mut adapters = BTreeMap::new();
         let mut adapter_idx = 0_u32;
         // SAFETY: enumeration stops at the adapter count; returned interfaces are owned.
@@ -2464,9 +2547,9 @@ pub mod windows_dxgi {
         }
 
         let prismadesk_adapter = is_prismadesk_adapter(gpu_name);
-        let paths = qdc_paths.as_ref().map_err(|err| {
-            format!("QDC display paths unavailable for {device_name}: {err}")
-        })?;
+        let paths = qdc_paths
+            .as_ref()
+            .map_err(|err| format!("QDC display paths unavailable for {device_name}: {err}"))?;
         let path = find_monitor_path_for_dxgi_output(paths, &adapter_luid, device_name)?;
         let container_id = container_lookup(&path.monitor_device_path)
             .map_err(|err| {
@@ -2833,6 +2916,8 @@ pub mod windows_dxgi {
         /// Stable output identities from the last topology enumeration. DXGI ordinals are never
         /// used to locate an output after this snapshot has been built.
         display_identities: RefCell<BTreeMap<u32, DxgiOutputIdentity>>,
+        /// Session-lifetime stable ID mapping for physical monitors across ordinal reorders.
+        physical_display_ids: RefCell<super::StablePhysicalIdTable>,
         /// Full set of successful IDD arrival identities supplied by the host controller.
         idd_os_identities: Vec<IddOsIdentity>,
         /// A missing monitor must not re-enumerate every adapter at the stream FPS.
@@ -2964,6 +3049,7 @@ pub mod windows_dxgi {
                 outputs: BTreeMap::new(),
                 display_rects: RefCell::new(Vec::new()),
                 display_identities: RefCell::new(BTreeMap::new()),
+                physical_display_ids: RefCell::new(super::StablePhysicalIdTable::default()),
                 idd_os_identities: Vec::new(),
                 bind_failures: BTreeMap::new(),
                 wgc_config: None,
@@ -3479,7 +3565,7 @@ pub mod windows_dxgi {
                         }
                     };
                     let device_name = wide_z(&desc.DeviceName);
-                    let identity = match resolve_output_identity(
+                    let mut identity = match resolve_output_identity(
                         ordinal,
                         adapter_luid,
                         &device_name,
@@ -3493,6 +3579,20 @@ pub mod windows_dxgi {
                             continue;
                         }
                     };
+                    if !identity.is_prismadesk_idd
+                        && let (Some(monitor_device_path), Some(container_id)) =
+                            (identity.monitor_device_path.as_ref(), identity.container_id)
+                    {
+                        identity.display_id = self.physical_display_ids.borrow_mut().resolve_id(
+                            super::PhysicalStableKey {
+                                adapter_luid_high: adapter_luid.HighPart,
+                                adapter_luid_low: adapter_luid.LowPart,
+                                monitor_device_path: monitor_device_path.clone(),
+                                container_id,
+                            },
+                            ordinal,
+                        );
+                    }
                     let display_id = identity.display_id;
                     let rect = desc.DesktopCoordinates;
                     let fallback_w = (rect.right - rect.left).max(1) as u32;
@@ -3504,8 +3604,8 @@ pub mod windows_dxgi {
                             Some(desc.Monitor),
                         )
                         .unwrap_or((fallback_w, fallback_h, 60, 100));
-                    let is_virtual_idd = identity.is_prismadesk_idd
-                        || is_indirect_adapter_description(&gpu_name);
+                    let is_virtual_idd =
+                        identity.is_prismadesk_idd || is_indirect_adapter_description(&gpu_name);
                     builder.record_resolved(
                         identity,
                         DisplayDescriptor {
@@ -3663,8 +3763,7 @@ pub mod windows_dxgi {
             if let (Some((cached_sig, cached_at)), Some((cached_topo, cached_ids))) = (
                 self.last_lightweight_sig,
                 self.last_observed_snapshot.as_ref(),
-            )
-                && self.pending_physical_observation.is_some()
+            ) && self.pending_physical_observation.is_some()
                 && cached_at.elapsed() < FULL_REFRESH_MAX_AGE
                 && Self::query_lightweight_monitor_signature() == Some(cached_sig)
             {
@@ -4020,10 +4119,7 @@ pub mod windows_dxgi {
         /// The snapshot is cloned once before any target is bound. Binding a target reuses or
         /// replaces only that target's own output entry, so a later target cannot prune an earlier
         /// target's binding. Targets absent from the snapshot are recorded as failures.
-        pub fn bind_desktop_displays_batch(
-            &mut self,
-            display_ids: &[u32],
-        ) -> BatchDisplayBinding {
+        pub fn bind_desktop_displays_batch(&mut self, display_ids: &[u32]) -> BatchDisplayBinding {
             let snapshot = self.display_identities.borrow().clone();
             let mut binding = BatchDisplayBinding::default();
             let mut seen = BTreeSet::new();
@@ -4199,11 +4295,12 @@ pub mod windows_dxgi {
 
         use super::{
             BatchDisplayBinding, BoundDisplayIdentity, CursorState, DirectIddPath,
-            DirectIddPathResolution, DisplayTopologySnapshotBuilder, DxgiOutputIdentity, GdiDisplayIdentity,
-            GdiPhysicalDisplayProof, OutputFailure, QdcMonitorPath, build_direct_idd_paths,
-            correlate_gdi_display_identity, correlate_gdi_display_identity_with_proof,
-            find_monitor_path_for_dxgi_output, output_key, resolve_output_identity_with_lookup,
-            retain_current_display_bindings, win32_cursor_on_display,
+            DirectIddPathResolution, DisplayTopologySnapshotBuilder, DxgiOutputIdentity,
+            GdiDisplayIdentity, GdiPhysicalDisplayProof, OutputFailure, QdcMonitorPath,
+            build_direct_idd_paths, correlate_gdi_display_identity,
+            correlate_gdi_display_identity_with_proof, find_monitor_path_for_dxgi_output,
+            output_key, resolve_output_identity_with_lookup, retain_current_display_bindings,
+            win32_cursor_on_display,
         };
         use crate::capture_dxgi_wgc::{CaptureError, IddOsIdentity};
         use crate::virtual_display::VirtualDisplayController;
@@ -4213,8 +4310,8 @@ pub mod windows_dxgi {
         };
         use windows::Win32::Devices::Display::{
             DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
-            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST,
-            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED,
+            DISPLAYCONFIG_OUTPUT_TECHNOLOGY_MIRACAST, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER,
         };
         use windows::Win32::Foundation::{LUID, RECT};
 
@@ -4574,11 +4671,20 @@ pub mod windows_dxgi {
         #[test]
         fn gdi_display_identity_correlation_requires_positive_physical_proof() {
             let device = r"\\.\DISPLAY1";
-            let physical_path = Ok(vec![qdc_path(device, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0, "monitor-1")]);
+            let physical_path = Ok(vec![qdc_path(
+                device,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0,
+                "monitor-1",
+            )]);
             let adapters = Ok(physical_adapter_map());
             let mut physical_lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
             assert_eq!(
-                correlate_gdi_display_identity(device, &physical_path, &adapters, &mut physical_lookup),
+                correlate_gdi_display_identity(
+                    device,
+                    &physical_path,
+                    &adapters,
+                    &mut physical_lookup
+                ),
                 GdiDisplayIdentity::Physical
             );
 
@@ -4589,8 +4695,12 @@ pub mod windows_dxgi {
             ] {
                 let paths = Ok(vec![qdc_path(device, technology, "monitor-1")]);
                 let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
-                let identity = correlate_gdi_display_identity(device, &paths, &adapters, &mut lookup);
-                assert!(identity.is_indirect(), "technology {technology}: {identity:?}");
+                let identity =
+                    correlate_gdi_display_identity(device, &paths, &adapters, &mut lookup);
+                assert!(
+                    identity.is_indirect(),
+                    "technology {technology}: {identity:?}"
+                );
             }
 
             let mut indirect_adapters = physical_adapter_map();
@@ -4605,15 +4715,29 @@ pub mod windows_dxgi {
             assert!(identity.is_indirect(), "{identity:?}");
 
             let mut prisma_lookup = |_path: &str| Ok(Some(prisma_container_id(100)));
-            let identity = correlate_gdi_display_identity(device, &physical_path, &adapters, &mut prisma_lookup);
+            let identity = correlate_gdi_display_identity(
+                device,
+                &physical_path,
+                &adapters,
+                &mut prisma_lookup,
+            );
             assert!(identity.is_indirect(), "{identity:?}");
 
             let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
             assert!(matches!(
-                correlate_gdi_display_identity(device, &Err("qdc down".into()), &adapters, &mut lookup),
+                correlate_gdi_display_identity(
+                    device,
+                    &Err("qdc down".into()),
+                    &adapters,
+                    &mut lookup
+                ),
                 GdiDisplayIdentity::Unresolved(_)
             ));
-            let unmatched = Ok(vec![qdc_path(r"\\.\DISPLAY2", DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0, "monitor-1")]);
+            let unmatched = Ok(vec![qdc_path(
+                r"\\.\DISPLAY2",
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0,
+                "monitor-1",
+            )]);
             let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
             assert!(matches!(
                 correlate_gdi_display_identity(device, &unmatched, &adapters, &mut lookup),
@@ -4628,7 +4752,11 @@ pub mod windows_dxgi {
                 correlate_gdi_display_identity(device, &duplicated, &adapters, &mut lookup),
                 GdiDisplayIdentity::Unresolved(_)
             ));
-            let unknown_technology = Ok(vec![qdc_path(device, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER.0, "monitor-1")]);
+            let unknown_technology = Ok(vec![qdc_path(
+                device,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_OTHER.0,
+                "monitor-1",
+            )]);
             let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
             assert!(matches!(
                 correlate_gdi_display_identity(device, &unknown_technology, &adapters, &mut lookup),
@@ -4638,10 +4766,19 @@ pub mod windows_dxgi {
             missing_adapter.remove(&(3, 4));
             let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
             assert!(matches!(
-                correlate_gdi_display_identity(device, &physical_path, &Ok(missing_adapter), &mut lookup),
+                correlate_gdi_display_identity(
+                    device,
+                    &physical_path,
+                    &Ok(missing_adapter),
+                    &mut lookup
+                ),
                 GdiDisplayIdentity::Unresolved(_)
             ));
-            let empty_monitor_path = Ok(vec![qdc_path(device, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0, "   ")]);
+            let empty_monitor_path = Ok(vec![qdc_path(
+                device,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0,
+                "   ",
+            )]);
             let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
             assert!(matches!(
                 correlate_gdi_display_identity(device, &empty_monitor_path, &adapters, &mut lookup),
@@ -4649,12 +4786,22 @@ pub mod windows_dxgi {
             ));
             let mut missing_container = |_path: &str| Ok(None);
             assert!(matches!(
-                correlate_gdi_display_identity(device, &physical_path, &adapters, &mut missing_container),
+                correlate_gdi_display_identity(
+                    device,
+                    &physical_path,
+                    &adapters,
+                    &mut missing_container
+                ),
                 GdiDisplayIdentity::Unresolved(_)
             ));
             let mut failed_container = |_path: &str| Err("setupapi failed".to_string());
             assert!(matches!(
-                correlate_gdi_display_identity(device, &physical_path, &adapters, &mut failed_container),
+                correlate_gdi_display_identity(
+                    device,
+                    &physical_path,
+                    &adapters,
+                    &mut failed_container
+                ),
                 GdiDisplayIdentity::Unresolved(_)
             ));
             let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
@@ -4693,20 +4840,30 @@ pub mod windows_dxgi {
                 &mut indirect_lookup,
             );
             assert!(identity.is_indirect());
-            assert!(proof.is_none(), "indirect outputs never produce physical proof");
+            assert!(
+                proof.is_none(),
+                "indirect outputs never produce physical proof"
+            );
 
             let mut missing = |_path: &str| Ok(None);
             let (identity, proof) =
                 correlate_gdi_display_identity_with_proof(device, &paths, &adapters, &mut missing);
             assert!(matches!(identity, GdiDisplayIdentity::Unresolved(_)));
-            assert!(proof.is_none(), "unresolved outputs never produce physical proof");
+            assert!(
+                proof.is_none(),
+                "unresolved outputs never produce physical proof"
+            );
         }
 
         #[test]
         fn resolve_output_identity_requires_qdc_and_container_id_and_keeps_private_identity() {
             let device = r"\\.\DISPLAY9";
             let source_luid = luid(1, 2);
-            let qdc = Ok(vec![qdc_path(device, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0, "monitor-1")]);
+            let qdc = Ok(vec![qdc_path(
+                device,
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI.0,
+                "monitor-1",
+            )]);
 
             let mut direct = DirectIddPathResolution::new();
             let mut lookup = |_path: &str| Ok(Some(PHYSICAL_CONTAINER_ID));
@@ -4818,7 +4975,10 @@ pub mod windows_dxgi {
             )
             .err()
             .expect("PrismaDesk adapter without a valid IDD container must fail");
-            assert!(err.contains("did not yield a valid IDD ContainerId"), "{err}");
+            assert!(
+                err.contains("did not yield a valid IDD ContainerId"),
+                "{err}"
+            );
         }
 
         #[test]
@@ -4913,7 +5073,12 @@ pub mod windows_dxgi {
             binding.failed.insert(1, "bind failed".into());
             assert_eq!(binding.result_for(0), Ok(()));
             assert_eq!(binding.result_for(1), Err("bind failed".into()));
-            assert!(binding.result_for(2).expect_err("missing target").contains("not included"));
+            assert!(
+                binding
+                    .result_for(2)
+                    .expect_err("missing target")
+                    .contains("not included")
+            );
             let subset = binding.confirmed_subset(&BTreeSet::from([0, 1, 2]));
             assert_eq!(subset.bound.len(), 1);
             assert_eq!(subset.bound.get(&0), Some(&identity));
@@ -5352,10 +5517,7 @@ pub mod windows_dxgi {
         }
 
         /// Forwards batch binding to the immutable-snapshot implementation.
-        fn bind_desktop_displays_batch(
-            &mut self,
-            display_ids: &[u32],
-        ) -> BatchDisplayBinding {
+        fn bind_desktop_displays_batch(&mut self, display_ids: &[u32]) -> BatchDisplayBinding {
             DxgiWgcCaptureBackend::bind_desktop_displays_batch(self, display_ids)
         }
 
@@ -5439,7 +5601,10 @@ mod last_captured_frame_tests {
         assert!(replay.capture_timestamp_us >= first.capture_timestamp_us);
         match (&replay.pixels, &first.pixels) {
             (CapturedPixelSource::CpuBgra(replayed), CapturedPixelSource::CpuBgra(original)) => {
-                assert_eq!(replayed, original, "replay must expose the last image pixels");
+                assert_eq!(
+                    replayed, original,
+                    "replay must expose the last image pixels"
+                );
             }
             _ => panic!("synthetic capture must use CPU BGRA pixels"),
         }

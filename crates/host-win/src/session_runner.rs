@@ -1020,7 +1020,11 @@ impl AudioLifecycle {
                 let mut requests: Vec<AudioLifecycleRequest> = Vec::with_capacity(batch.len());
                 for request in batch {
                     match request {
-                        AudioLifecycleRequest::ReconfigureScope { epoch, scope, audio } => {
+                        AudioLifecycleRequest::ReconfigureScope {
+                            epoch,
+                            scope,
+                            audio,
+                        } => {
                             if let Some(AudioLifecycleRequest::ReconfigureScope {
                                 epoch: previous_epoch,
                                 scope: previous,
@@ -1066,7 +1070,11 @@ impl AudioLifecycle {
                             }
                             media.publish_audio_applied_epoch(epoch);
                         }
-                        AudioLifecycleRequest::ReconfigureScope { epoch, scope, audio } => {
+                        AudioLifecycleRequest::ReconfigureScope {
+                            epoch,
+                            scope,
+                            audio,
+                        } => {
                             media.wait_for_direct_sends().await;
                             match tokio::task::spawn_blocking(move || {
                                 audio.lock().reconfigure_scope(scope)
@@ -1075,7 +1083,10 @@ impl AudioLifecycle {
                             {
                                 Ok(Ok(())) => {}
                                 Ok(Err(err)) => {
-                                    warn!(?scope, "audio lifecycle scope reconfiguration failed: {err}");
+                                    warn!(
+                                        ?scope,
+                                        "audio lifecycle scope reconfiguration failed: {err}"
+                                    );
                                 }
                                 Err(err) => {
                                     warn!(?scope, "audio lifecycle scope task failed: {err}");
@@ -1117,7 +1128,9 @@ impl AudioLifecycle {
         audio: Arc<Mutex<Box<dyn AudioCaptureBackend>>>,
     ) {
         let _ = self.tx.send(AudioLifecycleRequest::ReconfigureScope {
-            epoch, scope, audio,
+            epoch,
+            scope,
+            audio,
         });
     }
 
@@ -1420,9 +1433,10 @@ fn sanitize_display_mapping_report(
     excluded_display_ids: &BTreeSet<u32>,
 ) {
     for entry in &mut report.entries {
-        let excluded = entry.applied.as_ref().is_some_and(|display| {
-            excluded_display_ids.contains(&display.display_id)
-        });
+        let excluded = entry
+            .applied
+            .as_ref()
+            .is_some_and(|display| excluded_display_ids.contains(&display.display_id));
         if excluded {
             entry.applied = None;
             entry.status = DisplayMappingStatus::Failed;
@@ -1530,8 +1544,8 @@ fn allocate_bitrate_weighted(
     if total_kbps == 0 || display_sizes.is_empty() {
         return BTreeMap::new();
     }
-    let has_focus = focused_display
-        .is_some_and(|did| display_sizes.iter().any(|&(id, _, _)| id == did));
+    let has_focus =
+        focused_display.is_some_and(|did| display_sizes.iter().any(|&(id, _, _)| id == did));
     let has_active = display_sizes
         .iter()
         .any(|&(id, _, _)| active_displays.contains(&id));
@@ -1726,10 +1740,47 @@ fn physical_display_topology_changed(
     physical_display_states(previous) != physical_display_states(current)
 }
 
-/// Builds the next advertised topology by updating only physical outputs from `observed`.
+/// Returns `true` when any virtual display present in both `previous` and `current` changed its
+/// OS-live position, primary flag, mode, refresh rate or DPI scale.
 ///
-/// Virtual IDD outputs are copied verbatim from `current` so a physical hotplug can neither
-/// remove, rebuild nor rewrite them. OS enumeration cannot report privacy blanking or
+/// Virtual displays present on only one side (additions/removals) are ignored so polling never
+/// synthesizes virtual-display hotplugs.
+fn shared_virtual_layout_changed(previous: &DisplayTopology, current: &DisplayTopology) -> bool {
+    let prev_virtual: BTreeMap<u32, &DisplayDescriptor> = previous
+        .displays
+        .iter()
+        .filter(|display| display.is_virtual_idd)
+        .map(|display| (display.display_id, display))
+        .collect();
+    current
+        .displays
+        .iter()
+        .filter(|display| display.is_virtual_idd)
+        .any(|curr| {
+            prev_virtual.get(&curr.display_id).is_some_and(|prev| {
+                prev.desktop_x != curr.desktop_x
+                    || prev.desktop_y != curr.desktop_y
+                    || prev.is_primary != curr.is_primary
+                    || prev.width != curr.width
+                    || prev.height != curr.height
+                    || prev.refresh_hz != curr.refresh_hz
+                    || prev.dpi_scale_percent != curr.dpi_scale_percent
+            })
+        })
+}
+
+/// Returns `true` when either physical displays changed or a virtual display present on both
+/// sides moved/changed primary/mode.
+fn display_topology_poll_changed(previous: &DisplayTopology, current: &DisplayTopology) -> bool {
+    physical_display_topology_changed(previous, current)
+        || shared_virtual_layout_changed(previous, current)
+}
+
+/// Builds the next advertised topology by updating physical outputs and OS-live geometry/mode
+/// fields of already-present virtual outputs from `observed`.
+///
+/// Virtual IDD outputs are never added or removed by polling, and a physical output with the
+/// same ID can never overwrite a virtual output. OS enumeration cannot report privacy blanking or
 /// Seamless sandbox markers, so both are carried over from `current`. Existing physical
 /// displays keep their relative order; newly observed physical outputs are appended in
 /// display-ID order.
@@ -1743,6 +1794,12 @@ fn merge_physical_topology(
         .filter(|display| !display.is_virtual_idd)
         .map(|display| (display.display_id, display))
         .collect();
+    let observed_virtual: BTreeMap<u32, &DisplayDescriptor> = observed
+        .displays
+        .iter()
+        .filter(|display| display.is_virtual_idd)
+        .map(|display| (display.display_id, display))
+        .collect();
     let virtual_ids: std::collections::BTreeSet<u32> = current
         .displays
         .iter()
@@ -1753,8 +1810,24 @@ fn merge_physical_topology(
     let mut displays = Vec::with_capacity(current.displays.len().max(observed_physical.len()));
     for existing in &current.displays {
         if existing.is_virtual_idd {
-            // Session-owned and pre-existing IDD outputs stay exactly as commands left them.
-            displays.push(existing.clone());
+            if let Some(fresh) = observed_virtual.get(&existing.display_id) {
+                let mut merged_virtual = existing.clone();
+                merged_virtual.desktop_x = fresh.desktop_x;
+                merged_virtual.desktop_y = fresh.desktop_y;
+                merged_virtual.is_primary = fresh.is_primary;
+                merged_virtual.width = fresh.width;
+                merged_virtual.height = fresh.height;
+                merged_virtual.refresh_hz = fresh.refresh_hz;
+                merged_virtual.dpi_scale_percent = fresh.dpi_scale_percent;
+                if fresh.name.starts_with(r"\\.\") && !fresh.name.starts_with(r"\\.\PRISMA_") {
+                    merged_virtual.name = fresh.name.clone();
+                }
+                merged_virtual.is_virtual_idd = true;
+                merged_virtual.is_seamless_sandbox = existing.is_seamless_sandbox;
+                displays.push(merged_virtual);
+            } else {
+                displays.push(existing.clone());
+            }
             continue;
         }
         let Some(fresh) = observed_physical.get(&existing.display_id) else {
@@ -2217,14 +2290,16 @@ fn complete_refreshed_idd_update(
     let targets = virtual_display.pending_capture_validation_display_ids(&actual);
     let batch_binding = capture.bind_desktop_displays_batch(&targets);
     let mut capture_confirmed_ids = BTreeSet::new();
-    let validation = virtual_display
-        .try_revalidate_pending_display_mapping_with_capture(&actual, |display_id| {
+    let validation = virtual_display.try_revalidate_pending_display_mapping_with_capture(
+        &actual,
+        |display_id| {
             let result = batch_binding.result_for(display_id);
             if result.is_ok() {
                 capture_confirmed_ids.insert(display_id);
             }
             result
-        });
+        },
+    );
     // Snapshot the controller topology after revalidation (reclaimed created outputs are
     // already gone) and before the commit overwrites it with the advertised validated view.
     let controller_virtual_ids_after = idd_virtual_ids(virtual_display.topology());
@@ -2245,14 +2320,14 @@ fn complete_refreshed_idd_update(
                 identities,
                 &confirmed_binding,
             ) {
-            Ok(()) => {
-                virtual_display.commit_display_topology_with_observed_and_completeness(
-                    &actual,
-                    validated.clone(),
-                    os_complete,
-                );
-                Ok(virtual_display.topology().clone())
-            }
+                Ok(()) => {
+                    virtual_display.commit_display_topology_with_observed_and_completeness(
+                        &actual,
+                        validated.clone(),
+                        os_complete,
+                    );
+                    Ok(virtual_display.topology().clone())
+                }
                 Err(error) => {
                     // A stale generation or lost binding is not removal evidence.
                     evidence.complete_observed_display_ids = None;
@@ -2290,8 +2365,8 @@ fn refresh_provisional_idd_topology(
                 }
                 // Keep the latest real snapshot and retry until every applied output appears, so
                 // only missing screens degrade.
-                last_error =
-                    "one or more requested outputs have not appeared in the OS topology".to_string();
+                last_error = "one or more requested outputs have not appeared in the OS topology"
+                    .to_string();
                 if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
                     std::thread::sleep(IDD_REFRESH_RETRY_SLEEP);
                 }
@@ -2314,14 +2389,13 @@ fn refresh_provisional_idd_topology(
         // revalidation/reclaim, including reconciliation requests. Unreported created outputs
         // are reclaimed immediately; reconciliation-created outputs stay in the controller
         // topology, remain owned and are never tombstoned without positive removal evidence.
-        let revalidation = virtual_display
-            .try_revalidate_pending_display_mapping_with_capture(
-                &DisplayTopology {
-                    displays: Vec::new(),
-                    privacy_blank_screen: false,
-                },
-                |_| Ok(()),
-            );
+        let revalidation = virtual_display.try_revalidate_pending_display_mapping_with_capture(
+            &DisplayTopology {
+                displays: Vec::new(),
+                privacy_blank_screen: false,
+            },
+            |_| Ok(()),
+        );
         let evidence = IddRemovalEvidence {
             controller_virtual_ids_after: idd_virtual_ids(virtual_display.topology()),
             controller_owned_ids_after: virtual_display.session_owned_display_ids(),
@@ -2336,13 +2410,34 @@ fn refresh_provisional_idd_topology(
         };
     };
     if virtual_display.apply_reconciled_os_layout_and_dpi(&actual) {
-        #[cfg(not(test))]
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        if let Ok(post_refresh) =
-            capture.refresh_display_topology_with_idd_identities_complete(identities)
-        {
-            actual = post_refresh.topology;
-            os_complete = post_refresh.complete;
+        let before_layout = actual.clone();
+        let mut prev_post: Option<DisplayTopology> = None;
+        let mut stable_post = 0_u32;
+        for _ in 0..12 {
+            #[cfg(not(test))]
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            if let Ok(post_refresh) =
+                capture.refresh_display_topology_with_idd_identities_complete(identities)
+            {
+                actual = post_refresh.topology;
+                os_complete = post_refresh.complete;
+                if virtual_display.reconciled_layout_matches_actual(&actual) {
+                    break;
+                }
+                if !same_display_generation(&before_layout, &actual)
+                    && prev_post
+                        .as_ref()
+                        .is_some_and(|prev| same_display_generation(prev, &actual))
+                {
+                    stable_post += 1;
+                    if stable_post >= 2 {
+                        break;
+                    }
+                } else {
+                    stable_post = 0;
+                }
+                prev_post = Some(actual.clone());
+            }
         }
     }
     let refreshed = complete_refreshed_idd_update(
@@ -2489,8 +2584,8 @@ async fn finish_pending_idd_command_off_lock(
                 if outputs_present {
                     break;
                 }
-                last_error =
-                    "one or more requested outputs have not appeared in the OS topology".to_string();
+                last_error = "one or more requested outputs have not appeared in the OS topology"
+                    .to_string();
                 if attempt + 1 < IDD_REFRESH_MAX_ATTEMPTS {
                     tokio::time::sleep(IDD_REFRESH_RETRY_SLEEP).await;
                 }
@@ -2539,15 +2634,40 @@ async fn finish_pending_idd_command_off_lock(
                 .apply_reconciled_os_layout_and_dpi(&actual)
         };
         if layout_changed {
-            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            if let Ok(Ok(post_refresh)) = tokio::time::timeout(
-                IDD_REFRESH_ATTEMPT_TIMEOUT,
-                refresh_idd_topology_attempt_off_lock(capture_handle, &identities),
-            )
-            .await
-            {
-                actual = post_refresh.topology;
-                os_complete = post_refresh.complete;
+            let before_layout = actual.clone();
+            let mut prev_post: Option<DisplayTopology> = None;
+            let mut stable_post = 0_u32;
+            for _ in 0..12 {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if let Ok(Ok(post_refresh)) = tokio::time::timeout(
+                    IDD_REFRESH_ATTEMPT_TIMEOUT,
+                    refresh_idd_topology_attempt_off_lock(capture_handle, &identities),
+                )
+                .await
+                {
+                    actual = post_refresh.topology;
+                    os_complete = post_refresh.complete;
+                    let matched = engine
+                        .lock()
+                        .virtual_display
+                        .reconciled_layout_matches_actual(&actual);
+                    if matched {
+                        break;
+                    }
+                    if !same_display_generation(&before_layout, &actual)
+                        && prev_post
+                            .as_ref()
+                            .is_some_and(|prev| same_display_generation(prev, &actual))
+                    {
+                        stable_post += 1;
+                        if stable_post >= 2 {
+                            break;
+                        }
+                    } else {
+                        stable_post = 0;
+                    }
+                    prev_post = Some(actual.clone());
+                }
             }
         }
     }
@@ -2623,10 +2743,9 @@ async fn finish_pending_idd_refreshed_off_lock(
                 .take()
                 .expect("prelude actions stay available until completion");
             let mut result = result?;
-            engine.lock().sanitize_seamless_sandbox_launch_actions(
-                &mut actions,
-                sandbox_creation_confirmed,
-            );
+            engine
+                .lock()
+                .sanitize_seamless_sandbox_launch_actions(&mut actions, sandbox_creation_confirmed);
             actions.append(&mut result);
             return Ok(actions);
         }
@@ -3003,7 +3122,10 @@ impl HostSessionEngine {
                 existing.message = message;
                 existing.auth_peer_source = auth_peer_source;
                 existing.needs_capture = needs_capture;
-                debug!(?key, "coalescing deferred order-sensitive control message in place");
+                debug!(
+                    ?key,
+                    "coalescing deferred order-sensitive control message in place"
+                );
                 return Vec::new();
             }
         }
@@ -3158,8 +3280,7 @@ impl HostSessionEngine {
         {
             warn!(
                 ?error,
-                display_id,
-                "ignoring RemoveMonitor for unknown, non-virtual or unowned display"
+                display_id, "ignoring RemoveMonitor for unknown, non-virtual or unowned display"
             );
             return Ok(Vec::new());
         }
@@ -3193,7 +3314,9 @@ impl HostSessionEngine {
             let mut actions = self.ensure_tracks();
             actions.push(SessionOutboundAction::Control(
                 ControlMessage::DisplayMappingReport(DisplayMappingReport::failed(
-                    *request_id, displays, detail,
+                    *request_id,
+                    displays,
+                    detail,
                 )),
             ));
             Ok(actions)
@@ -3221,8 +3344,7 @@ impl HostSessionEngine {
         for action in actions {
             let SessionOutboundAction::Control(ControlMessage::SeamlessEvent(
                 SeamlessWindowEvent::AppLaunchSucceeded {
-                    sandbox_display_id,
-                    ..
+                    sandbox_display_id, ..
                 },
             )) = action
             else {
@@ -3233,9 +3355,10 @@ impl HostSessionEngine {
             };
             let display_valid = sandbox_creation_confirmed
                 && !self.excluded_display_ids.contains(&display_id)
-                && self.virtual_display.find_display(display_id).is_some_and(
-                    |display| display.is_virtual_idd && display.is_seamless_sandbox,
-                );
+                && self
+                    .virtual_display
+                    .find_display(display_id)
+                    .is_some_and(|display| display.is_virtual_idd && display.is_seamless_sandbox);
             if !display_valid {
                 *sandbox_display_id = None;
             }
@@ -3273,7 +3396,10 @@ impl HostSessionEngine {
                 if let Some(mapped) = &mut self.mapped_display_ids {
                     mapped.retain(|display_id| !self.excluded_display_ids.contains(display_id));
                 }
-                self.input.lock().mapper_mut().update_from_topology(&updated);
+                self.input
+                    .lock()
+                    .mapper_mut()
+                    .update_from_topology(&updated);
                 actions.push(SessionOutboundAction::Control(
                     ControlMessage::DisplayTopologyChanged(updated),
                 ));
@@ -3377,7 +3503,9 @@ impl HostSessionEngine {
                     let mut actions = self.ensure_tracks();
                     actions.push(SessionOutboundAction::Control(
                         ControlMessage::DisplayMappingReport(DisplayMappingReport::failed(
-                            *request_id, displays, detail,
+                            *request_id,
+                            displays,
+                            detail,
                         )),
                     ));
                     Ok(actions)
@@ -3417,12 +3545,7 @@ impl HostSessionEngine {
                 detail,
                 controller,
                 evidence,
-            }) => Ok(self.finish_idd_refresh_failure(
-                context,
-                &controller,
-                &evidence,
-                detail,
-            )),
+            }) => Ok(self.finish_idd_refresh_failure(context, &controller, &evidence, detail)),
             Err(IddPrepareError::ValidationFailed {
                 error,
                 controller,
@@ -3552,7 +3675,10 @@ impl HostSessionEngine {
                 }
             }
             if let SeamlessWindowEvent::WindowCreated { meta } = &ev {
-                self.input.lock().mapper_mut().register_seamless_window(meta);
+                self.input
+                    .lock()
+                    .mapper_mut()
+                    .register_seamless_window(meta);
             }
             if let SeamlessWindowEvent::WindowClosed { window_id } = &ev {
                 self.input.lock().mapper_mut().remove_surface(*window_id);
@@ -3706,10 +3832,7 @@ impl HostSessionEngine {
                     true
                 }
             };
-            self.sanitize_seamless_sandbox_launch_actions(
-                &mut actions,
-                sandbox_creation_confirmed,
-            );
+            self.sanitize_seamless_sandbox_launch_actions(&mut actions, sandbox_creation_confirmed);
             return Ok(ControlStep::Done(actions));
         }
         let events = self.seamless.handle_command(cmd, &mut self.virtual_display);
@@ -4590,13 +4713,16 @@ impl HostSessionEngine {
         merged
             .displays
             .retain(|display| !self.excluded_display_ids.contains(&display.display_id));
-        if !physical_display_topology_changed(&previous, &merged)
+        if !display_topology_poll_changed(&previous, &merged)
             && observation.changed_display_ids.is_empty()
         {
             self.pending_physical_topology = None;
             if !self.suspended_physical_displays.is_empty() {
                 self.suspended_physical_displays.clear();
-                self.input.lock().mapper_mut().update_from_topology(&previous);
+                self.input
+                    .lock()
+                    .mapper_mut()
+                    .update_from_topology(&previous);
             }
             return Vec::new();
         }
@@ -4605,8 +4731,13 @@ impl HostSessionEngine {
             .pending_physical_topology
             .as_ref()
             .is_some_and(|pending| {
+                let mut pending_merged = merge_physical_topology(&previous, &pending.topology);
+                pending_merged
+                    .displays
+                    .retain(|display| !self.excluded_display_ids.contains(&display.display_id));
                 physical_display_states(&pending.topology) == observed_states
                     && pending.identities == observation.identities
+                    && !display_topology_poll_changed(&pending_merged, &merged)
             });
         let observed_physical_ids: BTreeSet<u32> = observed
             .displays
@@ -5095,9 +5226,9 @@ impl HostSessionEngine {
                     ),
                     topology: if accepted {
                         let mut topology = self.virtual_display.topology().clone();
-                        topology
-                            .displays
-                            .retain(|display| !self.excluded_display_ids.contains(&display.display_id));
+                        topology.displays.retain(|display| {
+                            !self.excluded_display_ids.contains(&display.display_id)
+                        });
                         Some(topology)
                     } else {
                         None
@@ -5414,9 +5545,7 @@ impl HostSessionEngine {
                                 .collect();
                             if !live_display_sizes.is_empty() {
                                 let effective_fps = if next.target_fps > 0 {
-                                    next.target_fps
-                                        .min(self.config.target_fps.max(15))
-                                        .max(15)
+                                    next.target_fps.min(self.config.target_fps.max(15)).max(15)
                                 } else {
                                     self.config.target_fps
                                 };
@@ -6007,7 +6136,10 @@ impl HostSessionEngine {
         for ev in &diffs {
             match ev {
                 SeamlessWindowEvent::WindowCreated { meta } => {
-                    self.input.lock().mapper_mut().register_seamless_window(meta);
+                    self.input
+                        .lock()
+                        .mapper_mut()
+                        .register_seamless_window(meta);
                 }
                 SeamlessWindowEvent::WindowClosed { window_id } => {
                     self.input.lock().mapper_mut().remove_surface(*window_id);
@@ -6603,10 +6735,7 @@ async fn deliver_engine_initialization_failure(
     deliver_pre_egress_auth_rejection(transport, reason).await;
 }
 
-async fn deliver_pre_egress_auth_rejection(
-    transport: &HybridSessionTransport,
-    reason: String,
-) {
+async fn deliver_pre_egress_auth_rejection(transport: &HybridSessionTransport, reason: String) {
     let rejection = ControlMessage::AuthResult {
         accepted: false,
         reason,
@@ -7557,8 +7686,8 @@ fn spawn_egress_task(
                             .is_some_and(|shard| shard.header.is_keyframe());
                         // Stale predicted frames are useless and their successors are not safely
                         // decodable. A keyframe remains eligible as the recovery restart point.
-                        let expired = !is_keyframe
-                            && frame.queued_at.elapsed() > Duration::from_millis(100);
+                        let expired =
+                            !is_keyframe && frame.queued_at.elapsed() > Duration::from_millis(100);
                         if expired {
                             recovery_track = Some(track_id);
                         }
@@ -7947,13 +8076,9 @@ async fn run_peer_session(
     // Ownership is claimed right after `Authenticate` passes pre-verification so older PrismaDesk
     // sessions release their DXGI duplication handles and disconnect before the new capture engine
     // initializes, while unauthenticated probes can never preempt a live session.
-    let Some(verified_auth_event) = await_verified_authenticate_before_engine_init(
-        &config,
-        session_id,
-        &preempted,
-        &transport,
-    )
-    .await
+    let Some(verified_auth_event) =
+        await_verified_authenticate_before_engine_init(&config, session_id, &preempted, &transport)
+            .await
     else {
         return Ok(());
     };
@@ -8880,7 +9005,8 @@ mod tests {
             &mut self,
             identities: &[IddOsIdentity],
         ) -> Result<DisplayTopology, CaptureError> {
-            self.refresh_impl(identities).map(|refresh| refresh.topology)
+            self.refresh_impl(identities)
+                .map(|refresh| refresh.topology)
         }
 
         fn refresh_display_topology_with_idd_identities_complete(
@@ -9044,10 +9170,9 @@ mod tests {
             let mut state = self.state.lock();
             state.refresh_calls += 1;
             match state.refreshes.pop_front() {
-                Some(ScriptedRefreshResult::Ok {
-                    topology,
-                    complete,
-                }) => Ok(PhysicalTopologyRefresh { topology, complete }),
+                Some(ScriptedRefreshResult::Ok { topology, complete }) => {
+                    Ok(PhysicalTopologyRefresh { topology, complete })
+                }
                 Some(ScriptedRefreshResult::Err(detail)) => Err(CaptureError::Platform(detail)),
                 None => Ok(PhysicalTopologyRefresh {
                     topology: state.default_topology.clone(),
@@ -9350,10 +9475,12 @@ mod tests {
             displays: vec![previous_physical, virtual_descriptor.clone()],
             privacy_blank_screen: true,
         };
+        let mut virtual_observed = hotplug_virtual_descriptor(100, 0, 0, 800, 600);
+        virtual_observed.is_primary = true;
         let observed = DisplayTopology {
             displays: vec![
                 hotplug_descriptor(0, -2560, -360, 2560, 1440),
-                hotplug_virtual_descriptor(100, 0, 0, 800, 600),
+                virtual_observed,
             ],
             privacy_blank_screen: false,
         };
@@ -9379,8 +9506,187 @@ mod tests {
             .iter()
             .find(|display| display.is_virtual_idd)
             .expect("virtual display");
-        assert_eq!(virtual_output, &virtual_descriptor);
-        assert!(physical_display_topology_changed(&previous, &merged));
+        assert!(virtual_output.is_virtual_idd);
+        assert!(virtual_output.is_primary);
+        assert_eq!((virtual_output.desktop_x, virtual_output.desktop_y), (0, 0));
+        assert_eq!((virtual_output.width, virtual_output.height), (800, 600));
+        assert_eq!(
+            virtual_output.is_seamless_sandbox,
+            virtual_descriptor.is_seamless_sandbox
+        );
+        assert!(display_topology_poll_changed(&previous, &merged));
+    }
+
+    #[test]
+    fn e06_primary_swap_updates_virtual_and_physical_mapper_coordinates_and_ignores_missing_virtual()
+     {
+        let mut phys = hotplug_descriptor(0, 0, 0, 1920, 1080);
+        phys.is_primary = true;
+        let mut virt1 = hotplug_virtual_descriptor(100, 1920, 0, 1920, 1080);
+        virt1.is_primary = false;
+        let mut virt2 = hotplug_virtual_descriptor(101, 3840, 0, 1920, 1080);
+        virt2.is_primary = false;
+        let initial = DisplayTopology {
+            displays: vec![phys.clone(), virt1.clone(), virt2.clone()],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial.clone());
+        authenticate_passwordless_engine(&mut engine, 0xE06A, Vec::new());
+
+        // OS swaps primary to virtual 100 and shifts all three screens.
+        let mut swapped_phys = phys;
+        swapped_phys.is_primary = false;
+        swapped_phys.desktop_x = -1920;
+        let mut swapped_v1 = virt1;
+        swapped_v1.is_primary = true;
+        swapped_v1.desktop_x = 0;
+        let mut swapped_v2 = virt2;
+        swapped_v2.desktop_x = 1920;
+        let swapped = DisplayTopology {
+            displays: vec![swapped_phys, swapped_v1, swapped_v2],
+            privacy_blank_screen: false,
+        };
+        assert!(
+            engine
+                .poll_physical_topology_updates(complete_physical_observation(swapped.clone()))
+                .is_empty(),
+            "first observation must wait for debounce confirmation"
+        );
+        let actions =
+            engine.poll_physical_topology_updates(complete_physical_observation(swapped.clone()));
+        assert!(
+            actions.iter().any(|action| matches!(
+                action,
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topo))
+                    if topo.displays.iter().any(|d| d.display_id == 100 && d.is_primary && d.desktop_x == 0)
+                        && topo.displays.iter().any(|d| d.display_id == 0 && !d.is_primary && d.desktop_x == -1920)
+                        && topo.displays.iter().any(|d| d.display_id == 101 && d.desktop_x == 1920)
+            )),
+            "confirmed primary swap must emit updated coordinates for physical and virtual displays"
+        );
+        let (ax, ay) = engine
+            .input_injector()
+            .mapper_mut()
+            .map_to_win32_virtual_desktop(100, 0.5, 0.5)
+            .expect("virtual 100 mapped");
+        let vd = engine.input_injector().mapper_mut().virtual_desktop;
+        assert_eq!(
+            (vd.left, vd.top, vd.width, vd.height),
+            (-1920, 0, 5760, 1080)
+        );
+        let px = vd.left + ((i64::from(ax) * i64::from(vd.width)) / 65536) as i32;
+        let py = vd.top + ((i64::from(ay) * i64::from(vd.height)) / 65536) as i32;
+        assert!((px - 960).abs() <= 1 && (py - 540).abs() <= 1);
+
+        // Missing virtual 101 plus unknown virtual 199 must not drop 101 or add 199.
+        let mut partial_virtual = swapped.clone();
+        partial_virtual.displays.retain(|d| d.display_id != 101);
+        partial_virtual
+            .displays
+            .push(hotplug_virtual_descriptor(199, 5760, 0, 1920, 1080));
+        assert!(
+            engine
+                .poll_physical_topology_updates(complete_physical_observation(partial_virtual))
+                .is_empty()
+        );
+        assert!(engine.virtual_display().find_display(101).is_some());
+        assert!(engine.virtual_display().find_display(199).is_none());
+
+        // Pure virtual primary swap (100 <-> 101) with physical untouched must also sync.
+        let mut pure_swap = swapped;
+        pure_swap.displays[1].is_primary = false;
+        pure_swap.displays[1].desktop_x = -1920;
+        pure_swap.displays[2].is_primary = true;
+        pure_swap.displays[2].desktop_x = 0;
+        pure_swap.displays[0].desktop_x = -3840;
+        assert!(
+            engine
+                .poll_physical_topology_updates(complete_physical_observation(pure_swap.clone()))
+                .is_empty()
+        );
+        let actions =
+            engine.poll_physical_topology_updates(complete_physical_observation(pure_swap));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topo))
+                if topo.displays.iter().any(|d| d.display_id == 101 && d.is_primary && d.desktop_x == 0)
+        )));
+    }
+
+    #[test]
+    fn e06_primary_swap_debounce_rejects_transient_missing_virtual_snapshot() {
+        let mut phys = hotplug_descriptor(0, 0, 0, 1920, 1080);
+        phys.is_primary = true;
+        let mut virt = hotplug_virtual_descriptor(100, 1920, 0, 1920, 1080);
+        virt.is_primary = false;
+        let initial = DisplayTopology {
+            displays: vec![phys.clone(), virt.clone()],
+            privacy_blank_screen: false,
+        };
+        let (mut engine, _) = mutable_topology_engine(initial);
+        authenticate_passwordless_engine(&mut engine, 0xE06B, Vec::new());
+
+        let mut swapped_phys = phys;
+        swapped_phys.is_primary = false;
+        swapped_phys.desktop_x = -1920;
+        let mut swapped_virt = virt;
+        swapped_virt.is_primary = true;
+        swapped_virt.desktop_x = 0;
+        let full_swapped = DisplayTopology {
+            displays: vec![swapped_phys.clone(), swapped_virt],
+            privacy_blank_screen: false,
+        };
+        let missing_virtual = DisplayTopology {
+            displays: vec![swapped_phys],
+            privacy_blank_screen: false,
+        };
+
+        // Round 1: full swapped snapshot becomes the pending candidate.
+        assert!(
+            engine
+                .poll_physical_topology_updates(complete_physical_observation(full_swapped.clone()))
+                .is_empty()
+        );
+        // Round 2: virtual 100 transiently disappears; must NOT confirm a half-new/half-old merge.
+        assert!(
+            engine
+                .poll_physical_topology_updates(complete_physical_observation(missing_virtual))
+                .is_empty(),
+            "transiently missing virtual display must not confirm a partial primary swap"
+        );
+        assert!(
+            engine
+                .virtual_display()
+                .find_display(0)
+                .is_some_and(|d| d.is_primary && d.desktop_x == 0),
+            "physical display must remain at old coordinates until confirmed"
+        );
+        assert!(
+            engine
+                .virtual_display()
+                .find_display(100)
+                .is_some_and(|d| !d.is_primary && d.desktop_x == 1920),
+            "virtual display must remain at old coordinates until confirmed"
+        );
+        let vd_old = engine.input_injector().mapper_mut().virtual_desktop;
+        assert_eq!((vd_old.left, vd_old.top), (0, 0));
+
+        // Round 3 & 4: two consecutive complete swapped snapshots confirm atomically.
+        assert!(
+            engine
+                .poll_physical_topology_updates(complete_physical_observation(full_swapped.clone()))
+                .is_empty()
+        );
+        let actions = engine
+            .poll_physical_topology_updates(complete_physical_observation(full_swapped));
+        assert!(actions.iter().any(|action| matches!(
+            action,
+            SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topo))
+                if topo.displays.iter().any(|d| d.display_id == 0 && !d.is_primary && d.desktop_x == -1920)
+                    && topo.displays.iter().any(|d| d.display_id == 100 && d.is_primary && d.desktop_x == 0)
+        )));
+        let vd_new = engine.input_injector().mapper_mut().virtual_desktop;
+        assert_eq!((vd_new.left, vd_new.top, vd_new.width), (-1920, 0, 3840));
     }
 
     #[test]
@@ -15390,7 +15696,10 @@ mod tests {
 
     enum ScriptedCaptureResult {
         PlatformError(String),
-        BindFailureWithBackoff { reason: String, deferred_ticks: u32 },
+        BindFailureWithBackoff {
+            reason: String,
+            deferred_ticks: u32,
+        },
         NoFrame,
         /// Odd calls return a synthetic frame; even calls report an empty poll.
         AlternatingFrameAndNoFrame,
@@ -15428,7 +15737,9 @@ mod tests {
                     }
                 }
                 ScriptedCaptureResult::NoFrame => Ok(None),
-                ScriptedCaptureResult::AlwaysFrame => self.inner.capture_next_frame(target, timeout_ms),
+                ScriptedCaptureResult::AlwaysFrame => {
+                    self.inner.capture_next_frame(target, timeout_ms)
+                }
                 ScriptedCaptureResult::AlternatingFrameAndNoFrame => {
                     if call % 2 == 1 {
                         self.inner.capture_next_frame(target, timeout_ms)
@@ -16535,7 +16846,8 @@ mod tests {
         // Host GPU without the driver-confirmed HEVC 4:2:0 bit rejects Dual-NV12.
         let mut gpu = GpuCapabilityProfile::rtx_5070_ti();
         gpu.supports_hevc_420 = false;
-        let (engine, track_id, encode_attempts) = single_track_engine_with_caps(gpu, client.clone());
+        let (engine, track_id, encode_attempts) =
+            single_track_engine_with_caps(gpu, client.clone());
         let dual = explicit_config_for(
             &engine,
             track_id,
@@ -16549,7 +16861,10 @@ mod tests {
             track_id,
             &encode_attempts,
             dual,
-            &["HEVC Dual-NV12", "host GPU does not support HEVC 4:2:0 encoding"],
+            &[
+                "HEVC Dual-NV12",
+                "host GPU does not support HEVC 4:2:0 encoding",
+            ],
         );
 
         // Host GPU without the bit rejects single-stream HEVC 4:2:0 as well.
@@ -16570,14 +16885,16 @@ mod tests {
             track_id,
             &encode_attempts,
             single_stream,
-            &["HEVC 4:2:0", "host GPU does not support HEVC 4:2:0 encoding"],
+            &[
+                "HEVC 4:2:0",
+                "host GPU does not support HEVC 4:2:0 encoding",
+            ],
         );
 
         // With the host bit present, the same explicit HEVC 4:2:0 configuration still succeeds.
         let gpu = GpuCapabilityProfile::rtx_5070_ti();
         assert!(gpu.supports_hevc_420);
-        let (mut engine, track_id, _encode_attempts) =
-            single_track_engine_with_caps(gpu, client);
+        let (mut engine, track_id, _encode_attempts) = single_track_engine_with_caps(gpu, client);
         let accepted = explicit_config_for(
             &engine,
             track_id,
@@ -17775,13 +18092,12 @@ mod tests {
             .clone();
         let force_requests = Arc::new(AtomicU64::new(0));
         let encode_attempts = Arc::new(AtomicU64::new(0));
-        engine.tracks.get_mut(&track_id).expect("track").encoder = Box::new(
-            ScriptedRecoveryEncoder::new(
+        engine.tracks.get_mut(&track_id).expect("track").encoder =
+            Box::new(ScriptedRecoveryEncoder::new(
                 config.clone(),
                 Arc::clone(&force_requests),
                 Arc::clone(&encode_attempts),
-            ),
-        );
+            ));
 
         let first = engine
             .capture_and_encode_video_only()
@@ -17894,13 +18210,12 @@ mod tests {
             .clone();
         let force_requests = Arc::new(AtomicU64::new(0));
         let encode_attempts = Arc::new(AtomicU64::new(0));
-        engine.tracks.get_mut(&track_id).expect("track").encoder = Box::new(
-            ScriptedRecoveryEncoder::new(
+        engine.tracks.get_mut(&track_id).expect("track").encoder =
+            Box::new(ScriptedRecoveryEncoder::new(
                 config,
                 Arc::clone(&force_requests),
                 Arc::clone(&encode_attempts),
-            ),
-        );
+            ));
         engine
             .handle_control_message(ControlMessage::VideoFeedback(
                 VideoFeedback::RequestKeyframe { track_id },
@@ -18088,7 +18403,9 @@ mod tests {
         ghost_topology
             .displays
             .push(hotplug_virtual_descriptor(100, 640, 0, 1280, 720));
-        engine.virtual_display.commit_display_topology(ghost_topology);
+        engine
+            .virtual_display
+            .commit_display_topology(ghost_topology);
         assert!(engine.virtual_display.find_display(100).is_some());
 
         let actions = engine
@@ -18211,9 +18528,11 @@ mod tests {
                 .all(|display| display.display_id != 100)
         );
         engine
-            .handle_control_message(ControlMessage::SwitchViewMode(SessionViewMode::FullDesktop {
-                active_display_ids: Vec::new(),
-            }))
+            .handle_control_message(ControlMessage::SwitchViewMode(
+                SessionViewMode::FullDesktop {
+                    active_display_ids: Vec::new(),
+                },
+            ))
             .expect("clear mapping selection");
         assert!(engine.tracks.values().any(|track| track.display_id == 101));
         assert!(!engine.tracks.values().any(|track| track.display_id == 100));
@@ -18249,7 +18568,9 @@ mod tests {
         ghost_topology
             .displays
             .push(hotplug_virtual_descriptor(100, 640, 0, 1280, 720));
-        engine.virtual_display.commit_display_topology(ghost_topology);
+        engine
+            .virtual_display
+            .commit_display_topology(ghost_topology);
         assert!(
             engine.virtual_display.find_display(100).is_some(),
             "the ghost output must still be present in the controller topology before filtering"
@@ -18333,7 +18654,9 @@ mod tests {
         ghost_topology
             .displays
             .push(hotplug_virtual_descriptor(100, 640, 0, 1280, 720));
-        engine.virtual_display.commit_display_topology(ghost_topology);
+        engine
+            .virtual_display
+            .commit_display_topology(ghost_topology);
         let actions = engine
             .handle_control_message(ControlMessage::VirtualDisplay(
                 VirtualDisplayCommand::ReconcileClientDisplays {
@@ -18391,10 +18714,12 @@ mod tests {
             "{}",
             report.entries[1].detail
         );
-        assert!(!report.entries.iter().any(|entry| entry
-            .applied
-            .as_ref()
-            .is_some_and(|display| display.display_id == 100)));
+        assert!(!report.entries.iter().any(|entry| {
+            entry
+                .applied
+                .as_ref()
+                .is_some_and(|display| display.display_id == 100)
+        }));
         let topology = actions
             .iter()
             .find_map(|action| match action {
@@ -18521,11 +18846,12 @@ mod tests {
         let topologies: Vec<DisplayTopology> = actions
             .iter()
             .filter_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
-                    if topology
-                        .displays
-                        .iter()
-                        .any(|display| display.display_id == 100) =>
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) if topology
+                    .displays
+                    .iter()
+                    .any(|display| display.display_id == 100) =>
                 {
                     Some(topology.clone())
                 }
@@ -18629,25 +18955,15 @@ mod tests {
             refresh_hz: 60,
             dpi_scale_percent: 100,
         });
-        let actions_a = process_inbound_control_off_lock(
-            &engine,
-            &capture_handle,
-            &lifecycle,
-            peer,
-            create,
-        )
-        .await
-        .expect("defer create");
+        let actions_a =
+            process_inbound_control_off_lock(&engine, &capture_handle, &lifecycle, peer, create)
+                .await
+                .expect("defer create");
         assert!(actions_a.is_empty());
-        let actions_b = process_inbound_control_off_lock(
-            &engine,
-            &capture_handle,
-            &lifecycle,
-            peer,
-            resize,
-        )
-        .await
-        .expect("defer resize behind create");
+        let actions_b =
+            process_inbound_control_off_lock(&engine, &capture_handle, &lifecycle, peer, resize)
+                .await
+                .expect("defer resize behind create");
         assert!(actions_b.is_empty());
         {
             let deferred: Vec<_> = engine
@@ -18696,13 +19012,19 @@ mod tests {
             let guard = engine.lock();
             assert_eq!(guard.deferred_control.len(), 2);
             assert!(matches!(
-                guard.deferred_control.front().map(|deferred| &deferred.message),
+                guard
+                    .deferred_control
+                    .front()
+                    .map(|deferred| &deferred.message),
                 Some(ControlMessage::VirtualDisplay(
                     VirtualDisplayCommand::CreateMonitor { .. }
                 ))
             ));
             assert!(matches!(
-                guard.deferred_control.back().map(|deferred| &deferred.message),
+                guard
+                    .deferred_control
+                    .back()
+                    .map(|deferred| &deferred.message),
                 Some(ControlMessage::VirtualDisplay(
                     VirtualDisplayCommand::ResizeMonitor {
                         display_id: 100,
@@ -18726,18 +19048,17 @@ mod tests {
             privacy_blank_screen: false,
         };
         let with_resized = DisplayTopology {
-            displays: vec![
-                hotplug_descriptor(0, 0, 0, 640, 480),
-                virtual_100(800, 600),
-            ],
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100(800, 600)],
             privacy_blank_screen: false,
         };
         // Each successful command consumes one refresh snapshot and one final read-back
         // verification snapshot of the same generation.
-        state
-            .lock()
-            .queued
-            .extend([with_created.clone(), with_created, with_resized.clone(), with_resized]);
+        state.lock().queued.extend([
+            with_created.clone(),
+            with_created,
+            with_resized.clone(),
+            with_resized,
+        ]);
         drop(held);
         let drain_actions = process_inbound_control_off_lock(
             &engine,
@@ -18751,11 +19072,12 @@ mod tests {
         let topologies: Vec<DisplayTopology> = drain_actions
             .iter()
             .filter_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
-                    if topology
-                        .displays
-                        .iter()
-                        .any(|display| display.display_id == 100) =>
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) if topology
+                    .displays
+                    .iter()
+                    .any(|display| display.display_id == 100) =>
                 {
                     Some(topology.clone())
                 }
@@ -18925,7 +19247,9 @@ mod tests {
             ghost_topology
                 .displays
                 .push(hotplug_virtual_descriptor(100, 640, 0, 1280, 720));
-            guard.virtual_display.commit_display_topology(ghost_topology);
+            guard
+                .virtual_display
+                .commit_display_topology(ghost_topology);
         }
         let reconcile_actions = process_inbound_control_off_lock(
             &engine,
@@ -18988,10 +19312,12 @@ mod tests {
             "{}",
             report.entries[1].detail
         );
-        assert!(!report.entries.iter().any(|entry| entry
-            .applied
-            .as_ref()
-            .is_some_and(|display| display.display_id == 100)));
+        assert!(!report.entries.iter().any(|entry| {
+            entry
+                .applied
+                .as_ref()
+                .is_some_and(|display| display.display_id == 100)
+        }));
         let topology = reconcile_actions
             .iter()
             .find_map(|action| match action {
@@ -19159,10 +19485,7 @@ mod tests {
             Ok(())
         }
 
-        fn set_enabled(
-            &mut self,
-            enabled: bool,
-        ) -> Result<(), crate::audio_wasapi::AudioError> {
+        fn set_enabled(&mut self, enabled: bool) -> Result<(), crate::audio_wasapi::AudioError> {
             let mut state = self.state.lock();
             state.transitions.push(enabled);
             state.queued.clear();
@@ -19234,17 +19557,11 @@ mod tests {
             }
         }
 
-        fn set_enabled(
-            &mut self,
-            enabled: bool,
-        ) -> Result<(), crate::audio_wasapi::AudioError> {
+        fn set_enabled(&mut self, enabled: bool) -> Result<(), crate::audio_wasapi::AudioError> {
             let call = AudioLifecycleCall::SetEnabled(enabled);
             let _ = self.entered_tx.send(call.clone());
             if self.pause {
-                let _ = self
-                    .release_rx
-                    .lock()
-                    .recv_timeout(Duration::from_secs(2));
+                let _ = self.release_rx.lock().recv_timeout(Duration::from_secs(2));
             }
             self.state.lock().calls.push(call);
             if self.fail {
@@ -19332,7 +19649,10 @@ mod tests {
             queued_audio_packet(102),
             queued_audio_packet(103),
         ]);
-        let mut queued = audio_handle.lock().drain_packets().expect("drain queued audio");
+        let mut queued = audio_handle
+            .lock()
+            .drain_packets()
+            .expect("drain queued audio");
         assert_eq!(
             queued
                 .iter()
@@ -19391,7 +19711,10 @@ mod tests {
                 panic!("released old send chain must complete")
             }
         }
-        mute_task.await.expect("mute task join").expect("mute completes");
+        mute_task
+            .await
+            .expect("mute task join")
+            .expect("mute completes");
         assert_eq!(
             *sent.lock(),
             vec![101],
@@ -19412,10 +19735,10 @@ mod tests {
 
         // Phase 2: packets generated during the disabled window cannot escape under the old
         // generation, and a resume clears buffered disabled samples.
-        state.lock().queued.extend([
-            queued_audio_packet(104),
-            queued_audio_packet(105),
-        ]);
+        state
+            .lock()
+            .queued
+            .extend([queued_audio_packet(104), queued_audio_packet(105)]);
         let mut disabled_generation = audio_handle
             .lock()
             .drain_packets()
@@ -19491,15 +19814,16 @@ mod tests {
             .lock()
             .drain_packets()
             .expect("drain rapid packets");
-        let forward = forward_audio_packets(&media, epoch_before_rapid, &mut rapid_packets, |packet| {
-            send_paused_audio(
-                packet.sequence,
-                Arc::clone(&sent),
-                Arc::clone(&starts),
-                Arc::clone(&gate),
-                started_tx.clone(),
-            )
-        });
+        let forward =
+            forward_audio_packets(&media, epoch_before_rapid, &mut rapid_packets, |packet| {
+                send_paused_audio(
+                    packet.sequence,
+                    Arc::clone(&sent),
+                    Arc::clone(&starts),
+                    Arc::clone(&gate),
+                    started_tx.clone(),
+                )
+            });
         tokio::pin!(forward);
         tokio::select! {
             biased;
@@ -19587,7 +19911,10 @@ mod tests {
 
         // A packet from the final generation is delivered normally.
         state.lock().queued.push_back(queued_audio_packet(301));
-        let mut fresh = audio_handle.lock().drain_packets().expect("drain fresh packet");
+        let mut fresh = audio_handle
+            .lock()
+            .drain_packets()
+            .expect("drain fresh packet");
         assert_eq!(
             fresh
                 .iter()
@@ -20388,19 +20715,17 @@ mod tests {
             // Odd poll: a real captured frame fails to encode.
             let raw = engine
                 .capture_and_encode_video_only()
-                .unwrap_or_else(|err| {
-                    panic!("failure {failure} must stay below budget: {err}")
-                });
+                .unwrap_or_else(|err| panic!("failure {failure} must stay below budget: {err}"));
             assert!(raw.frames.is_empty());
             let health = &engine.tracks[&track_id].health;
             assert_eq!(health.consecutive_failures, failure);
             assert_eq!(health.failures, u64::from(failure));
             assert_eq!(health.attempts, u64::from(failure * 2 - 1));
-            assert_eq!(
-                encode_attempts.load(Ordering::Relaxed),
-                u64::from(failure)
-            );
-            let last_error = health.last_error.clone().expect("failure records its reason");
+            assert_eq!(encode_attempts.load(Ordering::Relaxed), u64::from(failure));
+            let last_error = health
+                .last_error
+                .clone()
+                .expect("failure records its reason");
             assert!(
                 last_error.contains("simulated encoder timeout"),
                 "{last_error}"
@@ -20419,10 +20744,7 @@ mod tests {
             );
             assert_eq!(health.failures, u64::from(failure));
             assert_eq!(health.attempts, u64::from(failure * 2));
-            assert_eq!(
-                encode_attempts.load(Ordering::Relaxed),
-                u64::from(failure)
-            );
+            assert_eq!(encode_attempts.load(Ordering::Relaxed), u64::from(failure));
             assert_eq!(health.last_error.as_deref(), Some(last_error.as_str()));
             assert!(!health.quarantined && !health.terminal);
         }
@@ -20438,10 +20760,7 @@ mod tests {
 
         match engine.capture_and_encode_video_only() {
             Err(HostError::AllVideoTracksFailed(detail)) => {
-                assert!(
-                    detail.contains("simulated encoder timeout"),
-                    "{detail}"
-                );
+                assert!(detail.contains("simulated encoder timeout"), "{detail}");
             }
             other => panic!("expected AllVideoTracksFailed at budget exhaustion, got {other:?}"),
         }
@@ -20583,13 +20902,9 @@ mod tests {
         let force_requests = Arc::new(AtomicU64::new(0));
         let encode_attempts = Arc::new(AtomicU64::new(0));
         engine.tracks.get_mut(&track_id).expect("track").encoder = Box::new(
-            ScriptedRecoveryEncoder::new(
-                config.clone(),
-                force_requests,
-                encode_attempts,
-            )
-            .with_last_frame_id(1)
-            .with_stuck_recovery(StuckRecoveryMode::Predicted),
+            ScriptedRecoveryEncoder::new(config.clone(), force_requests, encode_attempts)
+                .with_last_frame_id(1)
+                .with_stuck_recovery(StuckRecoveryMode::Predicted),
         );
         {
             let track = engine.tracks.get_mut(&track_id).expect("track");
@@ -20623,9 +20938,9 @@ mod tests {
             );
             assert!(track.recovery_pending);
         }
-        let raw = engine
-            .capture_and_encode_video_only()
-            .expect("first incomplete output after lifting quarantine must not terminate the track");
+        let raw = engine.capture_and_encode_video_only().expect(
+            "first incomplete output after lifting quarantine must not terminate the track",
+        );
         assert!(raw.frames.is_empty());
         let track = &engine.tracks[&track_id];
         assert_eq!(track.incomplete_recovery_attempts, 1);
@@ -20697,7 +21012,9 @@ mod tests {
             ghost_topology
                 .displays
                 .push(hotplug_virtual_descriptor(100, 640, 0, 1280, 720));
-            guard.virtual_display.commit_display_topology(ghost_topology);
+            guard
+                .virtual_display
+                .commit_display_topology(ghost_topology);
         }
         let reconcile_actions = process_inbound_control_off_lock(
             &engine,
@@ -20760,10 +21077,12 @@ mod tests {
             "{}",
             report.entries[1].detail
         );
-        assert!(!report.entries.iter().any(|entry| entry
-            .applied
-            .as_ref()
-            .is_some_and(|display| display.display_id == 100)));
+        assert!(!report.entries.iter().any(|entry| {
+            entry
+                .applied
+                .as_ref()
+                .is_some_and(|display| display.display_id == 100)
+        }));
         let topology = reconcile_actions
             .iter()
             .find_map(|action| match action {
@@ -20814,9 +21133,7 @@ mod tests {
         let launch_event = actions
             .iter()
             .find_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::SeamlessEvent(event)) => {
-                    Some(event)
-                }
+                SessionOutboundAction::Control(ControlMessage::SeamlessEvent(event)) => Some(event),
                 _ => None,
             })
             .expect("seamless launch event");
@@ -20894,9 +21211,7 @@ mod tests {
         let launch_event = actions
             .iter()
             .find_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::SeamlessEvent(event)) => {
-                    Some(event)
-                }
+                SessionOutboundAction::Control(ControlMessage::SeamlessEvent(event)) => Some(event),
                 _ => None,
             })
             .expect("seamless launch event");
@@ -20975,13 +21290,11 @@ mod tests {
             IDD_REFRESH_WORST_CASE <= Duration::from_millis(2500),
             "the documented worst-case IDD budget must stay within 2.5 seconds"
         );
-        let result = tokio::time::timeout(
-            IDD_REFRESH_WORST_CASE + Duration::from_secs(2),
-            create_task,
-        )
-        .await
-        .expect("a hung refresh attempt must time out instead of stalling the control task")
-        .expect("create task join");
+        let result =
+            tokio::time::timeout(IDD_REFRESH_WORST_CASE + Duration::from_secs(2), create_task)
+                .await
+                .expect("a hung refresh attempt must time out instead of stalling the control task")
+                .expect("create task join");
         assert!(
             result.is_err(),
             "timed-out refresh must finish through the IDD failure path: {result:?}"
@@ -21254,10 +21567,7 @@ mod tests {
         {
             let mut state = refresh_state.lock();
             state.topology = DisplayTopology {
-                displays: vec![
-                    hotplug_descriptor(0, 0, 0, 640, 480),
-                    virtual_100,
-                ],
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100],
                 privacy_blank_screen: false,
             };
             state.complete = true;
@@ -21329,9 +21639,9 @@ mod tests {
         let topology = actions
             .iter()
             .find_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
-                    Some(topology)
-                }
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology),
                 _ => None,
             })
             .expect("topology broadcast");
@@ -21374,9 +21684,9 @@ mod tests {
         let rebound = match_actions
             .iter()
             .find_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
-                    Some(topology)
-                }
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology),
                 _ => None,
             })
             .expect("rebound topology");
@@ -21465,10 +21775,7 @@ mod tests {
         {
             let mut state = refresh_state.lock();
             state.topology = DisplayTopology {
-                displays: vec![
-                    hotplug_descriptor(0, 0, 0, 640, 480),
-                    virtual_100,
-                ],
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100],
                 privacy_blank_screen: false,
             };
             state.complete = true;
@@ -21584,7 +21891,11 @@ mod tests {
             );
             assert!(guard.virtual_display.find_display(100).is_none());
         }
-        let entries = fixture.command_log.lock().expect("command log lock").clone();
+        let entries = fixture
+            .command_log
+            .lock()
+            .expect("command log lock")
+            .clone();
         assert_eq!(command_op_ids(&entries, "resize_owned"), vec![100]);
         assert!(
             command_op_ids(&entries, "resize").is_empty(),
@@ -21592,13 +21903,22 @@ mod tests {
         );
         let resize = entries
             .iter()
-            .find(|entry| {
-                entry.get("op").and_then(|value| value.as_str()) == Some("resize_owned")
-            })
+            .find(|entry| entry.get("op").and_then(|value| value.as_str()) == Some("resize_owned"))
             .expect("resize_owned payload");
-        assert_eq!(resize.get("width").and_then(|value| value.as_u64()), Some(800));
-        assert_eq!(resize.get("height").and_then(|value| value.as_u64()), Some(600));
-        assert!(resize.get("owner_token").and_then(|value| value.as_str()).is_some());
+        assert_eq!(
+            resize.get("width").and_then(|value| value.as_u64()),
+            Some(800)
+        );
+        assert_eq!(
+            resize.get("height").and_then(|value| value.as_u64()),
+            Some(600)
+        );
+        assert!(
+            resize
+                .get("owner_token")
+                .and_then(|value| value.as_str())
+                .is_some()
+        );
         fixture.lifecycle.abort();
     }
 
@@ -21624,7 +21944,11 @@ mod tests {
                     .iter()
                     .all(|display| display.display_id != 100)
         )));
-        let entries = fixture.command_log.lock().expect("command log lock").clone();
+        let entries = fixture
+            .command_log
+            .lock()
+            .expect("command log lock")
+            .clone();
         assert_eq!(command_op_ids(&entries, "remove_owned"), vec![100]);
         {
             let guard = fixture.engine.lock();
@@ -21677,15 +22001,12 @@ mod tests {
                     .iter()
                     .all(|display| display.display_id != 100)
         )));
-        assert!(!follow_up.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-        )));
-        assert!(fixture
-            .engine
-            .lock()
-            .excluded_display_ids
-            .contains(&100));
+        assert!(
+            !follow_up
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
+        assert!(fixture.engine.lock().excluded_display_ids.contains(&100));
         fixture.lifecycle.abort();
     }
 
@@ -21797,11 +22118,16 @@ mod tests {
         )
         .await
         .expect("unconfirmed hidden owned remove stays harmless");
-        assert!(!actions.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-        )));
-        let entries = fixture.command_log.lock().expect("command log lock").clone();
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
+        let entries = fixture
+            .command_log
+            .lock()
+            .expect("command log lock")
+            .clone();
         assert_eq!(command_op_ids(&entries, "remove_owned"), vec![100]);
         {
             let guard = fixture.engine.lock();
@@ -21845,10 +22171,11 @@ mod tests {
         )
         .await
         .expect("complete disappearance after unconfirmed remove");
-        assert!(!absent.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-        )));
+        assert!(
+            !absent
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
         {
             let guard = fixture.engine.lock();
             assert!(!guard.virtual_display.owns_display(100));
@@ -21861,13 +22188,15 @@ mod tests {
     async fn e06_removal_pending_owned_idd_stays_hidden_after_later_idd_refresh() {
         let fixture = hidden_owned_idd_fixture(0xE090).await;
         // The OS keeps enumerating owned 100 for the whole scenario.
-        assert!(fixture
-            .refresh_state
-            .lock()
-            .topology
-            .displays
-            .iter()
-            .any(|display| display.display_id == 100));
+        assert!(
+            fixture
+                .refresh_state
+                .lock()
+                .topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 100)
+        );
 
         fixture
             .engine
@@ -21887,10 +22216,11 @@ mod tests {
         )
         .await
         .expect("unconfirmed hidden owned remove stays harmless");
-        assert!(!remove_actions.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-        )));
+        assert!(
+            !remove_actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
         assert!(remove_actions.iter().any(|action| matches!(
             action,
             SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology))
@@ -21912,13 +22242,15 @@ mod tests {
 
         // A later IDD command refreshes against the same OS generation, which still enumerates
         // 100; the removal-pending output must stay out of the broadcast and input topology.
-        assert!(fixture
-            .refresh_state
-            .lock()
-            .topology
-            .displays
-            .iter()
-            .any(|display| display.display_id == 100));
+        assert!(
+            fixture
+                .refresh_state
+                .lock()
+                .topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 100)
+        );
         let refresh_actions = process_inbound_control_off_lock(
             &fixture.engine,
             &fixture.capture_handle,
@@ -21937,16 +22269,17 @@ mod tests {
         )
         .await
         .expect("later IDD command refreshing against an OS that still enumerates 100");
-        assert!(!refresh_actions.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-        )));
+        assert!(
+            !refresh_actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
         let topology = refresh_actions
             .iter()
             .find_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
-                    Some(topology)
-                }
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology),
                 _ => None,
             })
             .expect("later IDD command topology broadcast");
@@ -22006,10 +22339,11 @@ mod tests {
         )
         .await
         .expect("unconfirmed hidden owned remove stays harmless");
-        assert!(!remove_actions.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-        )));
+        assert!(
+            !remove_actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
         {
             let guard = fixture.engine.lock();
             assert!(guard.virtual_display.owns_display(100));
@@ -22049,10 +22383,11 @@ mod tests {
             .unwrap_or_else(|err| {
                 panic!("incomplete absence refresh round {round} failed: {err:?}")
             });
-            assert!(!actions.iter().any(|action| matches!(
-                action,
-                SessionOutboundAction::CloseSession
-            )));
+            assert!(
+                !actions
+                    .iter()
+                    .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+            );
             let topology = actions
                 .iter()
                 .find_map(|action| match action {
@@ -22062,14 +22397,18 @@ mod tests {
                     _ => None,
                 })
                 .expect("incomplete absence topology broadcast");
-            assert!(topology
-                .displays
-                .iter()
-                .any(|display| display.display_id == 0));
-            assert!(topology
-                .displays
-                .iter()
-                .all(|display| display.display_id != 100));
+            assert!(
+                topology
+                    .displays
+                    .iter()
+                    .any(|display| display.display_id == 0)
+            );
+            assert!(
+                topology
+                    .displays
+                    .iter()
+                    .all(|display| display.display_id != 100)
+            );
             let guard = fixture.engine.lock();
             assert!(
                 guard.virtual_display.owns_display(100),
@@ -22095,10 +22434,7 @@ mod tests {
             virtual_100.refresh_hz = 60;
             virtual_100.dpi_scale_percent = 100;
             state.topology = DisplayTopology {
-                displays: vec![
-                    hotplug_descriptor(0, 0, 0, 640, 480),
-                    virtual_100,
-                ],
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100],
                 privacy_blank_screen: false,
             };
             state.complete = true;
@@ -22122,23 +22458,26 @@ mod tests {
         )
         .await
         .expect("complete re-enumeration of removal-pending output");
-        assert!(!actions.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-        )));
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
         let topology = actions
             .iter()
             .find_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
-                    Some(topology)
-                }
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology),
                 _ => None,
             })
             .expect("complete re-enumeration topology broadcast");
-        assert!(topology
-            .displays
-            .iter()
-            .any(|display| display.display_id == 0));
+        assert!(
+            topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 0)
+        );
         assert!(
             topology
                 .displays
@@ -22184,10 +22523,7 @@ mod tests {
             state.default_topology = initial;
             state.refreshes.push_back(ScriptedRefreshResult::Ok {
                 topology: DisplayTopology {
-                    displays: vec![
-                        hotplug_descriptor(0, 0, 0, 640, 480),
-                        stale_virtual_100,
-                    ],
+                    displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), stale_virtual_100],
                     privacy_blank_screen: false,
                 },
                 complete: true,
@@ -22218,8 +22554,7 @@ mod tests {
         {
             let state = refresh_state.lock();
             assert_eq!(
-                state.refresh_calls,
-                IDD_REFRESH_MAX_ATTEMPTS as usize,
+                state.refresh_calls, IDD_REFRESH_MAX_ATTEMPTS as usize,
                 "every refresh attempt must run"
             );
             assert!(
@@ -22340,7 +22675,8 @@ mod tests {
             let frozen = self.identities.clone();
             let mut result = BatchDisplayBinding::default();
             for display_id in display_ids.iter().copied() {
-                if result.bound.contains_key(&display_id) || result.failed.contains_key(&display_id) {
+                if result.bound.contains_key(&display_id) || result.failed.contains_key(&display_id)
+                {
                     continue;
                 }
                 if let Some(identity) = frozen.get(&display_id) {
@@ -22473,7 +22809,8 @@ mod tests {
         assert!(capture.reconfigure_calls.is_empty());
         assert!(update.evidence.complete_observed_display_ids.is_none());
         assert_eq!(
-            controller.topology().displays[1].desktop_x, 1920,
+            controller.topology().displays[1].desktop_x,
+            1920,
             "failed final verification must not commit the refreshed generation"
         );
     }
@@ -22559,10 +22896,7 @@ mod tests {
             });
             state.reconfigure_outcomes.insert(
                 100,
-                VecDeque::from([
-                    Ok(()),
-                    Err("injected binding loss after rebind".into()),
-                ]),
+                VecDeque::from([Ok(()), Err("injected binding loss after rebind".into())]),
             );
         }
 
@@ -22663,8 +22997,9 @@ mod tests {
         );
         let message = error.to_string();
         assert!(
-            message
-                .contains("OS display topology changed while validating the refreshed IDD generation"),
+            message.contains(
+                "OS display topology changed while validating the refreshed IDD generation"
+            ),
             "{message}"
         );
         {
@@ -22795,9 +23130,14 @@ mod tests {
                     },
                 ))
                 .unwrap_or_else(|err| {
-                    panic!("ResizeMonitor({target}) must be a harmless command-level failure: {err:?}")
+                    panic!(
+                        "ResizeMonitor({target}) must be a harmless command-level failure: {err:?}"
+                    )
                 });
-            assert!(actions.is_empty(), "ResizeMonitor({target}) has no side effects: {actions:?}");
+            assert!(
+                actions.is_empty(),
+                "ResizeMonitor({target}) has no side effects: {actions:?}"
+            );
         }
         let physical = engine
             .handle_control_message(ControlMessage::VirtualDisplay(
@@ -22810,10 +23150,11 @@ mod tests {
                 },
             ))
             .expect("physical ResizeMonitor keeps existing behavior");
-        assert!(!physical.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-        )));
+        assert!(
+            !physical
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
         assert!(engine.excluded_display_ids.is_empty());
         assert!(engine.owned_virtual_display_ids.is_empty());
         assert!(engine.virtual_display.find_display(0).is_some());
@@ -22867,12 +23208,9 @@ mod tests {
             state.refresh_calls = 0;
             state.reconfigure_calls.clear();
         }
-        engine
-            .lock()
-            .virtual_display
-            .push_forced_idd_outcome(crate::idd_client::IddCommandOutcome::WrittenUnverified(
-                "resize timeout".into(),
-            ));
+        engine.lock().virtual_display.push_forced_idd_outcome(
+            crate::idd_client::IddCommandOutcome::WrittenUnverified("resize timeout".into()),
+        );
         let actions = process_inbound_control_off_lock(
             &engine,
             &capture_handle,
@@ -22913,7 +23251,12 @@ mod tests {
                 .find_display(100)
                 .expect("the unconfirmed output stays in the controller topology");
             assert_eq!(
-                (kept.width, kept.height, kept.refresh_hz, kept.dpi_scale_percent),
+                (
+                    kept.width,
+                    kept.height,
+                    kept.refresh_hz,
+                    kept.dpi_scale_percent
+                ),
                 (1280, 720, 60, 100),
                 "the last confirmed mode must be retained"
             );
@@ -22975,16 +23318,17 @@ mod tests {
         )
         .await
         .expect("a follow-up command must still be processed after an unconfirmed resize");
-        assert!(!follow_up.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-        )));
+        assert!(
+            !follow_up
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
         let follow_topology = follow_up
             .iter()
             .find_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
-                    Some(topology.clone())
-                }
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology.clone()),
                 _ => None,
             })
             .expect("the follow-up command broadcasts its topology");
@@ -23015,14 +23359,11 @@ mod tests {
             assert!(!guard.excluded_display_ids.contains(&100));
             assert!(!guard.excluded_display_ids.contains(&101));
             assert_eq!(
-                guard
-                    .virtual_display
-                    .find_display(100)
-                    .map(|display| (
-                        display.name.as_str(),
-                        display.width,
-                        display.height,
-                    )),
+                guard.virtual_display.find_display(100).map(|display| (
+                    display.name.as_str(),
+                    display.width,
+                    display.height,
+                )),
                 Some((r"\\.\PRISMA_IDD_100_RENUMBERED", 800, 600)),
                 "the successful command must adopt the observed device name and mode for output 100"
             );
@@ -23072,10 +23413,7 @@ mod tests {
         {
             let mut state = refresh_state.lock();
             state.default_topology = DisplayTopology {
-                displays: vec![
-                    hotplug_descriptor(0, 0, 0, 640, 480),
-                    virtual_100.clone(),
-                ],
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100.clone()],
                 privacy_blank_screen: false,
             };
         }
@@ -23099,12 +23437,9 @@ mod tests {
             state.refresh_calls = 0;
             state.reconfigure_calls.clear();
         }
-        engine
-            .lock()
-            .virtual_display
-            .push_forced_idd_outcome(crate::idd_client::IddCommandOutcome::WrittenUnverified(
-                "resize timeout".into(),
-            ));
+        engine.lock().virtual_display.push_forced_idd_outcome(
+            crate::idd_client::IddCommandOutcome::WrittenUnverified("resize timeout".into()),
+        );
         let actions = process_inbound_control_off_lock(
             &engine,
             &capture_handle,
@@ -23120,10 +23455,11 @@ mod tests {
         )
         .await
         .expect("an unconfirmed resize is a harmless command-level failure");
-        assert!(!actions.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-        )));
+        assert!(
+            !actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
         assert!(!actions.iter().any(|action| matches!(
             action,
             SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(_))
@@ -23170,16 +23506,17 @@ mod tests {
         )
         .await
         .expect("a follow-up command must succeed when a marked display is absent from the OS");
-        assert!(!follow_up.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-        )));
+        assert!(
+            !follow_up
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
         let follow_topology = follow_up
             .iter()
             .find_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
-                    Some(topology.clone())
-                }
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology.clone()),
                 _ => None,
             })
             .expect("the follow-up command broadcasts its topology");
@@ -23225,10 +23562,12 @@ mod tests {
         // is rejected strictly because the controller no longer expects it.
         let mut reappeared = follow_topology;
         reappeared.displays.push(virtual_100);
-        assert!(!engine
-            .lock()
-            .virtual_display
-            .idd_output_ids_match_actual(&reappeared));
+        assert!(
+            !engine
+                .lock()
+                .virtual_display
+                .idd_output_ids_match_actual(&reappeared)
+        );
         lifecycle.abort();
     }
     #[cfg(windows)]
@@ -23373,10 +23712,12 @@ mod tests {
             })
             .expect("the failed reconcile validation emits its failure report");
         assert_eq!(report.request_id, 901);
-        assert!(report
-            .entries
-            .iter()
-            .all(|entry| entry.status == prismadesk_proto::DisplayMappingStatus::Failed));
+        assert!(
+            report
+                .entries
+                .iter()
+                .all(|entry| entry.status == prismadesk_proto::DisplayMappingStatus::Failed)
+        );
         {
             let guard = engine.lock();
             assert!(guard.virtual_display.owns_display(100));
@@ -23421,15 +23762,20 @@ mod tests {
         let topology = actions
             .iter()
             .find_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
-                    Some(topology.clone())
-                }
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology.clone()),
                 _ => None,
             })
             .expect("the standalone resize broadcasts its updated topology");
-        assert!(topology.displays.iter().any(|display| display.display_id == 100
-            && display.width == 1024
-            && display.height == 640));
+        assert!(
+            topology
+                .displays
+                .iter()
+                .any(|display| display.display_id == 100
+                    && display.width == 1024
+                    && display.height == 640)
+        );
         {
             let state = refresh_state.lock();
             assert_eq!(
@@ -23442,7 +23788,10 @@ mod tests {
         {
             let mut guard = engine.lock();
             assert!(
-                guard.virtual_display.take_display_mapping_report().is_none(),
+                guard
+                    .virtual_display
+                    .take_display_mapping_report()
+                    .is_none(),
                 "no stale mapping report may remain pending after the standalone resize"
             );
         }
@@ -23507,9 +23856,9 @@ mod tests {
         let topology = actions
             .iter()
             .find_map(|action| match action {
-                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(topology)) => {
-                    Some(topology)
-                }
+                SessionOutboundAction::Control(ControlMessage::DisplayTopologyChanged(
+                    topology,
+                )) => Some(topology),
                 _ => None,
             })
             .expect("topology broadcast");
@@ -23622,9 +23971,7 @@ mod tests {
         for target in [999_u32, 0, 5] {
             let actions = engine
                 .handle_control_message(ControlMessage::VirtualDisplay(
-                    VirtualDisplayCommand::RemoveMonitor {
-                        display_id: target,
-                    },
+                    VirtualDisplayCommand::RemoveMonitor { display_id: target },
                 ))
                 .unwrap_or_else(|err| {
                     panic!("RemoveMonitor({target}) must be idempotent: {err:?}")
@@ -24293,12 +24640,18 @@ mod tests {
         }
         {
             let guard = &engine;
-            assert_eq!(guard.deferred_control.len(), 1 + MAX_DEFERRED_AUTHENTICATE_COMMANDS);
+            assert_eq!(
+                guard.deferred_control.len(),
+                1 + MAX_DEFERRED_AUTHENTICATE_COMMANDS
+            );
             assert_eq!(
                 guard
                     .deferred_control
                     .iter()
-                    .filter(|deferred| matches!(deferred.message, ControlMessage::Authenticate { .. }))
+                    .filter(|deferred| matches!(
+                        deferred.message,
+                        ControlMessage::Authenticate { .. }
+                    ))
                     .count(),
                 MAX_DEFERRED_AUTHENTICATE_COMMANDS
             );
@@ -24317,9 +24670,11 @@ mod tests {
             )),
             "fifth deferred Authenticate must fail closed explicitly: {overflow:?}"
         );
-        assert!(overflow
-            .iter()
-            .any(|action| matches!(action, SessionOutboundAction::CloseSession)));
+        assert!(
+            overflow
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
         assert_eq!(
             engine.deferred_control.len(),
             1 + MAX_DEFERRED_AUTHENTICATE_COMMANDS,
@@ -24355,15 +24710,10 @@ mod tests {
                 for_seamless_sandbox: false,
             })
         };
-        let first = process_inbound_control_off_lock(
-            &engine,
-            &capture_handle,
-            &lifecycle,
-            peer,
-            create(),
-        )
-        .await
-        .expect("first IDD command deferred");
+        let first =
+            process_inbound_control_off_lock(&engine, &capture_handle, &lifecycle, peer, create())
+                .await
+                .expect("first IDD command deferred");
         assert!(first.is_empty());
         // Ordinary order-sensitive traffic occupies the unbounded queue and must not consume
         // the bounded IDD queue budget.
@@ -24415,15 +24765,10 @@ mod tests {
                 "three AudioConfig messages coalesce into one ordinary entry"
             );
         }
-        let overflow = process_inbound_control_off_lock(
-            &engine,
-            &capture_handle,
-            &lifecycle,
-            peer,
-            create(),
-        )
-        .await
-        .expect("overflow still returns actions");
+        let overflow =
+            process_inbound_control_off_lock(&engine, &capture_handle, &lifecycle, peer, create())
+                .await
+                .expect("overflow still returns actions");
         assert!(
             overflow.iter().any(|action| matches!(
                 action,
@@ -24435,10 +24780,11 @@ mod tests {
             )),
             "9th IDD command must fail closed: {overflow:?}"
         );
-        assert!(overflow.iter().any(|action| matches!(
-            action,
-            SessionOutboundAction::CloseSession
-        )));
+        assert!(
+            overflow
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
         {
             let guard = engine.lock();
             assert_eq!(
@@ -24514,10 +24860,7 @@ mod tests {
             .expect("provisional sandbox display");
         assert!(sandbox_display.is_virtual_idd && sandbox_display.is_seamless_sandbox);
         let actual = DisplayTopology {
-            displays: vec![
-                hotplug_descriptor(0, 0, 0, 640, 480),
-                sandbox_display,
-            ],
+            displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), sandbox_display],
             privacy_blank_screen: false,
         };
         {
@@ -24541,8 +24884,7 @@ mod tests {
         .await
         .expect("validation busy finishes without error");
         assert!(
-            started.elapsed()
-                >= IDD_VALIDATION_RETRY_SLEEP * (IDD_VALIDATION_MAX_ATTEMPTS - 1),
+            started.elapsed() >= IDD_VALIDATION_RETRY_SLEEP * (IDD_VALIDATION_MAX_ATTEMPTS - 1),
             "validation must exhaust the bounded busy-capture retries: {:?}",
             started.elapsed()
         );
@@ -24630,7 +24972,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn e06_idd_refresh_failure_keeps_owned_reconcile_output_and_capture_failure_quarantines_track() {
+    async fn e06_idd_refresh_failure_keeps_owned_reconcile_output_and_capture_failure_quarantines_track()
+     {
         let initial = DisplayTopology {
             displays: vec![hotplug_descriptor(0, 0, 0, 640, 480)],
             privacy_blank_screen: false,
@@ -24706,10 +25049,12 @@ mod tests {
             .expect("failed mapping report");
         assert_eq!(report.request_id, 880);
         assert_eq!(report.entries.len(), 2);
-        assert!(report
-            .entries
-            .iter()
-            .all(|entry| entry.status == DisplayMappingStatus::Failed));
+        assert!(
+            report
+                .entries
+                .iter()
+                .all(|entry| entry.status == DisplayMappingStatus::Failed)
+        );
         {
             let guard = engine.lock();
             assert!(guard.owned_virtual_display_ids.contains(&100));
@@ -24917,10 +25262,7 @@ mod tests {
         {
             let mut state = refresh_state.lock();
             state.topology = DisplayTopology {
-                displays: vec![
-                    hotplug_descriptor(0, 0, 0, 640, 480),
-                    virtual_100,
-                ],
+                displays: vec![hotplug_descriptor(0, 0, 0, 640, 480), virtual_100],
                 privacy_blank_screen: false,
             };
             state.complete = true;
@@ -24967,9 +25309,11 @@ mod tests {
             topology_index < auth_reject_index,
             "IDD command must complete before the deferred authenticate: {drain_actions:?}"
         );
-        assert!(drain_actions
-            .iter()
-            .any(|action| matches!(action, SessionOutboundAction::CloseSession)));
+        assert!(
+            drain_actions
+                .iter()
+                .any(|action| matches!(action, SessionOutboundAction::CloseSession))
+        );
         {
             let guard = engine.lock();
             assert_eq!(
@@ -25041,7 +25385,10 @@ mod tests {
                 sim_now = wake;
             }
         }
-        assert!(sleeps <= 2, "expected <= 2 LAN coalesced sleeps, got {sleeps}");
+        assert!(
+            sleeps <= 2,
+            "expected <= 2 LAN coalesced sleeps, got {sleeps}"
+        );
         assert!(sim_now.saturating_duration_since(t0) < Duration::from_millis(6));
 
         let mut wan_pacer = VideoBurstPacer::default();

@@ -43,9 +43,9 @@ use objc2_core_foundation::{
 };
 use objc2_core_graphics::{
     CGDirectDisplayID, CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode,
-    CGDisplayPixelsHigh, CGDisplayPixelsWide, CGEvent, CGEventField, CGEventFlags, CGEventSource,
-    CGEventSourceStateID, CGEventTapLocation, CGEventType, CGKeyCode, CGMainDisplayID,
-    CGMouseButton, CGScrollEventUnit,
+    CGDisplayPixelsHigh, CGDisplayPixelsWide, CGError, CGEvent, CGEventField, CGEventFlags,
+    CGEventSource, CGEventSourceStateID, CGEventTapLocation, CGEventType, CGGetActiveDisplayList,
+    CGKeyCode, CGMainDisplayID, CGMouseButton, CGScrollEventUnit,
 };
 use objc2_core_media::{
     CMFormatDescription, CMSampleBuffer, CMTime,
@@ -268,6 +268,9 @@ struct PreparedMouseEvent {
 struct MacInputInjector {
     /// Display `(id, global_bounds)` table for mapping normalized surface coordinates to points.
     display_bounds: Vec<(u32, CGRect)>,
+    /// When `true`, `point_for` reads live `CGDisplayBounds(id)` so primary/layout swaps align
+    /// immediately before the debounced topology poll completes.
+    use_live_cg_bounds: bool,
     /// Number of input events injected so far.
     injected: u64,
     /// Last pointer position in global points, updated by mouse-move events and used for button
@@ -374,6 +377,7 @@ impl MacInputInjector {
     fn new(display_bounds: Vec<(u32, CGRect)>, last_point: CGPoint) -> Self {
         Self {
             display_bounds,
+            use_live_cg_bounds: false,
             injected: 0,
             last_point,
             modifiers: Modifiers::default(),
@@ -382,6 +386,16 @@ impl MacInputInjector {
             last_click: None,
             pressed_keys: BTreeSet::new(),
         }
+    }
+
+    fn new_live(display_bounds: Vec<(u32, CGRect)>, last_point: CGPoint) -> Self {
+        let mut inj = Self::new(display_bounds, last_point);
+        inj.use_live_cg_bounds = true;
+        inj
+    }
+
+    fn update_display_bounds(&mut self, display_bounds: Vec<(u32, CGRect)>) {
+        self.display_bounds = display_bounds;
     }
 
     fn alloc_event_number(&mut self) -> i64 {
@@ -397,10 +411,20 @@ impl MacInputInjector {
     /// global point within that display's bounds (`[origin, origin + size - 1]`). Returns `None`
     /// when `surface_id` does not match any known display so input is never redirected elsewhere.
     fn point_for(&self, surface_id: u64, norm_x: f32, norm_y: f32) -> Option<CGPoint> {
-        let (_, bounds) = self
+        let (id, cached_bounds) = self
             .display_bounds
             .iter()
             .find(|(id, _)| u64::from(*id) == surface_id)?;
+        let bounds = if self.use_live_cg_bounds {
+            let live = CGDisplayBounds(*id);
+            if live.size.width >= 1.0 && live.size.height >= 1.0 {
+                live
+            } else {
+                *cached_bounds
+            }
+        } else {
+            *cached_bounds
+        };
         let nx = f64::from(norm_x.clamp(0.0, 1.0));
         let ny = f64::from(norm_y.clamp(0.0, 1.0));
         let span_x = (bounds.size.width - 1.0).max(0.0);
@@ -1295,6 +1319,143 @@ fn shareable_content() -> Result<Retained<SCShareableContent>, String> {
         .map_err(|_| "获取屏幕内容超时".to_string())?
 }
 
+/// Queries one CoreGraphics display's logical bounds, even-rounded backing pixels, refresh rate,
+/// and backing scale percentage.
+fn query_cg_display_geometry(id: CGDirectDisplayID) -> Option<(CGRect, u32, u32, u16, u16)> {
+    let bounds = CGDisplayBounds(id);
+    let (raw_w, raw_h, refresh_hz) = match CGDisplayCopyDisplayMode(id) {
+        Some(mode) => {
+            let pw = CGDisplayMode::pixel_width(Some(&mode)) as u32;
+            let ph = CGDisplayMode::pixel_height(Some(&mode)) as u32;
+            let hz = CGDisplayMode::refresh_rate(Some(&mode)).round() as u16;
+            (
+                if pw >= 16 {
+                    pw
+                } else {
+                    CGDisplayPixelsWide(id) as u32
+                },
+                if ph >= 16 {
+                    ph
+                } else {
+                    CGDisplayPixelsHigh(id) as u32
+                },
+                if hz >= 30 { hz } else { 60 },
+            )
+        }
+        None => (
+            CGDisplayPixelsWide(id) as u32,
+            CGDisplayPixelsHigh(id) as u32,
+            60,
+        ),
+    };
+    // HEVC / H.264 4:2:0 needs even dimensions.
+    let width = raw_w & !1;
+    let height = raw_h & !1;
+    if width < 16 || height < 16 {
+        return None;
+    }
+    let scale_percent = ((width as f64 / bounds.size.width.max(1.0)) * 100.0)
+        .round()
+        .clamp(50.0, 400.0) as u16;
+    Some((bounds, width, height, refresh_hz, scale_percent))
+}
+
+/// Builds a unified non-overlapping pixel-coordinate `DisplayTopology` from CoreGraphics
+/// display entries so initial `MacBackend::topology()` and polled snapshots agree identically.
+fn build_macos_topology(
+    entries: &[(CGDirectDisplayID, CGRect, u32, u32, u16, u16)],
+    main: CGDirectDisplayID,
+) -> DisplayTopology {
+    let bounds_list: Vec<crate::local_displays::LocalDisplayBounds> = entries
+        .iter()
+        .enumerate()
+        .map(|(os_monitor_index, &(id, bounds, width, height, _, _))| {
+            crate::local_displays::LocalDisplayBounds {
+                display_id: id,
+                origin_x: bounds.origin.x,
+                origin_y: bounds.origin.y,
+                logical_width: bounds.size.width.max(1.0),
+                logical_height: bounds.size.height.max(1.0),
+                pixel_width: width,
+                pixel_height: height,
+                is_primary: id == main,
+                os_monitor_index,
+            }
+        })
+        .collect();
+    let pixel_positions = crate::local_displays::compute_pixel_desktop_positions(&bounds_list);
+    DisplayTopology {
+        displays: entries
+            .iter()
+            .zip(pixel_positions)
+            .map(
+                |(&(id, _, width, height, refresh_hz, scale_percent), (desktop_x, desktop_y))| {
+                    DisplayDescriptor {
+                        display_id: id,
+                        name: format!("显示器 {id}"),
+                        gpu_adapter_name: "Apple VideoToolbox".into(),
+                        is_primary: id == main,
+                        is_virtual_idd: false,
+                        is_seamless_sandbox: false,
+                        desktop_x,
+                        desktop_y,
+                        width,
+                        height,
+                        refresh_hz,
+                        dpi_scale_percent: scale_percent,
+                        hdr_enabled: false,
+                    }
+                },
+            )
+            .collect(),
+        privacy_blank_screen: false,
+    }
+}
+
+/// Lightweight CoreGraphics-only topology read used by 500 ms hotplug/primary-swap polling without
+/// invoking blocking `SCShareableContent`.
+fn query_macos_cg_displays() -> Result<(DisplayTopology, Vec<(u32, CGRect)>), String> {
+    let mut display_count = 0_u32;
+    // SAFETY: null list with count 0 requests the active display count from CoreGraphics.
+    let status = unsafe { CGGetActiveDisplayList(0, ptr::null_mut(), &mut display_count) };
+    if status != CGError::Success {
+        return Err(format!(
+            "CGGetActiveDisplayList count failed with error {}",
+            status.0
+        ));
+    }
+    if display_count == 0 {
+        return Err("没有可捕获的显示器".into());
+    }
+    let mut display_ids = vec![0_u32; display_count as usize];
+    let mut returned = 0_u32;
+    // SAFETY: `display_ids` has capacity for `display_count` elements.
+    let status =
+        unsafe { CGGetActiveDisplayList(display_count, display_ids.as_mut_ptr(), &mut returned) };
+    if status != CGError::Success {
+        return Err(format!(
+            "CGGetActiveDisplayList fetch failed with error {}",
+            status.0
+        ));
+    }
+    display_ids.truncate((returned as usize).min(display_ids.len()));
+    let main = CGMainDisplayID();
+    let mut entries = Vec::with_capacity(display_ids.len());
+    let mut bounds_out = Vec::with_capacity(display_ids.len());
+    for id in display_ids {
+        if let Some((bounds, width, height, refresh_hz, scale_percent)) =
+            query_cg_display_geometry(id)
+        {
+            entries.push((id, bounds, width, height, refresh_hz, scale_percent));
+            bounds_out.push((id, bounds));
+        }
+    }
+    if entries.is_empty() {
+        return Err("没有可捕获的显示器".into());
+    }
+    Ok((build_macos_topology(&entries, main), bounds_out))
+}
+
 impl MacBackend {
     /// Returns the recorded quality report for `display_id`, if its track is active.
     ///
@@ -1328,41 +1489,11 @@ impl MacBackend {
             let sc_display = sc_displays.objectAtIndex(index);
             // SAFETY: `sc_display` is an element of the live `sc_displays` array.
             let id = unsafe { sc_display.displayID() };
-            let bounds = CGDisplayBounds(id);
-            let (raw_w, raw_h, refresh_hz) = match CGDisplayCopyDisplayMode(id) {
-                Some(mode) => {
-                    let pw = CGDisplayMode::pixel_width(Some(&mode)) as u32;
-                    let ph = CGDisplayMode::pixel_height(Some(&mode)) as u32;
-                    let hz = CGDisplayMode::refresh_rate(Some(&mode)).round() as u16;
-                    (
-                        if pw >= 16 {
-                            pw
-                        } else {
-                            CGDisplayPixelsWide(id) as u32
-                        },
-                        if ph >= 16 {
-                            ph
-                        } else {
-                            CGDisplayPixelsHigh(id) as u32
-                        },
-                        if hz >= 30 { hz } else { 60 },
-                    )
-                }
-                None => (
-                    CGDisplayPixelsWide(id) as u32,
-                    CGDisplayPixelsHigh(id) as u32,
-                    60,
-                ),
-            };
-            // HEVC / H.264 4:2:0 needs even dimensions.
-            let width = raw_w & !1;
-            let height = raw_h & !1;
-            if width < 16 || height < 16 {
+            let Some((bounds, width, height, refresh_hz, scale_percent)) =
+                query_cg_display_geometry(id)
+            else {
                 continue;
-            }
-            let scale_percent = ((width as f64 / bounds.size.width.max(1.0)) * 100.0)
-                .round()
-                .clamp(50.0, 400.0) as u16;
+            };
             displays.push(DisplayInfo {
                 id,
                 bounds,
@@ -1377,27 +1508,20 @@ impl MacBackend {
             return Err("没有可捕获的显示器".into());
         }
 
-        let topology = DisplayTopology {
-            displays: displays
-                .iter()
-                .map(|d| DisplayDescriptor {
-                    display_id: d.id,
-                    name: format!("显示器 {}", d.id),
-                    gpu_adapter_name: "Apple VideoToolbox".into(),
-                    is_primary: d.id == main,
-                    is_virtual_idd: false,
-                    is_seamless_sandbox: false,
-                    desktop_x: d.bounds.origin.x.round() as i32,
-                    desktop_y: d.bounds.origin.y.round() as i32,
-                    width: d.width,
-                    height: d.height,
-                    refresh_hz: d.refresh_hz,
-                    dpi_scale_percent: d.scale_percent,
-                    hdr_enabled: false,
-                })
-                .collect(),
-            privacy_blank_screen: false,
-        };
+        let entries: Vec<_> = displays
+            .iter()
+            .map(|d| {
+                (
+                    d.id,
+                    d.bounds,
+                    d.width,
+                    d.height,
+                    d.refresh_hz,
+                    d.scale_percent,
+                )
+            })
+            .collect();
+        let topology = build_macos_topology(&entries, main);
         let last_point = displays
             .iter()
             .find(|d| d.id == main)
@@ -1406,7 +1530,7 @@ impl MacBackend {
             .unwrap_or(CGPoint::ZERO);
         let display_bounds: Vec<(u32, CGRect)> =
             displays.iter().map(|d| (d.id, d.bounds)).collect();
-        let input = Arc::new(StdMutex::new(MacInputInjector::new(
+        let input = Arc::new(StdMutex::new(MacInputInjector::new_live(
             display_bounds,
             last_point,
         )));
@@ -1431,6 +1555,60 @@ impl HostBackend for MacBackend {
 
     fn topology(&self) -> DisplayTopology {
         self.topology.clone()
+    }
+
+    fn enumerate_physical_topology(&mut self) -> Result<DisplayTopology, String> {
+        query_macos_cg_displays().map(|(topo, _)| topo)
+    }
+
+    fn apply_physical_topology(&mut self, topology: DisplayTopology) {
+        let live_ids: BTreeSet<u32> = topology.displays.iter().map(|d| d.display_id).collect();
+        self.displays.retain(|d| live_ids.contains(&d.id));
+        for info in &mut self.displays {
+            if let Some((bounds, width, height, refresh_hz, scale_percent)) =
+                query_cg_display_geometry(info.id)
+            {
+                info.bounds = bounds;
+                info.width = width;
+                info.height = height;
+                info.refresh_hz = refresh_hz;
+                info.scale_percent = scale_percent;
+            }
+        }
+        let has_new_display = live_ids
+            .iter()
+            .any(|id| !self.displays.iter().any(|d| d.id == *id));
+        if has_new_display && let Ok(content) = shareable_content() {
+            // SAFETY: `content` is a retained `SCShareableContent`.
+            let sc_displays = unsafe { content.displays() };
+            for index in 0..sc_displays.count() {
+                let sc_display = sc_displays.objectAtIndex(index);
+                // SAFETY: `sc_display` is owned by `sc_displays`.
+                let id = unsafe { sc_display.displayID() };
+                if !live_ids.contains(&id) || self.displays.iter().any(|d| d.id == id) {
+                    continue;
+                }
+                if let Some((bounds, width, height, refresh_hz, scale_percent)) =
+                    query_cg_display_geometry(id)
+                {
+                    self.displays.push(DisplayInfo {
+                        id,
+                        bounds,
+                        width,
+                        height,
+                        refresh_hz,
+                        scale_percent,
+                        sc_display,
+                    });
+                }
+            }
+        }
+        let updated_bounds: Vec<(u32, CGRect)> =
+            self.displays.iter().map(|d| (d.id, d.bounds)).collect();
+        if let Ok(mut guard) = self.input.lock() {
+            guard.update_display_bounds(updated_bounds);
+        }
+        self.topology = topology;
     }
 
     fn configure_track(
@@ -2084,5 +2262,44 @@ mod tests {
         assert_eq!(released[1].button_number, 4);
         assert_eq!(released[1].event_number, fwd_down.event_number);
         assert!(inj.prepare_release_all_mouse_buttons().is_empty());
+    }
+
+    #[test]
+    fn mac_input_tracks_new_global_coordinates_after_primary_swap() {
+        use objc2_core_foundation::CGSize;
+
+        let mut inj = MacInputInjector::new(
+            vec![
+                (
+                    1,
+                    CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(1920.0, 1080.0)),
+                ),
+                (
+                    2,
+                    CGRect::new(CGPoint::new(1920.0, 0.0), CGSize::new(2560.0, 1440.0)),
+                ),
+            ],
+            CGPoint::new(0.0, 0.0),
+        );
+        let mv1 = inj.prepare_move_abs(1, 0.0, 0.0).unwrap();
+        let mv2 = inj.prepare_move_abs(2, 0.0, 0.0).unwrap();
+        assert_eq!((mv1.point.x, mv1.point.y), (0.0, 0.0));
+        assert_eq!((mv2.point.x, mv2.point.y), (1920.0, 0.0));
+
+        // User swaps primary to display 2: display 1 moves left to (-1920, 0).
+        inj.update_display_bounds(vec![
+            (
+                1,
+                CGRect::new(CGPoint::new(-1920.0, 0.0), CGSize::new(1920.0, 1080.0)),
+            ),
+            (
+                2,
+                CGRect::new(CGPoint::new(0.0, 0.0), CGSize::new(2560.0, 1440.0)),
+            ),
+        ]);
+        let mv1_after = inj.prepare_move_abs(1, 0.0, 0.0).unwrap();
+        let mv2_after = inj.prepare_move_abs(2, 0.0, 0.0).unwrap();
+        assert_eq!((mv1_after.point.x, mv1_after.point.y), (-1920.0, 0.0));
+        assert_eq!((mv2_after.point.x, mv2_after.point.y), (0.0, 0.0));
     }
 }

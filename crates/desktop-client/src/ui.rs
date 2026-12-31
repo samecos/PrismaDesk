@@ -1062,6 +1062,8 @@ impl Viewer {
         self.satellite_pointers.clear();
         self.satellite_focus_seen.clear();
         self.root_projected_display = None;
+        #[cfg(not(windows))]
+        self.satellites.set_excluded_monitor_device_id(None);
         self.satellite_pin_bars.clear();
         self.satellite_pin_bar_rects.clear();
         self.satellite_image_rects.clear();
@@ -5441,9 +5443,9 @@ impl DesktopApp {
         viewer.track_rects.clear();
         for tile in &placements {
             let current_binding = current_track_binding(viewer, tile.track_id);
-            let tile_arrived = current_binding.as_ref().is_some_and(|current| {
-                viewer.track_bindings.get(&tile.track_id) == Some(current)
-            });
+            let tile_arrived = current_binding
+                .as_ref()
+                .is_some_and(|current| viewer.track_bindings.get(&tile.track_id) == Some(current));
             if tile_arrived {
                 viewer
                     .track_rects
@@ -5600,7 +5602,8 @@ impl DesktopApp {
 
                 let painted_tile = if tile_arrived {
                     #[cfg(target_os = "macos")]
-                    if let Some((gpu_frame, tex_opts)) = viewer.track_gpu_frames.get(&tile.track_id) {
+                    if let Some((gpu_frame, tex_opts)) = viewer.track_gpu_frames.get(&tile.track_id)
+                    {
                         paint_macos_gpu_frame(
                             &painter,
                             tile.image_rect,
@@ -5797,10 +5800,9 @@ impl DesktopApp {
             {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::None);
             }
-            viewer
-                .remote
-                .cursor
-                .set_hardware_cursor_active(hw_cursor_active_on_main && !need_software_cursor_repaint);
+            viewer.remote.cursor.set_hardware_cursor_active(
+                hw_cursor_active_on_main && !need_software_cursor_repaint,
+            );
         }
         need_software_cursor_repaint
     }
@@ -8750,6 +8752,161 @@ fn commit_satellite_sync_cache(
     }
 }
 
+/// Matches remote displays to local monitors by normalized 2D bounding-box centers (breaking ties
+/// by matching `is_primary`) when no `DisplayMappingReport` is available.
+///
+/// Prevents `(desktop_y, desktop_x)` vs `(left, top)` axis inversions on bottom-aligned or
+/// T-shaped multi-monitor topologies without altering report-backed placement.
+fn order_displays_for_satellites(
+    displays: &[DisplayDescriptor],
+    local_monitors: &[LocalMonitorRect],
+    mapping_report: Option<&DisplayMappingReport>,
+) -> Vec<DisplayDescriptor> {
+    if mapping_report.is_some() || displays.len() <= 1 || local_monitors.is_empty() {
+        return displays.to_vec();
+    }
+    let remote_centers: Vec<(f64, f64, bool)> = {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for d in displays {
+            let x0 = f64::from(d.desktop_x);
+            let y0 = f64::from(d.desktop_y);
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x0 + f64::from(d.width.max(1)));
+            max_y = max_y.max(y0 + f64::from(d.height.max(1)));
+        }
+        let span_x = (max_x - min_x).max(1.0);
+        let span_y = (max_y - min_y).max(1.0);
+        displays
+            .iter()
+            .map(|d| {
+                let cx = f64::from(d.desktop_x) + f64::from(d.width.max(1)) * 0.5;
+                let cy = f64::from(d.desktop_y) + f64::from(d.height.max(1)) * 0.5;
+                ((cx - min_x) / span_x, (cy - min_y) / span_y, d.is_primary)
+            })
+            .collect()
+    };
+    let local_centers: Vec<(f64, f64, bool)> = {
+        let mut min_x = f64::INFINITY;
+        let mut min_y = f64::INFINITY;
+        let mut max_x = f64::NEG_INFINITY;
+        let mut max_y = f64::NEG_INFINITY;
+        for m in local_monitors {
+            let x0 = f64::from(m.left);
+            let y0 = f64::from(m.top);
+            min_x = min_x.min(x0);
+            min_y = min_y.min(y0);
+            max_x = max_x.max(x0 + f64::from(m.width().max(1)));
+            max_y = max_y.max(y0 + f64::from(m.height().max(1)));
+        }
+        let span_x = (max_x - min_x).max(1.0);
+        let span_y = (max_y - min_y).max(1.0);
+        local_monitors
+            .iter()
+            .map(|m| {
+                let cx = f64::from(m.left) + f64::from(m.width().max(1)) * 0.5;
+                let cy = f64::from(m.top) + f64::from(m.height().max(1)) * 0.5;
+                ((cx - min_x) / span_x, (cy - min_y) / span_y, m.is_primary)
+            })
+            .collect()
+    };
+
+    let pair_cost = |r_idx: usize, l_idx: usize| -> f64 {
+        let (rx, ry, r_prim) = remote_centers[r_idx];
+        let (lx, ly, l_prim) = local_centers[l_idx];
+        let dx = rx - lx;
+        let dy = ry - ly;
+        let primary_penalty = if r_prim == l_prim { 0.0 } else { 1e-4 };
+        dx * dx + dy * dy + primary_penalty
+    };
+
+    let pair_count = displays.len().min(local_monitors.len());
+    let mut best_for_local: Vec<Option<usize>> = vec![None; pair_count];
+    if displays.len() <= 6 && local_monitors.len() <= 6 {
+        fn search(
+            l_idx: usize,
+            pair_count: usize,
+            remote_count: usize,
+            used: &mut [bool],
+            current: &mut [Option<usize>],
+            cost_so_far: f64,
+            best_cost: &mut f64,
+            best_assign: &mut Vec<Option<usize>>,
+            pair_cost: &impl Fn(usize, usize) -> f64,
+        ) {
+            if cost_so_far >= *best_cost {
+                return;
+            }
+            if l_idx == pair_count {
+                *best_cost = cost_so_far;
+                best_assign.clone_from_slice(current);
+                return;
+            }
+            for r_idx in 0..remote_count {
+                if used[r_idx] {
+                    continue;
+                }
+                used[r_idx] = true;
+                current[l_idx] = Some(r_idx);
+                search(
+                    l_idx + 1,
+                    pair_count,
+                    remote_count,
+                    used,
+                    current,
+                    cost_so_far + pair_cost(r_idx, l_idx),
+                    best_cost,
+                    best_assign,
+                    pair_cost,
+                );
+                used[r_idx] = false;
+            }
+        }
+        let mut used = vec![false; displays.len()];
+        let mut current = vec![None; pair_count];
+        let mut best_cost = f64::INFINITY;
+        search(
+            0,
+            pair_count,
+            displays.len(),
+            &mut used,
+            &mut current,
+            0.0,
+            &mut best_cost,
+            &mut best_for_local,
+            &pair_cost,
+        );
+    } else {
+        let mut used = vec![false; displays.len()];
+        for (l_idx, slot) in best_for_local.iter_mut().enumerate() {
+            if let Some((r_idx, _)) = (0..displays.len())
+                .filter(|&r| !used[r])
+                .map(|r| (r, pair_cost(r, l_idx)))
+                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+            {
+                used[r_idx] = true;
+                *slot = Some(r_idx);
+            }
+        }
+    }
+
+    let mut used = vec![false; displays.len()];
+    let mut ordered = Vec::with_capacity(displays.len());
+    for r_idx in best_for_local.into_iter().flatten() {
+        used[r_idx] = true;
+        ordered.push(displays[r_idx].clone());
+    }
+    for (r_idx, display) in displays.iter().enumerate() {
+        if !used[r_idx] {
+            ordered.push(display.clone());
+        }
+    }
+    ordered
+}
+
 /// Synchronizes open satellite windows using an explicit ordered usable display set when given.
 ///
 /// The frame loop passes its retained `AllScreensWall` usable ids so a local monitor change that
@@ -8769,6 +8926,12 @@ fn sync_satellite_windows_with_preferred(
         .unwrap_or_else(|| viewer.remote.preferred_display_ids(&topo));
     let displays = display_switch::ordered_preferred_displays(&topo, &preferred_ids);
     let mapping_report = viewer.remote.satellite_mapping_report();
+    let local_monitors_for_order = SatelliteWindowManager::enumerate_local_monitors();
+    let displays = order_displays_for_satellites(
+        &displays,
+        &local_monitors_for_order,
+        mapping_report.as_ref(),
+    );
     let track_displays = subscribed_track_displays(viewer);
     prune_manually_closed_displays(
         &mut viewer.satellite_closed_displays,
@@ -8789,16 +8952,28 @@ fn sync_satellite_windows_with_preferred(
         &viewer.satellite_closed_displays,
     );
     let subscribed_count = displays.len();
+    let prev_root_display_id = viewer.root_projected_display.map(|(did, _)| did);
     #[cfg(not(windows))]
     let displays = {
-        let local_monitors = SatelliteWindowManager::enumerate_local_monitors();
-        let proj = plan_viewport_projection(&displays, &local_monitors, mapping_report.as_ref());
+        let proj = plan_viewport_projection(
+            &displays,
+            &local_monitors_for_order,
+            mapping_report.as_ref(),
+        );
         viewer.root_projected_display = proj.root;
+        viewer
+            .satellites
+            .set_excluded_monitor_device_id(proj.root.map(|(_, m)| m.device_id));
         proj.secondary_displays
     };
     #[cfg(windows)]
     {
         viewer.root_projected_display = None;
+    }
+    if let Some((root_did, _)) = viewer.root_projected_display
+        && prev_root_display_id != Some(root_did)
+    {
+        viewer.surface_id = u64::from(root_did);
     }
     let secondary_ids: BTreeSet<u32> = displays.iter().map(|d| d.display_id).collect();
     let sync_track_bindings: Vec<(u16, u32, u64)> = if cfg!(not(windows)) {
@@ -8864,6 +9039,21 @@ fn sync_satellite_windows_with_preferred(
             .iter()
             .any(|(_, target_id)| target_id == display_id)
     });
+    let active_secondary_ids: BTreeSet<u32> =
+        viewer.satellites.active_display_ids().into_iter().collect();
+    let mut valid_surface_ids = active_secondary_ids.clone();
+    if let Some((root_did, _)) = viewer.root_projected_display {
+        valid_surface_ids.insert(root_did);
+    }
+    viewer
+        .global_surface_rects
+        .retain(|did, _| valid_surface_ids.contains(did));
+    viewer
+        .satellite_viewport_origins
+        .retain(|did, _| active_secondary_ids.contains(did));
+    viewer
+        .satellite_image_rects
+        .retain(|_, (did, _, _)| active_secondary_ids.contains(did));
     match &report.result {
         Ok(()) => viewer.satellite_sync_backoff.record_success(),
         Err(_) => viewer
@@ -16442,6 +16632,68 @@ mod tests {
     }
 
     #[test]
+    fn order_displays_for_satellites_aligns_t_shape_and_bottom_aligned_without_report() {
+        let desc = |id: u32, x: i32, y: i32, w: u32, h: u32, primary: bool| DisplayDescriptor {
+            display_id: id,
+            name: format!("D{id}"),
+            gpu_adapter_name: "gpu".into(),
+            is_primary: primary,
+            is_virtual_idd: false,
+            is_seamless_sandbox: false,
+            desktop_x: x,
+            desktop_y: y,
+            width: w,
+            height: h,
+            refresh_hz: 60,
+            dpi_scale_percent: 100,
+            hdr_enabled: false,
+        };
+        let mon = |id: u64, x: i32, y: i32, w: u32, h: u32, primary: bool| LocalMonitorRect {
+            device_id: id,
+            left: x,
+            top: y,
+            right: x + w as i32,
+            bottom: y + h as i32,
+            work_left: x,
+            work_top: y,
+            work_right: x + w as i32,
+            work_bottom: y + h as i32,
+            is_primary: primary,
+            os_monitor_index: Some(id as usize),
+        };
+
+        // T-shape: upper-left 4K, upper-right 4K, bottom-center laptop (primary).
+        let remote_t = vec![
+            desc(10, -2432, -2160, 3840, 2160, false),
+            desc(20, 1408, -2160, 3840, 2160, false),
+            desc(30, 0, 0, 3024, 1964, true),
+        ];
+        // Local monitors sorted by (left, top).
+        let local_t = vec![
+            mon(1, -2432, -2160, 3840, 2160, false),
+            mon(2, 0, 0, 3024, 1964, true),
+            mon(3, 1408, -2160, 3840, 2160, false),
+        ];
+        let ordered_t = order_displays_for_satellites(&remote_t, &local_t, None);
+        let ids_t: Vec<u32> = ordered_t.iter().map(|d| d.display_id).collect();
+        assert_eq!(ids_t, vec![10, 30, 20]);
+
+        // Bottom-aligned pair where right screen is taller (so its top y is negative, causing
+        // `(desktop_y, desktop_x)` to sort right before left if not 2D-matched).
+        let remote_pair = vec![
+            desc(200, 1920, -360, 2560, 1440, false),
+            desc(100, 0, 0, 1920, 1080, true),
+        ];
+        let local_pair = vec![
+            mon(1, 0, 0, 1920, 1080, true),
+            mon(2, 1920, -360, 2560, 1440, false),
+        ];
+        let ordered_pair = order_displays_for_satellites(&remote_pair, &local_pair, None);
+        let ids_pair: Vec<u32> = ordered_pair.iter().map(|d| d.display_id).collect();
+        assert_eq!(ids_pair, vec![100, 200]);
+    }
+
+    #[test]
     fn projection_fullscreen_sequencer_staggers_and_respects_timeout() {
         let t0 = Instant::now();
         let mut seq = ProjectionFullscreenSequencer::default();
@@ -16806,7 +17058,8 @@ mod tests {
                 modifiers: egui::Modifiers::NONE,
             },
         ];
-        let local_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(3840.0, 2160.0));
+        let local_rect =
+            egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(3840.0, 2160.0));
         let translated = translate_satellite_viewport_events(
             &events,
             local_rect,
@@ -16819,7 +17072,10 @@ mod tests {
         assert_eq!(translated.len(), 3);
         assert!(matches!(
             translated[0],
-            InputEvent::MouseMoveAbsolute { surface_id: 111, .. }
+            InputEvent::MouseMoveAbsolute {
+                surface_id: 111,
+                ..
+            }
         ));
         assert!(matches!(
             translated[2],

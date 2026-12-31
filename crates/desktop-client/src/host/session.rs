@@ -672,8 +672,8 @@ fn allocate_bitrate_weighted(
     if total_kbps == 0 || display_sizes.is_empty() {
         return BTreeMap::new();
     }
-    let has_focus = focused_display
-        .is_some_and(|did| display_sizes.iter().any(|&(id, _, _)| id == did));
+    let has_focus =
+        focused_display.is_some_and(|did| display_sizes.iter().any(|&(id, _, _)| id == did));
     let has_active = display_sizes
         .iter()
         .any(|&(id, _, _)| active_displays.contains(&id));
@@ -1361,8 +1361,7 @@ impl MediaGate {
             return None;
         }
         let revoked = Self::revoke_failure_locked(&mut state, &failure);
-        let announced =
-            announce_removal && state.announced_removals.insert(failure.track_id);
+        let announced = announce_removal && state.announced_removals.insert(failure.track_id);
         state.quarantined_tracks.push(failure.clone());
         drop(state);
         if revoked && let Some(queue) = self.video_queue.lock().as_ref() {
@@ -2471,12 +2470,9 @@ async fn run_inner(
         tokio::time::sleep(Duration::from_millis(220)).await;
     }
     if preempted.load(Ordering::Acquire) {
-        let delivered = deliver_pre_egress_rejection(
-            transport,
-            source,
-            SUPERSEDED_SESSION_REASON.to_string(),
-        )
-        .await;
+        let delivered =
+            deliver_pre_egress_rejection(transport, source, SUPERSEDED_SESSION_REASON.to_string())
+                .await;
         return Err(delivered);
     }
 
@@ -2607,12 +2603,9 @@ async fn run_inner(
             let _ = media_thread.join();
         })
         .await;
-        let delivered = deliver_pre_egress_rejection(
-            transport,
-            source,
-            SUPERSEDED_SESSION_REASON.to_string(),
-        )
-        .await;
+        let delivered =
+            deliver_pre_egress_rejection(transport, source, SUPERSEDED_SESSION_REASON.to_string())
+                .await;
         return Err(delivered);
     }
     info!(session_id = params.session_id, backend = %info.name, displays = info.topology.displays.len(), "host backend ready");
@@ -2720,9 +2713,8 @@ async fn run_inner(
 
     // Replay the already-verified `Authenticate` and any events buffered while the backend (and
     // optional RDP->console handoff) was starting.
-    let mut initial_replay = std::collections::VecDeque::with_capacity(
-        1 + buffered_post_auth_events.len(),
-    );
+    let mut initial_replay =
+        std::collections::VecDeque::with_capacity(1 + buffered_post_auth_events.len());
     initial_replay.push_back(verified_auth_event);
     initial_replay.extend(buffered_post_auth_events);
 
@@ -2731,14 +2723,12 @@ async fn run_inner(
         let now = Instant::now();
         state.auth_peer = auth_peer_source_from_path(transport.active_path());
         state.path_uses_tunnel_mtu = path_uses_tunnel_mtu(transport.active_path());
-        state
-            .media
-            .set_stream_pacing(
-                state
-                    .stream_control
-                    .map_or(0, |sc| sc.max_total_bitrate_kbps),
-                state.path_uses_tunnel_mtu,
-            );
+        state.media.set_stream_pacing(
+            state
+                .stream_control
+                .map_or(0, |sc| sc.max_total_bitrate_kbps),
+            state.path_uses_tunnel_mtu,
+        );
         match handle_event_with_fast_input(
             params,
             &settings,
@@ -2773,172 +2763,172 @@ async fn run_inner(
         Err(failure)
     } else {
         loop {
-        if preempted.load(Ordering::Acquire) {
-            let _ = ctl_tx.send(ControlMessage::AuthResult {
-                accepted: false,
-                reason: SUPERSEDED_SESSION_REASON.to_string(),
-                host_gpu_name: String::new(),
-                topology: None,
-            });
-            break Err(SessionFailure::rejected(SUPERSEDED_SESSION_REASON));
-        }
-        let silence_left = PEER_SILENCE_TIMEOUT.saturating_sub(last_inbound.elapsed());
-        let recv = recv_from_source(transport, source);
+            if preempted.load(Ordering::Acquire) {
+                let _ = ctl_tx.send(ControlMessage::AuthResult {
+                    accepted: false,
+                    reason: SUPERSEDED_SESSION_REASON.to_string(),
+                    host_gpu_name: String::new(),
+                    topology: None,
+                });
+                break Err(SessionFailure::rejected(SUPERSEDED_SESSION_REASON));
+            }
+            let silence_left = PEER_SILENCE_TIMEOUT.saturating_sub(last_inbound.elapsed());
+            let recv = recv_from_source(transport, source);
 
-        tokio::select! {
-            // Egress failing ends the host session locally; the peer learns through connection
-            // loss or its idle timeout and keeps its last frame until then.
-            egress_result = &mut egress => {
-                egress_completed = true;
-                break Err(SessionFailure::failed(match egress_result {
-                    Ok(Err(reason)) => reason,
-                    Ok(Ok(())) => "egress task stopped unexpectedly".to_string(),
-                    Err(error) => format!("egress task failed: {error}"),
-                }));
-            }
-            _ = check.tick() => {
-                if !state.authenticated && started.elapsed() > AUTH_TIMEOUT {
-                    break Err(SessionFailure::failed("peer never authenticated"));
+            tokio::select! {
+                // Egress failing ends the host session locally; the peer learns through connection
+                // loss or its idle timeout and keeps its last frame until then.
+                egress_result = &mut egress => {
+                    egress_completed = true;
+                    break Err(SessionFailure::failed(match egress_result {
+                        Ok(Err(reason)) => reason,
+                        Ok(Ok(())) => "egress task stopped unexpectedly".to_string(),
+                        Err(error) => format!("egress task failed: {error}"),
+                    }));
                 }
-                if preempted.load(Ordering::Acquire) {
-                    let _ = ctl_tx.send(ControlMessage::AuthResult {
-                        accepted: false,
-                        reason: SUPERSEDED_SESSION_REASON.to_string(),
-                        host_gpu_name: String::new(),
-                        topology: None,
-                    });
-                    break Err(SessionFailure::rejected(SUPERSEDED_SESSION_REASON));
-                }
-                if let Err(failure) = state.absorb_terminal_track_failures(&ctl_tx) {
-                    break Err(failure);
-                }
-                if let Some(reply_rx) = start_requested_physical_topology_poll(
-                    &mut state,
-                    &media_tx,
-                    &mut physical_poll_in_flight,
-                ) {
-                    let poll_tx = physical_poll_tx.clone();
-                    tokio::spawn(async move {
-                        let observation = await_physical_topology_reply(
-                            reply_rx,
-                            PHYSICAL_TOPOLOGY_ENUM_TIMEOUT,
-                        )
-                        .await;
-                        let _ = poll_tx.send(observation);
-                    });
-                }
-                state.forward_privacy_updates(&ctl_tx);
-                if let Err(failure) = sync_tracks_after_capability_timeout(
-                    &mut state,
-                    &settings,
-                    &media_tx,
-                    &ctl_tx,
-                    Instant::now(),
-                )
-                .await
-                {
-                    break Err(failure);
-                }
-                // When no authenticated session owns the displays yet, any authenticated session
-                // with an active path may stream; once an owner is set for this host, only it may.
-                let can_own = is_stream_owner_or_unclaimed(&settings.device_id, params.session_id);
-                let want = state.authenticated
-                    && state.capabilities_ready
-                    && transport.active_path().is_some()
-                    && can_own;
-                if want != state.streaming {
-                    state.streaming = want;
-                    let effective_fps = state
-                        .stream_control
-                        .filter(|sc| sc.target_fps > 0)
-                        .map_or(settings.target_fps, |sc| {
-                            sc.target_fps.min(settings.target_fps.max(15)).max(15)
+                _ = check.tick() => {
+                    if !state.authenticated && started.elapsed() > AUTH_TIMEOUT {
+                        break Err(SessionFailure::failed("peer never authenticated"));
+                    }
+                    if preempted.load(Ordering::Acquire) {
+                        let _ = ctl_tx.send(ControlMessage::AuthResult {
+                            accepted: false,
+                            reason: SUPERSEDED_SESSION_REASON.to_string(),
+                            host_gpu_name: String::new(),
+                            topology: None,
                         });
-                    state.update_streaming(&media_tx, effective_fps);
-                    info!(session_id = params.session_id, streaming = want, "video streaming toggled");
-                }
-            }
-            _ = physical_topology_poll.tick() => {
-                if let Some(reply_rx) = maybe_request_physical_topology_poll(
-                    &mut state,
-                    &media_tx,
-                    &mut physical_poll_in_flight,
-                ) {
-                    let poll_tx = physical_poll_tx.clone();
-                    tokio::spawn(async move {
-                        let observation = await_physical_topology_reply(
-                            reply_rx,
-                            PHYSICAL_TOPOLOGY_ENUM_TIMEOUT,
-                        )
-                        .await;
-                        let _ = poll_tx.send(observation);
-                    });
-                }
-            }
-            observation = physical_poll_rx.recv() => {
-                if let Some(observation) = observation {
-                    physical_poll_in_flight = false;
-                    if let Err(failure) = apply_physical_topology_update(
+                        break Err(SessionFailure::rejected(SUPERSEDED_SESSION_REASON));
+                    }
+                    if let Err(failure) = state.absorb_terminal_track_failures(&ctl_tx) {
+                        break Err(failure);
+                    }
+                    if let Some(reply_rx) = start_requested_physical_topology_poll(
+                        &mut state,
+                        &media_tx,
+                        &mut physical_poll_in_flight,
+                    ) {
+                        let poll_tx = physical_poll_tx.clone();
+                        tokio::spawn(async move {
+                            let observation = await_physical_topology_reply(
+                                reply_rx,
+                                PHYSICAL_TOPOLOGY_ENUM_TIMEOUT,
+                            )
+                            .await;
+                            let _ = poll_tx.send(observation);
+                        });
+                    }
+                    state.forward_privacy_updates(&ctl_tx);
+                    if let Err(failure) = sync_tracks_after_capability_timeout(
                         &mut state,
                         &settings,
                         &media_tx,
                         &ctl_tx,
-                        observation,
+                        Instant::now(),
                     )
                     .await
                     {
                         break Err(failure);
                     }
+                    // When no authenticated session owns the displays yet, any authenticated session
+                    // with an active path may stream; once an owner is set for this host, only it may.
+                    let can_own = is_stream_owner_or_unclaimed(&settings.device_id, params.session_id);
+                    let want = state.authenticated
+                        && state.capabilities_ready
+                        && transport.active_path().is_some()
+                        && can_own;
+                    if want != state.streaming {
+                        state.streaming = want;
+                        let effective_fps = state
+                            .stream_control
+                            .filter(|sc| sc.target_fps > 0)
+                            .map_or(settings.target_fps, |sc| {
+                                sc.target_fps.min(settings.target_fps.max(15)).max(15)
+                            });
+                        state.update_streaming(&media_tx, effective_fps);
+                        info!(session_id = params.session_id, streaming = want, "video streaming toggled");
+                    }
                 }
-            }
-            received = tokio::time::timeout(silence_left, recv) => {
-                let received = match received {
-                    Ok(r) => r,
-                    Err(_) => break Err(SessionFailure::failed("peer silent for 15 s")),
-                };
-                match received {
-                    Recv::Event(ev) => {
-                        let now = Instant::now();
-                        last_inbound = now;
-                        error_streak = 0;
-                        // Refresh the observed source before handling the event; relay paths
-                        // report the shared relay address and therefore fall back to the
-                        // global auth budget only.
-                        state.auth_peer = auth_peer_source_from_path(transport.active_path());
-                        match handle_event_with_fast_input(params, &settings, &info, &mut state, ev, &media_tx, fast_input_tx.as_ref(), &ctl_tx, &retx_tx, now).await {
-                            Ok(()) => {
-                                // Show the banner only after authentication was accepted; rejected
-                                // or unauthenticated connections never reach this state.
-                                if state.authenticated && banner.is_none() {
-                                    let peer = state
-                                        .peer_device_id
-                                        .as_deref()
-                                        .unwrap_or(params.peer_hint.as_str());
-                                    banner = Some(SessionBanner::show(params.session_id, peer));
+                _ = physical_topology_poll.tick() => {
+                    if let Some(reply_rx) = maybe_request_physical_topology_poll(
+                        &mut state,
+                        &media_tx,
+                        &mut physical_poll_in_flight,
+                    ) {
+                        let poll_tx = physical_poll_tx.clone();
+                        tokio::spawn(async move {
+                            let observation = await_physical_topology_reply(
+                                reply_rx,
+                                PHYSICAL_TOPOLOGY_ENUM_TIMEOUT,
+                            )
+                            .await;
+                            let _ = poll_tx.send(observation);
+                        });
+                    }
+                }
+                observation = physical_poll_rx.recv() => {
+                    if let Some(observation) = observation {
+                        physical_poll_in_flight = false;
+                        if let Err(failure) = apply_physical_topology_update(
+                            &mut state,
+                            &settings,
+                            &media_tx,
+                            &ctl_tx,
+                            observation,
+                        )
+                        .await
+                        {
+                            break Err(failure);
+                        }
+                    }
+                }
+                received = tokio::time::timeout(silence_left, recv) => {
+                    let received = match received {
+                        Ok(r) => r,
+                        Err(_) => break Err(SessionFailure::failed("peer silent for 15 s")),
+                    };
+                    match received {
+                        Recv::Event(ev) => {
+                            let now = Instant::now();
+                            last_inbound = now;
+                            error_streak = 0;
+                            // Refresh the observed source before handling the event; relay paths
+                            // report the shared relay address and therefore fall back to the
+                            // global auth budget only.
+                            state.auth_peer = auth_peer_source_from_path(transport.active_path());
+                            match handle_event_with_fast_input(params, &settings, &info, &mut state, ev, &media_tx, fast_input_tx.as_ref(), &ctl_tx, &retx_tx, now).await {
+                                Ok(()) => {
+                                    // Show the banner only after authentication was accepted; rejected
+                                    // or unauthenticated connections never reach this state.
+                                    if state.authenticated && banner.is_none() {
+                                        let peer = state
+                                            .peer_device_id
+                                            .as_deref()
+                                            .unwrap_or(params.peer_hint.as_str());
+                                        banner = Some(SessionBanner::show(params.session_id, peer));
+                                    }
                                 }
+                                Err(failure) => break Err(failure),
                             }
-                            Err(failure) => break Err(failure),
                         }
-                    }
-                    Recv::Idle => {}
-                    Recv::Closed => {
-                        break Err(SessionFailure::failed(
-                            "direct-LAN listener closed the session",
-                        ));
-                    }
-                    Recv::Failed(err) => {
-                        error_streak += 1;
-                        debug!(session_id = params.session_id, "discarding inbound datagram: {err}");
-                        // Briefly back off so repeated malformed datagrams cannot spin the loop.
-                        if error_streak > 200 {
-                            break Err(SessionFailure::failed(format!("transport error: {err}")));
+                        Recv::Idle => {}
+                        Recv::Closed => {
+                            break Err(SessionFailure::failed(
+                                "direct-LAN listener closed the session",
+                            ));
                         }
-                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        Recv::Failed(err) => {
+                            error_streak += 1;
+                            debug!(session_id = params.session_id, "discarding inbound datagram: {err}");
+                            // Briefly back off so repeated malformed datagrams cannot spin the loop.
+                            if error_streak > 200 {
+                                break Err(SessionFailure::failed(format!("transport error: {err}")));
+                            }
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
                     }
                 }
             }
         }
-    }
     };
 
     // Hide this session's banner as soon as the loop exits, before tearing down the media thread.
@@ -4092,9 +4082,7 @@ impl CtlState {
         command_label: &'static str,
     ) -> Result<Result<R, oneshot::error::RecvError>, SessionFailure> {
         #[cfg(test)]
-        let command_timeout = self
-            .media_reply_timeout_override
-            .unwrap_or(command_timeout);
+        let command_timeout = self.media_reply_timeout_override.unwrap_or(command_timeout);
         let reply_deadline = Instant::now() + command_timeout;
         let mut egress_stopped = self.egress_stopped.take();
         loop {
@@ -4290,10 +4278,9 @@ impl CtlState {
                     && committed_epoch != current_epoch_for_filter
                 {
                     self.terminal_failure_applies(failure, &selected)
-                        && self.media.track_profile_is_current(
-                            failure.track_id,
-                            failure.profile_generation,
-                        )
+                        && self
+                            .media
+                            .track_profile_is_current(failure.track_id, failure.profile_generation)
                 } else {
                     false
                 };
@@ -4457,8 +4444,7 @@ impl CtlState {
                     || protected_pending_request)
             {
                 if fresh_summary
-                    && (initial_bounded_confirmation
-                        || self.physical_topology_confirmation_pending)
+                    && (initial_bounded_confirmation || self.physical_topology_confirmation_pending)
                 {
                     // A fresh summary starts a new confirmation request generation and disowns
                     // any poll launched for an older request, even when a physical topology
@@ -4663,12 +4649,49 @@ fn physical_change_display_ids(
         .collect()
 }
 
-/// Builds the next advertised topology by updating only physical outputs from `observed`.
+/// Returns `true` when any virtual display present in both `previous` and `current` changed its
+/// OS-live position, primary flag, mode, refresh rate or DPI scale.
 ///
-/// Virtual IDD outputs are copied verbatim from `current` so a physical hotplug can neither
-/// remove, rebuild nor rewrite them. Privacy blanking and Seamless sandbox markers are carried
-/// over from `current` because OS enumeration cannot report them. Existing physical displays
-/// keep their relative order; newly observed physical outputs are appended in display-id order.
+/// Virtual displays present on only one side (additions/removals) are ignored so polling never
+/// synthesizes virtual-display hotplugs.
+fn shared_virtual_layout_changed(previous: &DisplayTopology, current: &DisplayTopology) -> bool {
+    let prev_virtual: BTreeMap<u32, &DisplayDescriptor> = previous
+        .displays
+        .iter()
+        .filter(|display| display.is_virtual_idd)
+        .map(|display| (display.display_id, display))
+        .collect();
+    current
+        .displays
+        .iter()
+        .filter(|display| display.is_virtual_idd)
+        .any(|curr| {
+            prev_virtual.get(&curr.display_id).is_some_and(|prev| {
+                prev.desktop_x != curr.desktop_x
+                    || prev.desktop_y != curr.desktop_y
+                    || prev.is_primary != curr.is_primary
+                    || prev.width != curr.width
+                    || prev.height != curr.height
+                    || prev.refresh_hz != curr.refresh_hz
+                    || prev.dpi_scale_percent != curr.dpi_scale_percent
+            })
+        })
+}
+
+/// Returns `true` when either physical displays changed or a virtual display present on both
+/// sides moved/changed primary/mode.
+fn display_topology_poll_changed(previous: &DisplayTopology, current: &DisplayTopology) -> bool {
+    physical_display_topology_changed(previous, current)
+        || shared_virtual_layout_changed(previous, current)
+}
+
+/// Builds the next advertised topology by updating physical outputs and OS-live geometry/mode
+/// fields of already-present virtual outputs from `observed`.
+///
+/// Virtual IDD outputs are never added or removed by polling, and a physical output with the
+/// same ID can never overwrite a virtual output. Privacy blanking and Seamless sandbox markers
+/// are carried over from `current`. Existing physical displays keep their relative order; newly
+/// observed physical outputs are appended in display-id order.
 fn merge_physical_topology(
     current: &DisplayTopology,
     observed: &DisplayTopology,
@@ -4677,6 +4700,12 @@ fn merge_physical_topology(
         .displays
         .iter()
         .filter(|display| !display.is_virtual_idd)
+        .map(|display| (display.display_id, display))
+        .collect();
+    let observed_virtual: BTreeMap<u32, &DisplayDescriptor> = observed
+        .displays
+        .iter()
+        .filter(|display| display.is_virtual_idd)
         .map(|display| (display.display_id, display))
         .collect();
     let virtual_ids: BTreeSet<u32> = current
@@ -4689,7 +4718,24 @@ fn merge_physical_topology(
     let mut displays = Vec::with_capacity(current.displays.len().max(observed_physical.len()));
     for existing in &current.displays {
         if existing.is_virtual_idd {
-            displays.push(existing.clone());
+            if let Some(fresh) = observed_virtual.get(&existing.display_id) {
+                let mut merged_virtual = existing.clone();
+                merged_virtual.desktop_x = fresh.desktop_x;
+                merged_virtual.desktop_y = fresh.desktop_y;
+                merged_virtual.is_primary = fresh.is_primary;
+                merged_virtual.width = fresh.width;
+                merged_virtual.height = fresh.height;
+                merged_virtual.refresh_hz = fresh.refresh_hz;
+                merged_virtual.dpi_scale_percent = fresh.dpi_scale_percent;
+                if fresh.name.starts_with(r"\\.\") && !fresh.name.starts_with(r"\\.\PRISMA_") {
+                    merged_virtual.name = fresh.name.clone();
+                }
+                merged_virtual.is_virtual_idd = true;
+                merged_virtual.is_seamless_sandbox = existing.is_seamless_sandbox;
+                displays.push(merged_virtual);
+            } else {
+                displays.push(existing.clone());
+            }
             continue;
         }
         let Some(fresh) = observed_physical.get(&existing.display_id) else {
@@ -4789,9 +4835,7 @@ async fn sleep_until_optional(deadline: Option<Instant>) {
 }
 
 /// Resolves with the egress stop reason once the session's egress task has ended.
-async fn await_egress_stop(
-    egress_stopped: &mut Option<watch::Receiver<Option<String>>>,
-) -> String {
+async fn await_egress_stop(egress_stopped: &mut Option<watch::Receiver<Option<String>>>) -> String {
     match egress_stopped {
         Some(receiver) => {
             let current = receiver.borrow().clone();
@@ -4866,7 +4910,7 @@ async fn apply_physical_topology_update<S: ControlSend + Sync>(
         state.physical_topology_confirmation_pending = false;
     }
     let merged = merge_physical_topology(&state.topology, &observed);
-    if !physical_display_topology_changed(&state.topology, &merged) {
+    if !display_topology_poll_changed(&state.topology, &merged) {
         // Current topology is still authoritative; a transient partial or recovered snapshot
         // clears any unconfirmed candidate without producing a Remove/Add.
         state.physical_topology_candidate = None;
@@ -4875,7 +4919,10 @@ async fn apply_physical_topology_update<S: ControlSend + Sync>(
     let confirmed = state
         .physical_topology_candidate
         .as_ref()
-        .is_some_and(|candidate| !physical_display_topology_changed(candidate, &observed));
+        .is_some_and(|candidate| {
+            let candidate_merged = merge_physical_topology(&state.topology, candidate);
+            !display_topology_poll_changed(&candidate_merged, &merged)
+        });
     if !confirmed {
         state.physical_topology_candidate = Some(observed);
         return Ok(false);
@@ -5083,10 +5130,7 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
             sc.target_fps.min(settings.target_fps.max(15)).max(15)
         });
     let mut effective_caps = state.caps;
-    if state
-        .stream_control
-        .is_some_and(|sc| sc.prefer_yuv420)
-    {
+    if state.stream_control.is_some_and(|sc| sc.prefer_yuv420) {
         effective_caps.supports_hevc_444_hw = false;
         effective_caps.supports_av1_444_hw = false;
         effective_caps.supports_dual_nv12_shader = false;
@@ -5122,10 +5166,10 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
             .iter()
             .find(|(_, d)| **d == display_id)
             .map(|(track, _)| *track);
-        let reusable_track = existing_track
-            .filter(|track_id| !state.media.track_removal_announced(*track_id));
-        if let Some(tombstoned) = existing_track
-            .filter(|track_id| state.media.track_removal_announced(*track_id))
+        let reusable_track =
+            existing_track.filter(|track_id| !state.media.track_removal_announced(*track_id));
+        if let Some(tombstoned) =
+            existing_track.filter(|track_id| state.media.track_removal_announced(*track_id))
         {
             state.tracks.remove(&tombstoned);
             state.media.invalidate_track(tombstoned);
@@ -5705,11 +5749,11 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                         max_bitrate_kbps,
                     );
                     if let Ok(profile) = &result {
-                    track_display_sizes.insert(display_id, (profile.width, profile.height));
-                    track_applied_rates
-                        .insert(display_id, (profile.target_fps, profile.max_bitrate_kbps));
-                }
-                if result.is_ok() {
+                        track_display_sizes.insert(display_id, (profile.width, profile.height));
+                        track_applied_rates
+                            .insert(display_id, (profile.target_fps, profile.max_bitrate_kbps));
+                    }
+                    if result.is_ok() {
                         backend.force_keyframe(display_id);
                     }
                     result
@@ -5725,8 +5769,7 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                     configured_tracks.retain(|_, configured| configured.display_id != display_id);
                     let mut replaced_active = Vec::new();
                     tracks.retain(|active| {
-                        let keep =
-                            active.display_id != display_id || active.track_id == track_id;
+                        let keep = active.display_id != display_id || active.track_id == track_id;
                         if !keep {
                             replaced_active.push(active.track_id);
                         }
@@ -6102,13 +6145,12 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                     }
                     frame_ranges.push(start..fec_inputs.len());
                 }
-                let mut fec_all: Vec<
-                    Result<Vec<EncodedVideoShard>, prismadesk_net::NetError>,
-                > = if fec_inputs.len() >= 2 {
-                    packetize_frames_parallel(packetizer, &fec_inputs)
-                } else {
-                    Vec::new()
-                };
+                let mut fec_all: Vec<Result<Vec<EncodedVideoShard>, prismadesk_net::NetError>> =
+                    if fec_inputs.len() >= 2 {
+                        packetize_frames_parallel(packetizer, &fec_inputs)
+                    } else {
+                        Vec::new()
+                    };
                 let use_prefec = fec_inputs.len() >= 2;
                 let mut fec_drain = fec_all.drain(..);
                 for (((plan, track, fence), (captured, elapsed)), range) in
@@ -6645,8 +6687,7 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                 if tracks.is_empty() {
                     streaming = false;
                     if configured_tracks.is_empty() {
-                        let failures: Vec<TrackFailure> =
-                            failed_tracks.values().cloned().collect();
+                        let failures: Vec<TrackFailure> = failed_tracks.values().cloned().collect();
                         // The control layer validates this summary against its current selection,
                         // track ids and generations before deciding to reject the session.
                         if !media.record_all_tracks_failed(epoch, failures) {
@@ -6697,8 +6738,7 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                 );
                 let needs_shift = desired.iter().any(|(&did, &target_kbps)| {
                     track_applied_rates.get(&did).is_some_and(|&(_, cur)| {
-                        cur > 0
-                            && u64::from(cur.abs_diff(target_kbps)) * 100 >= u64::from(cur) * 15
+                        cur > 0 && u64::from(cur.abs_diff(target_kbps)) * 100 >= u64::from(cur) * 15
                     })
                 });
                 if needs_shift {
@@ -8859,23 +8899,33 @@ mod tests {
 
         fn apply_physical_topology(&mut self, topology: DisplayTopology) {
             let mut state = self.state.lock();
-            let before_virtual: Vec<_> = state
+            let before_virtual_ids: Vec<u32> = state
                 .topology
                 .displays
                 .iter()
                 .filter(|display| display.is_virtual_idd)
-                .cloned()
+                .map(|display| display.display_id)
                 .collect();
-            let after_virtual: Vec<_> = topology
+            let after_virtual_ids: Vec<u32> = topology
                 .displays
                 .iter()
                 .filter(|display| display.is_virtual_idd)
-                .cloned()
+                .map(|display| display.display_id)
                 .collect();
             assert_eq!(
-                before_virtual, after_virtual,
-                "a poll-driven physical apply must preserve virtual IDD descriptors verbatim"
+                before_virtual_ids, after_virtual_ids,
+                "a poll-driven physical apply must never add or remove virtual IDD displays"
             );
+            for after in topology.displays.iter().filter(|d| d.is_virtual_idd) {
+                let before = state
+                    .topology
+                    .displays
+                    .iter()
+                    .find(|d| d.display_id == after.display_id)
+                    .expect("virtual display existed before poll");
+                assert_eq!(after.is_virtual_idd, before.is_virtual_idd);
+                assert_eq!(after.is_seamless_sandbox, before.is_seamless_sandbox);
+            }
             // Model DXGI duplication/pending-cursor and GDI surface release for outputs the
             // confirmed physical topology no longer contains.
             let present_ids: BTreeSet<u32> = topology
@@ -10005,9 +10055,7 @@ mod tests {
         let probes = media.track_probe.lock().clone();
         let rejected_index = probes
             .iter()
-            .position(|observation| {
-                observation.result == media_flow::CaptureResult::QueueRejected
-            })
+            .position(|observation| observation.result == media_flow::CaptureResult::QueueRejected)
             .expect("a queue-rejected poll must be recorded");
         assert!(rejected_index > 0);
         let queued = &probes[rejected_index];
@@ -10068,8 +10116,7 @@ mod tests {
                         == Some(media_flow::TrackQuarantineReason::Overruns)
             });
             if observations.iter().any(|observation| {
-                observation.track_id == 1
-                    && observation.result == media_flow::CaptureResult::Output
+                observation.track_id == 1 && observation.result == media_flow::CaptureResult::Output
             }) {
                 display0_output = true;
             }
@@ -10100,7 +10147,10 @@ mod tests {
             .collect();
 
         // Within-budget warm-up: empty polls are idle polls, never overruns or isolation.
-        assert!(display0.len() > 4, "display 0 must keep polling: {display0:?}");
+        assert!(
+            display0.len() > 4,
+            "display 0 must keep polling: {display0:?}"
+        );
         let warmup0 = &display0[..4];
         assert!(
             warmup0
@@ -11425,11 +11475,8 @@ mod tests {
 
             // Steady-state window (last 1.0 s of the 2.4 s run, after initial quarantine settles).
             let cutoff_us = times.last().copied().unwrap_or(0).saturating_sub(1_000_000);
-            let steady_times: Vec<u64> = times
-                .iter()
-                .copied()
-                .filter(|t| *t >= cutoff_us)
-                .collect();
+            let steady_times: Vec<u64> =
+                times.iter().copied().filter(|t| *t >= cutoff_us).collect();
             let mut steady_intervals: Vec<u64> = steady_times
                 .windows(2)
                 .map(|w| w[1].saturating_sub(w[0]))
@@ -13297,7 +13344,7 @@ mod tests {
 
     #[tokio::test]
     async fn admission_failure_after_streaming_start_closes_isolated_track_and_removes_it_after_capacity_frees()
-    {
+     {
         let session_id = 0xE10F_105B;
         let info = single_physical_display_info();
         let (client_tx, host_tx, client_addr, host_addr) =
@@ -13319,10 +13366,8 @@ mod tests {
         );
         let (params, _) = test_params(session_id, "Secret99");
         let backend_state = Arc::new(Mutex::new({
-            let mut fake = FakeMediaBackendState::new(e10_profile(
-                VideoCodec::H264,
-                ChromaFormat::Yuv420,
-            ));
+            let mut fake =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
             fake.topology = info.topology.clone();
             fake
         }));
@@ -13503,8 +13548,7 @@ mod tests {
             }
         });
         let host_peer = Arc::clone(&host_tx);
-        let host_task =
-            tokio::spawn(async move { while host_peer.recv_event().await.is_ok() {} });
+        let host_task = tokio::spawn(async move { while host_peer.recv_event().await.is_ok() {} });
 
         let track_id = tokio::time::timeout(Duration::from_secs(3), removed_rx.recv())
             .await
@@ -13583,13 +13627,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn admission_failure_before_streaming_closes_configured_track_and_records_all_failed_summary() {
+    async fn admission_failure_before_streaming_closes_configured_track_and_records_all_failed_summary()
+     {
         let info = single_physical_display_info();
         let backend_state = Arc::new(Mutex::new({
-            let mut fake = FakeMediaBackendState::new(e10_profile(
-                VideoCodec::H264,
-                ChromaFormat::Yuv420,
-            ));
+            let mut fake =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
             fake.topology = info.topology.clone();
             fake.capture_requires_configured = true;
             fake
@@ -13624,9 +13667,11 @@ mod tests {
         };
         // Reliable ConfigureVideoTrack admission fails before SetStreaming ever installs an
         // active track, while the backend encoder is already configured for display 0.
-        assert!(media
-            .media
-            .track_control_failed(fence, "reliable control queue full".into()));
+        assert!(
+            media
+                .media
+                .track_control_failed(fence, "reliable control queue full".into())
+        );
         assert!(backend_state.lock().capture_calls.is_empty());
 
         wait_for_all_tracks_failed(&media).await;
@@ -13651,9 +13696,11 @@ mod tests {
             (summary.failures[0].track_id, summary.failures[0].display_id),
             (1, 0)
         );
-        assert!(summary.failures[0]
-            .error
-            .starts_with(TRACK_CONTROL_SEND_FAILURE_PREFIX));
+        assert!(
+            summary.failures[0]
+                .error
+                .starts_with(TRACK_CONTROL_SEND_FAILURE_PREFIX)
+        );
         let quarantined = media.media.take_quarantined_tracks();
         assert_eq!(quarantined.len(), 1);
         assert_eq!(quarantined[0], summary.failures[0]);
@@ -13661,15 +13708,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn stale_control_isolation_closes_old_encoder_before_reconfigured_track_stays_capturable() {
+    async fn stale_control_isolation_closes_old_encoder_before_reconfigured_track_stays_capturable()
+    {
         let info = single_physical_display_info();
         let (started_tx, started_rx) = std_mpsc::channel();
         let release = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
         let backend_state = Arc::new(Mutex::new({
-            let mut fake = FakeMediaBackendState::new(e10_profile(
-                VideoCodec::H264,
-                ChromaFormat::Yuv420,
-            ));
+            let mut fake =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
             fake.topology = info.topology.clone();
             fake.capture_requires_configured = true;
             fake.capture_block = Some(BlockingCapture {
@@ -13696,9 +13742,11 @@ mod tests {
 
         // Reliable Configure admission fails, the control layer advances the epoch and queues a
         // replacement Configure with a fresh track id while the old capture is still blocked.
-        assert!(media
-            .media
-            .track_control_failed(old_fence, "reliable control queue full".into()));
+        assert!(
+            media
+                .media
+                .track_control_failed(old_fence, "reliable control queue full".into())
+        );
         let committed = media.media.invalidate_and_take_committed();
         assert_eq!(committed.epoch, old_fence.epoch);
         assert_eq!(committed.quarantined.len(), 1);
@@ -13732,10 +13780,9 @@ mod tests {
             *lock.lock().expect("capture gate mutex") = true;
             condvar.notify_all();
         }
-        reply_rx
-            .await
-            .expect("configure reply")
-            .expect("the replacement track configures after the stale isolation closes the old encoder");
+        reply_rx.await.expect("configure reply").expect(
+            "the replacement track configures after the stale isolation closes the old encoder",
+        );
         let new_fence = TrackFence {
             epoch: new_epoch,
             track_id: 2,
@@ -13755,10 +13802,7 @@ mod tests {
             .expect("replacement track frame within timeout")
             .expect("video queue open");
         assert_eq!(batch.epoch, new_epoch);
-        assert!(batch
-            .shards
-            .iter()
-            .all(|shard| shard.header.track_id == 2));
+        assert!(batch.shards.iter().all(|shard| shard.header.track_id == 2));
         let snapshot = backend_state.lock();
         assert_eq!(snapshot.configure_calls, vec![0, 0]);
         assert_eq!(
@@ -13776,10 +13820,8 @@ mod tests {
         let info = two_physical_display_info();
         let (params, _) = test_params(session_id, "Secret99");
         let backend_state = Arc::new(Mutex::new({
-            let mut fake = FakeMediaBackendState::new(e10_profile(
-                VideoCodec::H264,
-                ChromaFormat::Yuv420,
-            ));
+            let mut fake =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
             fake.topology = info.topology.clone();
             fake
         }));
@@ -13855,10 +13897,8 @@ mod tests {
         let info = single_physical_display_info();
         let (params, _) = test_params(session_id, "Secret99");
         let backend_state = Arc::new(Mutex::new({
-            let mut fake = FakeMediaBackendState::new(e10_profile(
-                VideoCodec::H264,
-                ChromaFormat::Yuv420,
-            ));
+            let mut fake =
+                FakeMediaBackendState::new(e10_profile(VideoCodec::H264, ChromaFormat::Yuv420));
             fake.topology = info.topology.clone();
             fake
         }));
@@ -13975,7 +14015,10 @@ mod tests {
             .expect("a per-track failure without a summary must not reject");
         assert!(state.tracks.is_empty());
         let (removes, rejections) = drain_control(&mut ctl_rx);
-        assert_eq!(removes, 1, "the removed track must be announced immediately");
+        assert_eq!(
+            removes, 1,
+            "the removed track must be announced immediately"
+        );
         assert_eq!(rejections, 0);
 
         // The all-tracks summary arrives in a later absorb pass.
@@ -14727,12 +14770,12 @@ mod tests {
         };
 
         let mut observed_virtual = current_virtual.clone();
-        observed_virtual.width = 640;
-        observed_virtual.height = 480;
         observed_virtual.desktop_x = 4096;
+        observed_virtual.is_primary = true;
+        observed_virtual.is_seamless_sandbox = false;
         let observed = DisplayTopology {
             displays: vec![
-                physical_descriptor(0, true, 0, 2560, 1440),
+                physical_descriptor(0, false, 0, 2560, 1440),
                 observed_virtual,
                 physical_descriptor(2, false, -1024, 1024, 768),
                 physical_descriptor(100, false, 500, 800, 600),
@@ -14752,9 +14795,13 @@ mod tests {
             .iter()
             .find(|d| d.display_id == 100)
             .expect("virtual display kept");
+        assert!(merged_virtual.is_virtual_idd);
+        assert!(merged_virtual.is_seamless_sandbox);
+        assert_eq!(merged_virtual.desktop_x, 4096);
+        assert!(merged_virtual.is_primary);
         assert_eq!(
-            merged_virtual, &current_virtual,
-            "virtual descriptor stays verbatim despite OS rewriting it"
+            (merged_virtual.width, merged_virtual.height),
+            (current_virtual.width, current_virtual.height)
         );
         let merged_physical = merged
             .displays
@@ -14797,7 +14844,45 @@ mod tests {
                 .any(|d| d.display_id == 100 && d.is_virtual_idd),
             "an OS snapshot missing the virtual output must not remove it"
         );
-        assert!(!physical_display_topology_changed(&current, &merged));
+        assert!(!display_topology_poll_changed(&current, &merged));
+
+        // Virtual-only primary swap (physical untouched) must trigger poll change detection and
+        // preserve virtual membership without adding unknown virtual displays.
+        let mut virtual_primary_swap = current.clone();
+        virtual_primary_swap.displays[0].is_primary = false;
+        virtual_primary_swap.displays[0].desktop_x = -1920;
+        virtual_primary_swap.displays[1].is_primary = true;
+        virtual_primary_swap.displays[1].desktop_x = 0;
+        assert!(display_topology_poll_changed(
+            &current,
+            &virtual_primary_swap
+        ));
+
+        let mut pure_virtual_a = DisplayTopology {
+            displays: vec![
+                virtual_idd_descriptor(100, 0),
+                virtual_idd_descriptor(101, 1920),
+            ],
+            privacy_blank_screen: false,
+        };
+        pure_virtual_a.displays[0].is_primary = true;
+        let mut pure_virtual_b = pure_virtual_a.clone();
+        pure_virtual_b.displays[0].is_primary = false;
+        pure_virtual_b.displays[0].desktop_x = -1920;
+        pure_virtual_b.displays[1].is_primary = true;
+        pure_virtual_b.displays[1].desktop_x = 0;
+        pure_virtual_b
+            .displays
+            .push(virtual_idd_descriptor(102, 1920));
+        let merged_pure = merge_physical_topology(&pure_virtual_a, &pure_virtual_b);
+        assert_eq!(
+            merged_pure.displays.len(),
+            2,
+            "unknown virtual 102 must not be added"
+        );
+        assert!(display_topology_poll_changed(&pure_virtual_a, &merged_pure));
+        assert!(merged_pure.displays[1].is_primary);
+        assert_eq!(merged_pure.displays[0].desktop_x, -1920);
     }
 
     #[tokio::test]
@@ -15256,9 +15341,19 @@ mod tests {
             .iter()
             .find(|display| display.is_virtual_idd)
             .expect("virtual display preserved");
+        assert!(announced_virtual.is_virtual_idd);
         assert_eq!(
-            announced_virtual, &virtual_before,
-            "an OS rewrite of the virtual output must be ignored"
+            announced_virtual.is_seamless_sandbox,
+            virtual_before.is_seamless_sandbox
+        );
+        assert_eq!(
+            (
+                announced_virtual.desktop_x,
+                announced_virtual.width,
+                announced_virtual.height
+            ),
+            (4096, 640, 480),
+            "existing virtual display syncs OS-live geometry and mode while keeping ownership flags"
         );
         let added = announced
             .displays
@@ -17359,10 +17454,7 @@ mod tests {
         let new_reply_rx =
             start_requested_physical_topology_poll(&mut state, &media_tx, &mut in_flight)
                 .expect("the next tick starts a poll owned by the pending request");
-        assert_eq!(
-            state.physical_topology_poll_owner,
-            Some(request_generation)
-        );
+        assert_eq!(state.physical_topology_poll_owner, Some(request_generation));
         let new_poll_reply = match media_rx
             .try_recv()
             .expect("confirmation poll command queued")
@@ -17430,7 +17522,9 @@ mod tests {
             .absorb_terminal_track_failures(&ctl_tx)
             .expect("the initial failure requests bounded confirmation");
         let old_generation = state.physical_topology_confirmation_generation;
-        let old_started = state.all_tracks_failure_defer_started.expect("old deadline");
+        let old_started = state
+            .all_tracks_failure_defer_started
+            .expect("old deadline");
         // Age the superseded request past its deadline; a fresh summary must not inherit it.
         state.all_tracks_failure_defer_started =
             Some(old_started - ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT);
@@ -17448,7 +17542,9 @@ mod tests {
             new_generation > old_generation,
             "the fresh summary must advance the confirmation generation"
         );
-        let new_started = state.all_tracks_failure_defer_started.expect("new deadline");
+        let new_started = state
+            .all_tracks_failure_defer_started
+            .expect("new deadline");
         assert!(
             new_started > old_started - ALL_TRACK_FAILURE_TOPOLOGY_DEFER_LIMIT,
             "the new request must not inherit the aged-out deadline"
@@ -17492,7 +17588,9 @@ mod tests {
             .expect("the initial failure requests a bounded confirmation");
         assert!(state.physical_topology_confirmation_pending);
         let old_generation = state.physical_topology_confirmation_generation;
-        let old_started = state.all_tracks_failure_defer_started.expect("old deadline");
+        let old_started = state
+            .all_tracks_failure_defer_started
+            .expect("old deadline");
 
         // An unowned observation records an ordinary candidate while the confirmation request
         // stays pending.
@@ -17610,7 +17708,11 @@ mod tests {
         let rejection = state
             .absorb_terminal_track_failures(&ctl_tx)
             .expect_err("the owned fresh observation rejects the deferred failure");
-        assert!(rejection.reason.contains("display 0 failed after stale poll"));
+        assert!(
+            rejection
+                .reason
+                .contains("display 0 failed after stale poll")
+        );
     }
 
     #[tokio::test]
@@ -18619,7 +18721,10 @@ mod tests {
                 sim_now = wake;
             }
         }
-        assert!(sleeps <= 2, "expected <= 2 LAN coalesced sleeps, got {sleeps}");
+        assert!(
+            sleeps <= 2,
+            "expected <= 2 LAN coalesced sleeps, got {sleeps}"
+        );
         assert!(
             sim_now.saturating_duration_since(t0) < Duration::from_millis(6),
             "LAN keyframe pacing span must stay well below 12 ms NACK timeout, got {:?}",
@@ -18638,7 +18743,10 @@ mod tests {
                 wan_now = wake;
             }
         }
-        assert!(wan_sleeps >= 1, "expected smooth WAN pacing sleeps for 100 KB IDR");
+        assert!(
+            wan_sleeps >= 1,
+            "expected smooth WAN pacing sleeps for 100 KB IDR"
+        );
 
         // Rate-only changes are eligible for live in-place updates; chroma/mode switches rebuild.
         assert!(stream_control_is_rate_only_change(
@@ -18682,7 +18790,8 @@ mod tests {
         );
 
         // Single display takes the full budget; unweighted multi-display falls back to area ratio.
-        let single = allocate_bitrate_weighted(16_000, &[(1, 3840, 2160)], 120_000, Some(1), &active);
+        let single =
+            allocate_bitrate_weighted(16_000, &[(1, 3840, 2160)], 120_000, Some(1), &active);
         assert_eq!(single.get(&1).copied(), Some(16_000));
         let unweighted = allocate_bitrate_weighted(
             15_000,

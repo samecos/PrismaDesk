@@ -539,15 +539,13 @@ pub fn compute_dpi_relative_step(
 
 /// Selects `(requested_anchor_idx, selected_anchor_idx)` for anchoring Windows `(0, 0)`.
 ///
-/// If the requested primary monitor already runs at the highest actual OS refresh rate, it is
-/// kept as the anchor. Otherwise the highest-refresh output is promoted so Windows DWM and
-/// Chromium `VSyncThreadWin` tick at the fastest active panel rate, preferring virtual IDD
-/// outputs (no physical mode risk) and the current OS primary monitor for idempotency.
+/// Strictly honors the controller's requested primary display when present; only falls back to
+/// the current OS primary monitor or index `0` when no requested monitor is marked primary.
 fn select_windows_primary_anchor(
     plans: &[DesktopPlacementPlan],
     actual: &DisplayTopology,
 ) -> (usize, usize) {
-    let requested_anchor_idx = plans
+    let anchor_idx = plans
         .iter()
         .position(|p| p.is_primary)
         .or_else(|| {
@@ -558,31 +556,359 @@ fn select_windows_primary_anchor(
                 .and_then(|prim| plans.iter().position(|p| p.display_id == prim.display_id))
         })
         .unwrap_or(0);
-    let max_refresh_hz = plans.iter().map(|p| p.refresh_hz).max().unwrap_or(0);
-    if plans[requested_anchor_idx].refresh_hz >= max_refresh_hz {
-        return (requested_anchor_idx, requested_anchor_idx);
-    }
-    let actual_is_primary = |display_id: u32| {
-        actual
-            .displays
-            .iter()
-            .any(|d| d.display_id == display_id && d.is_primary)
-    };
-    let selected_anchor_idx = (0..plans.len())
-        .filter(|&idx| plans[idx].refresh_hz == max_refresh_hz)
-        .min_by_key(|&idx| {
-            (
-                !plans[idx].is_virtual_idd,
-                !actual_is_primary(plans[idx].display_id),
-                idx,
-            )
-        })
-        .unwrap_or(requested_anchor_idx);
-    (requested_anchor_idx, selected_anchor_idx)
+    (anchor_idx, anchor_idx)
 }
 
-/// Plans non-overlapping Win32 desktop positions (highest-refresh anchor shifted to `(0, 0)`) and
-/// quantized DPI tiers from a pending [`DisplayMappingReport`] and observed OS [`DisplayTopology`].
+#[inline]
+fn rects_overlap_i64(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
+    let ax1 = i64::from(a.0);
+    let ay1 = i64::from(a.1);
+    let ax2 = ax1 + i64::from(a.2.max(1));
+    let ay2 = ay1 + i64::from(a.3.max(1));
+    let bx1 = i64::from(b.0);
+    let by1 = i64::from(b.1);
+    let bx2 = bx1 + i64::from(b.2.max(1));
+    let by2 = by1 + i64::from(b.3.max(1));
+    ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2
+}
+
+/// Returns `true` when two non-overlapping rectangles share a positive-length horizontal or
+/// vertical edge (corner-only contact returns `false`, matching Windows `SetDisplayConfig`).
+#[inline]
+fn rects_share_edge_i64(a: (i32, i32, u32, u32), b: (i32, i32, u32, u32)) -> bool {
+    let ax1 = i64::from(a.0);
+    let ay1 = i64::from(a.1);
+    let ax2 = ax1 + i64::from(a.2.max(1));
+    let ay2 = ay1 + i64::from(a.3.max(1));
+    let bx1 = i64::from(b.0);
+    let by1 = i64::from(b.1);
+    let bx2 = bx1 + i64::from(b.2.max(1));
+    let by2 = by1 + i64::from(b.3.max(1));
+    let touch_x = ax2 == bx1 || bx2 == ax1;
+    let touch_y = ay2 == by1 || by2 == ay1;
+    let overlap_x = ax1.max(bx1) < ax2.min(bx2);
+    let overlap_y = ay1.max(by1) < ay2.min(by2);
+    (touch_x && overlap_y) || (touch_y && overlap_x)
+}
+
+fn rects_edge_connected(rects: &[(i32, i32, u32, u32)]) -> bool {
+    let n = rects.len();
+    if n <= 1 {
+        return true;
+    }
+    let mut visited = vec![false; n];
+    let mut queue = std::collections::VecDeque::new();
+    visited[0] = true;
+    queue.push_back(0);
+    let mut seen = 1usize;
+    while let Some(u) = queue.pop_front() {
+        for v in 0..n {
+            if !visited[v] && rects_share_edge_i64(rects[u], rects[v]) {
+                visited[v] = true;
+                seen += 1;
+                queue.push_back(v);
+            }
+        }
+    }
+    seen == n
+}
+
+/// Computes non-overlapping, edge-connected Win32 positions with `anchor_idx` pinned to `(0, 0)`.
+///
+/// Each element in `specs` is `(req_x, req_y, req_w, req_h, act_w, act_h)`. When every actual
+/// output matches its requested size and the shifted rectangles are already disjoint and
+/// edge-connected, the exact requested shifts are preserved. Otherwise outputs are snapped flush
+/// along their requested adjacency graph (BFS from `anchor_idx`), isolated monitors attach flush
+/// to the anchor along their dominant direction, and any remaining overlaps are pushed apart
+/// while keeping `anchor_idx` fixed at `(0, 0)`.
+fn compute_connected_windows_positions(
+    anchor_idx: usize,
+    specs: &[(i32, i32, u32, u32, u32, u32)],
+) -> Vec<(i32, i32)> {
+    const EDGE_TOLERANCE: i64 = 2;
+
+    let n = specs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let anchor = anchor_idx.min(n - 1);
+    let (shift_x, shift_y) = (specs[anchor].0, specs[anchor].1);
+
+    let shifted: Vec<(i32, i32, u32, u32)> = specs
+        .iter()
+        .map(|&(rx, ry, _, _, aw, ah)| {
+            (
+                rx.saturating_sub(shift_x),
+                ry.saturating_sub(shift_y),
+                aw.max(1),
+                ah.max(1),
+            )
+        })
+        .collect();
+    let all_sizes_match = specs
+        .iter()
+        .all(|&(_, _, rw, rh, aw, ah)| rw.max(1) == aw.max(1) && rh.max(1) == ah.max(1));
+    let any_overlap =
+        (0..n).any(|i| ((i + 1)..n).any(|j| rects_overlap_i64(shifted[i], shifted[j])));
+    if all_sizes_match && !any_overlap && rects_edge_connected(&shifted) {
+        return shifted.into_iter().map(|(x, y, _, _)| (x, y)).collect();
+    }
+
+    let align_axis = |a_req_start: i32,
+                      a_req_len: u32,
+                      a_act_start: i32,
+                      a_act_len: u32,
+                      b_req_start: i32,
+                      b_req_len: u32,
+                      b_act_len: u32|
+     -> i32 {
+        let a_req_end = i64::from(a_req_start) + i64::from(a_req_len.max(1));
+        let b_req_end = i64::from(b_req_start) + i64::from(b_req_len.max(1));
+        if (i64::from(b_req_start) - i64::from(a_req_start)).abs() <= EDGE_TOLERANCE {
+            a_act_start
+        } else if (b_req_end - a_req_end).abs() <= EDGE_TOLERANCE {
+            a_act_start
+                .saturating_add(a_act_len.max(1) as i32)
+                .saturating_sub(b_act_len.max(1) as i32)
+        } else {
+            let scale = f64::from(a_act_len.max(1)) / f64::from(a_req_len.max(1));
+            let offset =
+                (f64::from(b_req_start.saturating_sub(a_req_start)) * scale).round() as i32;
+            a_act_start.saturating_add(offset)
+        }
+    };
+
+    let mut placed: Vec<Option<(i32, i32)>> = vec![None; n];
+    placed[anchor] = Some((0, 0));
+    let mut queue = std::collections::VecDeque::new();
+    queue.push_back(anchor);
+    let mut remaining = n - 1;
+
+    while remaining > 0 {
+        while let Some(j) = queue.pop_front() {
+            let Some((ax, ay)) = placed[j] else {
+                continue;
+            };
+            let (arx, ary, arw, arh, aaw, aah) = specs[j];
+            let arx1 = i64::from(arx);
+            let ary1 = i64::from(ary);
+            let arx2 = arx1 + i64::from(arw.max(1));
+            let ary2 = ary1 + i64::from(arh.max(1));
+
+            for i in 0..n {
+                if placed[i].is_some() {
+                    continue;
+                }
+                let (brx, bry, brw, brh, baw, bah) = specs[i];
+                let brx1 = i64::from(brx);
+                let bry1 = i64::from(bry);
+                let brx2 = brx1 + i64::from(brw.max(1));
+                let bry2 = bry1 + i64::from(brh.max(1));
+                let y_overlap = ary1.max(bry1) < ary2.min(bry2);
+                let x_overlap = arx1.max(brx1) < arx2.min(brx2);
+                let pos = if y_overlap && (brx1 - arx2).abs() <= EDGE_TOLERANCE {
+                    Some((
+                        ax.saturating_add(aaw.max(1) as i32),
+                        align_axis(ary, arh, ay, aah, bry, brh, bah),
+                    ))
+                } else if y_overlap && (brx2 - arx1).abs() <= EDGE_TOLERANCE {
+                    Some((
+                        ax.saturating_sub(baw.max(1) as i32),
+                        align_axis(ary, arh, ay, aah, bry, brh, bah),
+                    ))
+                } else if x_overlap && (bry1 - ary2).abs() <= EDGE_TOLERANCE {
+                    Some((
+                        align_axis(arx, arw, ax, aaw, brx, brw, baw),
+                        ay.saturating_add(aah.max(1) as i32),
+                    ))
+                } else if x_overlap && (bry2 - ary1).abs() <= EDGE_TOLERANCE {
+                    Some((
+                        align_axis(arx, arw, ax, aaw, brx, brw, baw),
+                        ay.saturating_sub(bah.max(1) as i32),
+                    ))
+                } else {
+                    None
+                };
+                if let Some(p) = pos {
+                    placed[i] = Some(p);
+                    queue.push_back(i);
+                    remaining -= 1;
+                }
+            }
+        }
+        if remaining == 0 {
+            break;
+        }
+        // Attach the closest unplaced isolated monitor flush to the anchor.
+        let (arx, ary, arw, arh, aaw, aah) = specs[anchor];
+        let a_cx = f64::from(arx) + f64::from(arw.max(1)) * 0.5;
+        let a_cy = f64::from(ary) + f64::from(arh.max(1)) * 0.5;
+        let next_idx = (0..n)
+            .filter(|&i| placed[i].is_none())
+            .min_by(|&l, &r| {
+                let l_dx = f64::from(specs[l].0) + f64::from(specs[l].2.max(1)) * 0.5 - a_cx;
+                let l_dy = f64::from(specs[l].1) + f64::from(specs[l].3.max(1)) * 0.5 - a_cy;
+                let r_dx = f64::from(specs[r].0) + f64::from(specs[r].2.max(1)) * 0.5 - a_cx;
+                let r_dy = f64::from(specs[r].1) + f64::from(specs[r].3.max(1)) * 0.5 - a_cy;
+                (l_dx * l_dx + l_dy * l_dy)
+                    .partial_cmp(&(r_dx * r_dx + r_dy * r_dy))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .expect("remaining > 0 guarantees an unplaced monitor");
+        let (brx, bry, brw, brh, baw, bah) = specs[next_idx];
+        let dx = f64::from(brx) + f64::from(brw.max(1)) * 0.5 - a_cx;
+        let dy = f64::from(bry) + f64::from(brh.max(1)) * 0.5 - a_cy;
+        let norm_x = (dx / f64::from(arw.max(1))).abs();
+        let norm_y = (dy / f64::from(arh.max(1))).abs();
+        let pos = if norm_x >= norm_y {
+            let px = if dx >= 0.0 {
+                aaw.max(1) as i32
+            } else {
+                -(baw.max(1) as i32)
+            };
+            let py = align_axis(ary, arh, 0, aah, bry, brh, bah);
+            (px, py)
+        } else {
+            let py = if dy >= 0.0 {
+                aah.max(1) as i32
+            } else {
+                -(bah.max(1) as i32)
+            };
+            let px = align_axis(arx, arw, 0, aaw, brx, brw, baw);
+            (px, py)
+        };
+        placed[next_idx] = Some(pos);
+        queue.push_back(next_idx);
+        remaining -= 1;
+    }
+
+    let mut positions: Vec<(i32, i32)> = placed.into_iter().map(|p| p.unwrap_or((0, 0))).collect();
+    let max_rounds = n.saturating_mul(4).max(1);
+    for _ in 0..max_rounds {
+        let mut moved = false;
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let rect_i = (positions[i].0, positions[i].1, specs[i].4, specs[i].5);
+                let rect_j = (positions[j].0, positions[j].1, specs[j].4, specs[j].5);
+                if !rects_overlap_i64(rect_i, rect_j) {
+                    continue;
+                }
+                let (fixed, mover) = if j == anchor { (j, i) } else { (i, j) };
+                let fx = positions[fixed].0;
+                let fy = positions[fixed].1;
+                let fw = specs[fixed].4.max(1) as i32;
+                let fh = specs[fixed].5.max(1) as i32;
+                let mw = specs[mover].4.max(1) as i32;
+                let mh = specs[mover].5.max(1) as i32;
+                let dx = (i64::from(positions[mover].0) * 2 + i64::from(mw))
+                    - (i64::from(fx) * 2 + i64::from(fw));
+                let dy = (i64::from(positions[mover].1) * 2 + i64::from(mh))
+                    - (i64::from(fy) * 2 + i64::from(fh));
+                let next = if dx.abs() >= dy.abs() {
+                    if dx < 0 {
+                        (fx.saturating_sub(mw), positions[mover].1)
+                    } else {
+                        (fx.saturating_add(fw), positions[mover].1)
+                    }
+                } else if dy < 0 {
+                    (positions[mover].0, fy.saturating_sub(mh))
+                } else {
+                    (positions[mover].0, fy.saturating_add(fh))
+                };
+                if positions[mover] != next {
+                    positions[mover] = next;
+                    moved = true;
+                }
+            }
+        }
+        if !moved {
+            break;
+        }
+    }
+    let mut rects: Vec<(i32, i32, u32, u32)> = positions
+        .iter()
+        .zip(specs.iter())
+        .map(|(&(x, y), &(_, _, _, _, aw, ah))| (x, y, aw.max(1), ah.max(1)))
+        .collect();
+    if !rects_edge_connected(&rects) {
+        let mut in_main = vec![false; n];
+        let mut queue = std::collections::VecDeque::new();
+        in_main[anchor] = true;
+        queue.push_back(anchor);
+        while let Some(u) = queue.pop_front() {
+            for v in 0..n {
+                if !in_main[v] && rects_share_edge_i64(rects[u], rects[v]) {
+                    in_main[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        for i in 0..n {
+            if in_main[i] {
+                continue;
+            }
+            if let Some(&(rx, ry, rw, _)) = (0..n)
+                .filter(|&j| in_main[j])
+                .map(|j| &rects[j])
+                .max_by_key(|&&(x, y, w, _)| (i64::from(x) + i64::from(w.max(1)), -i64::from(y)))
+            {
+                let target_x = i64::from(rx)
+                    .saturating_add(i64::from(rw.max(1)))
+                    .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                positions[i] = (target_x, ry);
+                rects[i].0 = target_x;
+                rects[i].1 = ry;
+                in_main[i] = true;
+            }
+        }
+    }
+    positions
+}
+
+/// Repositions any unscheduled active display sources so they neither overlap planned sources,
+/// duplicate the `(0, 0)` primary origin, nor sit disconnected / corner-touching.
+///
+/// Unscheduled sources that need adjustment are attached flush to the right edge of the rightmost
+/// planned rectangle using that rectangle's `top` coordinate, guaranteeing positive-length vertical
+/// edge contact even on T-shaped multi-monitor topologies. Returns the number of repositioned extras.
+#[cfg(any(windows, test))]
+fn reconcile_unscheduled_source_positions(
+    planned: &[(i32, i32, u32, u32)],
+    extras: &mut [(i32, i32, u32, u32)],
+) -> usize {
+    if planned.is_empty() {
+        return 0;
+    }
+    let planned_has_origin = planned.iter().any(|&(x, y, _, _)| x == 0 && y == 0);
+    let mut placed: Vec<(i32, i32, u32, u32)> = planned.to_vec();
+    let mut updated = 0usize;
+
+    for extra in extras.iter_mut() {
+        let overlaps = placed.iter().any(|&p| rects_overlap_i64(*extra, p));
+        let duplicate_origin = planned_has_origin && extra.0 == 0 && extra.1 == 0;
+        let connected = placed.iter().any(|&p| rects_share_edge_i64(*extra, p));
+        if (overlaps || duplicate_origin || !connected)
+            && let Some(&(rx, ry, rw, _)) = placed
+                .iter()
+                .max_by_key(|&&(x, y, w, _)| (i64::from(x) + i64::from(w.max(1)), -i64::from(y)))
+        {
+            let target_x = i64::from(rx)
+                .saturating_add(i64::from(rw.max(1)))
+                .clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            if extra.0 != target_x || extra.1 != ry {
+                extra.0 = target_x;
+                extra.1 = ry;
+                updated += 1;
+            }
+        }
+        placed.push(*extra);
+    }
+    updated
+}
+
+/// Plans non-overlapping, edge-connected Win32 desktop positions (requested primary shifted to
+/// `(0, 0)`) and quantized DPI tiers from a pending [`DisplayMappingReport`] and observed OS
+/// [`DisplayTopology`].
 ///
 /// Reuses [`VirtualDisplayController::assign_outputs_one_to_one`] so renumbered physical outputs
 /// whose device names still match are paired identically to report revalidation.
@@ -611,18 +937,29 @@ fn plan_windows_desktop_layout_with_anchor(
     let assignment =
         VirtualDisplayController::assign_outputs_one_to_one(&provisionals, &actual_outputs, false);
     let mut plans = Vec::new();
+    let mut rect_specs = Vec::new();
     for (entry, matched_idx) in candidates.into_iter().zip(assignment) {
         let Some(current) = matched_idx.and_then(|idx| actual.displays.get(idx)) else {
             continue;
         };
+        let act_w = current.width.max(1);
+        let act_h = current.height.max(1);
+        rect_specs.push((
+            entry.requested.desktop_x,
+            entry.requested.desktop_y,
+            entry.requested.width.max(1),
+            entry.requested.height.max(1),
+            act_w,
+            act_h,
+        ));
         plans.push(DesktopPlacementPlan {
             display_id: current.display_id,
             device_name: current.name.clone(),
             is_virtual_idd: current.is_virtual_idd,
             x: entry.requested.desktop_x,
             y: entry.requested.desktop_y,
-            width: current.width.max(1),
-            height: current.height.max(1),
+            width: act_w,
+            height: act_h,
             refresh_hz: current.refresh_hz,
             is_primary: entry.requested.is_primary,
             target_dpi_percent: quantize_windows_dpi_percent(entry.requested.dpi_scale_percent),
@@ -632,66 +969,11 @@ fn plan_windows_desktop_layout_with_anchor(
         return (plans, None);
     }
     let (requested_anchor_idx, anchor_idx) = select_windows_primary_anchor(&plans, actual);
-    for (idx, plan) in plans.iter_mut().enumerate() {
+    let positions = compute_connected_windows_positions(anchor_idx, &rect_specs);
+    for (idx, (plan, (x, y))) in plans.iter_mut().zip(positions).enumerate() {
         plan.is_primary = idx == anchor_idx;
-    }
-    let shift_x = plans[anchor_idx].x;
-    let shift_y = plans[anchor_idx].y;
-    for plan in &mut plans {
-        plan.x = plan.x.saturating_sub(shift_x);
-        plan.y = plan.y.saturating_sub(shift_y);
-    }
-
-    // Push apart any rectangles that overlap after resolution degradation.
-    let n = plans.len();
-    let max_rounds = n.saturating_mul(4).max(1);
-    for _ in 0..max_rounds {
-        let mut moved = false;
-        for i in 0..n {
-            for j in (i + 1)..n {
-                let ax1 = i64::from(plans[i].x);
-                let ay1 = i64::from(plans[i].y);
-                let ax2 = ax1 + i64::from(plans[i].width);
-                let ay2 = ay1 + i64::from(plans[i].height);
-                let bx1 = i64::from(plans[j].x);
-                let by1 = i64::from(plans[j].y);
-                let bx2 = bx1 + i64::from(plans[j].width);
-                let by2 = by1 + i64::from(plans[j].height);
-                if !(ax1 < bx2 && bx1 < ax2 && ay1 < by2 && by1 < ay2) {
-                    continue;
-                }
-                let (fixed, mover) = if j == anchor_idx { (j, i) } else { (i, j) };
-                let fx = plans[fixed].x;
-                let fy = plans[fixed].y;
-                let fw = plans[fixed].width as i32;
-                let fh = plans[fixed].height as i32;
-                let mw = plans[mover].width as i32;
-                let mh = plans[mover].height as i32;
-                let dx = (i64::from(plans[mover].x) * 2 + i64::from(mw))
-                    - (i64::from(fx) * 2 + i64::from(fw));
-                let dy = (i64::from(plans[mover].y) * 2 + i64::from(mh))
-                    - (i64::from(fy) * 2 + i64::from(fh));
-                let next = if dx.abs() >= dy.abs() {
-                    if dx < 0 {
-                        (fx.saturating_sub(mw), plans[mover].y)
-                    } else {
-                        (fx.saturating_add(fw), plans[mover].y)
-                    }
-                } else if dy < 0 {
-                    (plans[mover].x, fy.saturating_sub(mh))
-                } else {
-                    (plans[mover].x, fy.saturating_add(fh))
-                };
-                if (plans[mover].x, plans[mover].y) != next {
-                    plans[mover].x = next.0;
-                    plans[mover].y = next.1;
-                    moved = true;
-                }
-            }
-        }
-        if !moved {
-            break;
-        }
+        plan.x = x;
+        plan.y = y;
     }
     (plans, Some((requested_anchor_idx, anchor_idx)))
 }
@@ -1157,24 +1439,9 @@ impl VirtualDisplayController {
             let Some(report) = self.pending_display_mapping_report.as_ref() else {
                 return false;
             };
-            let (plans, anchor_pair) = plan_windows_desktop_layout_with_anchor(report, actual);
+            let plans = plan_windows_desktop_layout(report, actual);
             if plans.is_empty() {
                 return false;
-            }
-            if let Some((requested_idx, selected_idx)) = anchor_pair
-                && requested_idx != selected_idx
-            {
-                let req = &plans[requested_idx];
-                let sel = &plans[selected_idx];
-                info!(
-                    promoted_display_id = sel.display_id,
-                    promoted_device = %sel.device_name,
-                    promoted_refresh_hz = sel.refresh_hz,
-                    requested_primary_display_id = req.display_id,
-                    requested_primary_device = %req.device_name,
-                    requested_primary_refresh_hz = req.refresh_hz,
-                    "auto-promoted highest-refresh display as Windows primary monitor"
-                );
             }
             let mut safe_plans = Vec::with_capacity(plans.len());
             for plan in plans {
@@ -1243,6 +1510,26 @@ impl VirtualDisplayController {
             let _ = actual;
             false
         }
+    }
+
+    /// Returns `true` when every planned desktop position and primary flag from the pending
+    /// `ReconcileClientDisplays` report already matches `actual` (or when no plan applies).
+    pub fn reconciled_layout_matches_actual(&self, actual: &DisplayTopology) -> bool {
+        let Some(report) = self.pending_display_mapping_report.as_ref() else {
+            return true;
+        };
+        let plans = plan_windows_desktop_layout(report, actual);
+        if plans.is_empty() {
+            return true;
+        }
+        plans.iter().all(|plan| {
+            actual.displays.iter().any(|display| {
+                display.display_id == plan.display_id
+                    && display.desktop_x == plan.x
+                    && display.desktop_y == plan.y
+                    && display.is_primary == plan.is_primary
+            })
+        })
     }
 
     /// Returns whether the controller is in dry-run mode.
@@ -1362,13 +1649,17 @@ impl VirtualDisplayController {
         self.unconfirmed_resize_modes.clear();
     }
 
-    /// Replaces only physical display descriptors in the committed topology.
+    /// Replaces physical display descriptors and refreshes OS-live layout/mode fields for
+    /// already-arrived virtual displays in the committed topology.
     ///
     /// Physical hotplug polling calls this entry instead of any topology commit that reconciles
     /// IDD lifecycle: `RemovalPending` ownership, `pending_idd_cleanup`, driver OS identities,
-    /// capture-validation state and every ownership state are left untouched. Caller-supplied
-    /// virtual descriptors are ignored; controller-owned virtual descriptors are kept verbatim,
-    /// and the privacy blanking bit plus existing physical Seamless sandbox markers are preserved.
+    /// capture-validation state and every ownership state are left untouched. Virtual displays
+    /// still in `Confirmed` (unarrived) or `RemovalPending` stay verbatim; arrived virtual
+    /// displays (`Appeared`, `Capturable`, or pre-existing) adopt only OS-live coordinates,
+    /// primary flag, mode and GDI device name while preserving `is_virtual_idd` and
+    /// `is_seamless_sandbox`. Privacy blanking and existing physical Seamless sandbox markers are
+    /// preserved.
     pub fn commit_physical_display_topology(&mut self, mut validated: DisplayTopology) {
         let virtual_displays: Vec<DisplayDescriptor> = self
             .topology
@@ -1390,7 +1681,30 @@ impl VirtualDisplayController {
                     .find(|owned| owned.display_id == display.display_id)
                     && seen_virtual.insert(owned.display_id)
                 {
-                    adopted.push(owned.clone());
+                    let keep_verbatim = matches!(
+                        self.idd_ownership.get(&owned.display_id),
+                        Some(IddOwnershipState::Confirmed | IddOwnershipState::RemovalPending)
+                    );
+                    if keep_verbatim {
+                        adopted.push(owned.clone());
+                    } else {
+                        let mut merged_virtual = owned.clone();
+                        merged_virtual.desktop_x = display.desktop_x;
+                        merged_virtual.desktop_y = display.desktop_y;
+                        merged_virtual.is_primary = display.is_primary;
+                        merged_virtual.width = display.width;
+                        merged_virtual.height = display.height;
+                        merged_virtual.refresh_hz = display.refresh_hz;
+                        merged_virtual.dpi_scale_percent = display.dpi_scale_percent;
+                        if display.name.starts_with(r"\\.\")
+                            && !display.name.starts_with(r"\\.\PRISMA_")
+                        {
+                            merged_virtual.name = display.name;
+                        }
+                        merged_virtual.is_virtual_idd = true;
+                        merged_virtual.is_seamless_sandbox = owned.is_seamless_sandbox;
+                        adopted.push(merged_virtual);
+                    }
                 }
                 continue;
             }
@@ -1412,8 +1726,7 @@ impl VirtualDisplayController {
         validated.displays = adopted;
         validated.privacy_blank_screen = self.topology.privacy_blank_screen;
         self.topology = validated;
-        // Physical hotplug keeps owned virtual descriptors verbatim instead of adopting observed
-        // virtual descriptors, so preserve their markers only while they remain in the topology.
+        // Preserve unconfirmed-resize markers only for virtual outputs still in the topology.
         let present_virtual_ids: BTreeSet<u32> = self
             .topology
             .displays
@@ -3645,18 +3958,9 @@ pub mod win32_modes {
 
         let (paths, mut modes) = query_active_display_config()?;
         let mut updated = 0usize;
+        let mut active_mode_indices = std::collections::BTreeSet::new();
         let mut planned_mode_indices = std::collections::BTreeSet::new();
-        let mut planned_right_edge = i64::MIN;
         for path in &paths {
-            let Some(gdi_name) = query_source_gdi_name(path) else {
-                continue;
-            };
-            let Some(plan) = plans
-                .iter()
-                .find(|p| p.device_name.eq_ignore_ascii_case(&gdi_name))
-            else {
-                continue;
-            };
             // SAFETY: `QueryDisplayConfig` populated `sourceInfo.Anonymous.modeInfoIdx` for
             // active paths returned by `QDC_ONLY_ACTIVE_PATHS`.
             let mode_idx = unsafe { path.sourceInfo.Anonymous.modeInfoIdx } as usize;
@@ -3666,11 +3970,19 @@ pub mod win32_modes {
             if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
                 continue;
             }
+            active_mode_indices.insert(mode_idx);
+            let Some(gdi_name) = query_source_gdi_name(path) else {
+                continue;
+            };
+            let Some(plan) = plans
+                .iter()
+                .find(|p| p.device_name.eq_ignore_ascii_case(&gdi_name))
+            else {
+                continue;
+            };
             planned_mode_indices.insert(mode_idx);
             // SAFETY: `infoType == DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE` identifies `sourceMode`.
             let src = unsafe { &mut mode.Anonymous.sourceMode };
-            planned_right_edge = planned_right_edge
-                .max(i64::from(plan.x) + i64::from(src.width.max(plan.width).max(1)));
             if src.position.x != plan.x || src.position.y != plan.y {
                 src.position = POINTL {
                     x: plan.x,
@@ -3679,68 +3991,72 @@ pub mod win32_modes {
                 updated += 1;
             }
         }
-        // Shift any unscheduled active source (e.g. a leftover IDD monitor) out of the new
-        // bounding range so `SetDisplayConfig` does not reject the batch for overlapping rects.
-        if planned_right_edge != i64::MIN {
-            let planned_rects: Vec<(i64, i64, i64, i64)> = planned_mode_indices
-                .iter()
-                .filter_map(|&idx| {
-                    let mode = modes.get(idx)?;
-                    if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                        return None;
-                    }
-                    // SAFETY: checked `DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE`.
-                    let src = unsafe { &mode.Anonymous.sourceMode };
-                    let x1 = i64::from(src.position.x);
-                    let y1 = i64::from(src.position.y);
-                    Some((
-                        x1,
-                        y1,
-                        x1 + i64::from(src.width.max(1)),
-                        y1 + i64::from(src.height.max(1)),
-                    ))
-                })
-                .collect();
-            let mut next_extra_x = planned_right_edge;
-            for (idx, mode) in modes.iter_mut().enumerate() {
-                if planned_mode_indices.contains(&idx)
-                    || mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE
-                {
-                    continue;
+        // Keep unscheduled active sources (e.g. a leftover IDD or excluded physical panel)
+        // non-overlapping, non-origin-conflicting and edge-connected to the planned layout so
+        // `SetDisplayConfig` never rejects the batch for gaps or corner-only contact.
+        let planned_rects: Vec<(i32, i32, u32, u32)> = planned_mode_indices
+            .iter()
+            .filter_map(|&idx| {
+                let mode = modes.get(idx)?;
+                if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
+                    return None;
                 }
                 // SAFETY: checked `DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE`.
-                let src = unsafe { &mut mode.Anonymous.sourceMode };
-                let x1 = i64::from(src.position.x);
-                let y1 = i64::from(src.position.y);
-                let w = i64::from(src.width.max(1));
-                let h = i64::from(src.height.max(1));
-                let overlaps = planned_rects.iter().any(|&(px1, py1, px2, py2)| {
-                    x1 < px2 && px1 < x1 + w && y1 < py2 && py1 < y1 + h
-                });
-                if overlaps {
-                    let target_x =
-                        next_extra_x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                    src.position = POINTL { x: target_x, y: 0 };
-                    next_extra_x = next_extra_x.saturating_add(w);
-                    updated += 1;
-                }
+                let src = unsafe { &mode.Anonymous.sourceMode };
+                Some((
+                    src.position.x,
+                    src.position.y,
+                    src.width.max(1),
+                    src.height.max(1),
+                ))
+            })
+            .collect();
+        let unscheduled_indices: Vec<usize> = active_mode_indices
+            .iter()
+            .copied()
+            .filter(|idx| !planned_mode_indices.contains(idx))
+            .collect();
+        if !planned_rects.is_empty() && !unscheduled_indices.is_empty() {
+            let mut extra_rects: Vec<(i32, i32, u32, u32)> = unscheduled_indices
+                .iter()
+                .map(|&idx| {
+                    // SAFETY: `active_mode_indices` only contains `DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE`.
+                    let src = unsafe { &modes[idx].Anonymous.sourceMode };
+                    (
+                        src.position.x,
+                        src.position.y,
+                        src.width.max(1),
+                        src.height.max(1),
+                    )
+                })
+                .collect();
+            updated +=
+                super::reconcile_unscheduled_source_positions(&planned_rects, &mut extra_rects);
+            for (idx, rect) in unscheduled_indices.into_iter().zip(extra_rects) {
+                // SAFETY: checked `DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE`.
+                let src = unsafe { &mut modes[idx].Anonymous.sourceMode };
+                src.position = POINTL {
+                    x: rect.0,
+                    y: rect.1,
+                };
             }
         }
         if updated == 0 {
             return Ok(0);
         }
         // Windows requires exactly one active source origin at `(0, 0)`.
-        let has_origin = modes.iter().any(|mode| {
-            if mode.infoType != DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE {
-                return false;
-            }
-            // SAFETY: checked `DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE`.
-            let pos = unsafe { mode.Anonymous.sourceMode.position };
-            pos.x == 0 && pos.y == 0
-        });
-        if !has_origin {
+        let origin_count = active_mode_indices
+            .iter()
+            .filter(|&&idx| {
+                // SAFETY: `active_mode_indices` only contains `DISPLAYCONFIG_MODE_INFO_TYPE_SOURCE`.
+                let pos = unsafe { modes[idx].Anonymous.sourceMode.position };
+                pos.x == 0 && pos.y == 0
+            })
+            .count();
+        if origin_count != 1 {
             tracing::warn!(
-                "skipping SetDisplayConfig because no active display source is anchored at (0, 0)"
+                origin_count,
+                "skipping SetDisplayConfig because active display sources do not have exactly one origin at (0, 0)"
             );
             return Ok(0);
         }
@@ -6628,39 +6944,17 @@ mod tests {
     }
 
     #[test]
-    fn plan_windows_desktop_layout_promotes_highest_actual_refresh_idd_as_windows_primary() {
+    fn plan_windows_desktop_layout_strictly_honors_requested_primary_regardless_of_refresh() {
         let report = DisplayMappingReport {
             request_id: 10,
             entries: vec![
                 // Requested primary (Mac built-in 120Hz IDD)
-                make_layout_entry(0, 111, true, 0, 0, 3024, 1964, 120, 120, true, true),
+                make_layout_entry(0, 111, true, 0, 0, 3024, 1964, 120, 120, true, false),
                 // Physical 4K@60Hz reused for a requested 160Hz screen
-                make_layout_entry(
-                    1,
-                    1,
-                    false,
-                    -2432,
-                    -2160,
-                    3840,
-                    2160,
-                    160,
-                    60,
-                    false,
-                    false,
-                ),
+                make_layout_entry(1, 1, false, -2432, -2160, 3840, 2160, 160, 60, false, true),
                 // Virtual 4K@160Hz IDD screen
                 make_layout_entry(
-                    2,
-                    112,
-                    true,
-                    1408,
-                    -2160,
-                    3840,
-                    2160,
-                    160,
-                    160,
-                    false,
-                    false,
+                    2, 112, true, 1408, -2160, 3840, 2160, 160, 160, false, false,
                 ),
             ],
         };
@@ -6674,30 +6968,28 @@ mod tests {
         };
         let plans = plan_windows_desktop_layout(&report, &actual);
         assert_eq!(plans.len(), 3);
-        // 160Hz IDD promoted to (0, 0) primary.
-        assert_eq!(plans[2].display_id, 112);
-        assert_eq!((plans[2].x, plans[2].y), (0, 0));
-        assert!(plans[2].is_primary);
-        assert_eq!(plans[2].refresh_hz, 160);
-        // 120Hz IDD shifted relative to 160Hz anchor.
-        assert_eq!((plans[0].x, plans[0].y), (-1408, 2160));
-        assert!(!plans[0].is_primary);
-        // 60Hz physical shifted relative to 160Hz anchor, never promoted despite requested 160Hz.
-        assert_eq!((plans[1].x, plans[1].y), (-3840, 0));
+        // Requested primary (120Hz IDD) remains anchored at (0, 0) even with a 160Hz secondary.
+        assert_eq!(plans[0].display_id, 111);
+        assert_eq!((plans[0].x, plans[0].y), (0, 0));
+        assert!(plans[0].is_primary);
+        assert_eq!(plans[0].refresh_hz, 120);
+        // Secondaries preserve exact relative coordinates without overlap.
+        assert_eq!((plans[1].x, plans[1].y), (-2432, -2160));
         assert!(!plans[1].is_primary);
-        assert_eq!(plans[1].refresh_hz, 60);
-        // Zero overlap across all planned rectangles.
-        for i in 0..plans.len() {
-            for j in (i + 1)..plans.len() {
-                let ax2 = i64::from(plans[i].x) + i64::from(plans[i].width);
-                let ay2 = i64::from(plans[i].y) + i64::from(plans[i].height);
-                let bx2 = i64::from(plans[j].x) + i64::from(plans[j].width);
-                let by2 = i64::from(plans[j].y) + i64::from(plans[j].height);
-                let overlap = i64::from(plans[i].x) < bx2
-                    && i64::from(plans[j].x) < ax2
-                    && i64::from(plans[i].y) < by2
-                    && i64::from(plans[j].y) < ay2;
-                assert!(!overlap, "plan {i} overlaps plan {j}: {plans:?}");
+        assert_eq!((plans[2].x, plans[2].y), (1408, -2160));
+        assert!(!plans[2].is_primary);
+        assert_eq!(plans[2].refresh_hz, 160);
+        let rects: Vec<_> = plans
+            .iter()
+            .map(|p| (p.x, p.y, p.width, p.height))
+            .collect();
+        assert!(rects_edge_connected(&rects));
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(
+                    !rects_overlap_i64(rects[i], rects[j]),
+                    "plan {i} overlaps plan {j}: {plans:?}"
+                );
             }
         }
     }
@@ -6748,12 +7040,13 @@ mod tests {
     }
 
     #[test]
-    fn plan_windows_desktop_layout_prefers_virtual_over_physical_on_equal_max_refresh() {
+    fn plan_windows_desktop_layout_does_not_promote_virtual_over_requested_primary_on_max_refresh()
+    {
         let report = DisplayMappingReport {
             request_id: 13,
             entries: vec![
-                make_layout_entry(0, 111, true, 0, 0, 3024, 1964, 120, 120, true, true),
-                make_layout_entry(1, 1, false, -3840, 0, 3840, 2160, 160, 160, false, false),
+                make_layout_entry(0, 111, true, 0, 0, 3024, 1964, 120, 120, true, false),
+                make_layout_entry(1, 1, false, -3840, 0, 3840, 2160, 160, 160, false, true),
                 make_layout_entry(2, 112, true, 3024, 0, 3840, 2160, 160, 160, false, false),
             ],
         };
@@ -6766,21 +7059,33 @@ mod tests {
             privacy_blank_screen: false,
         };
         let plans = plan_windows_desktop_layout(&report, &actual);
-        assert_eq!(plans[2].display_id, 112);
-        assert!(plans[2].is_primary);
-        assert_eq!((plans[2].x, plans[2].y), (0, 0));
+        assert_eq!(plans[0].display_id, 111);
+        assert!(plans[0].is_primary);
+        assert_eq!((plans[0].x, plans[0].y), (0, 0));
         assert!(!plans[1].is_primary);
-        assert!(!plans[0].is_primary);
+        assert!(!plans[2].is_primary);
     }
 
     #[test]
-    fn plan_windows_desktop_layout_keeps_current_os_primary_on_dual_max_refresh_idempotency() {
+    fn plan_windows_desktop_layout_snaps_degraded_sizes_edge_connected_without_gaps_or_overlap() {
+        let mut entry_left =
+            make_layout_entry(1, 1, false, -3840, 0, 3840, 2160, 60, 60, false, false);
+        if let Some(actual) = entry_left.applied.as_mut() {
+            actual.width = 2560;
+            actual.height = 1440;
+        }
+        let mut entry_right =
+            make_layout_entry(2, 112, true, 3024, 0, 3840, 2160, 120, 120, false, false);
+        if let Some(actual) = entry_right.applied.as_mut() {
+            actual.width = 1920;
+            actual.height = 1080;
+        }
         let report = DisplayMappingReport {
-            request_id: 14,
+            request_id: 15,
             entries: vec![
                 make_layout_entry(0, 111, true, 0, 0, 3024, 1964, 120, 120, true, false),
-                make_layout_entry(1, 112, true, -3840, 0, 3840, 2160, 160, 160, false, false),
-                make_layout_entry(2, 113, true, 3024, 0, 3840, 2160, 160, 160, false, true),
+                entry_left,
+                entry_right,
             ],
         };
         let actual = DisplayTopology {
@@ -6792,11 +7097,167 @@ mod tests {
             privacy_blank_screen: false,
         };
         let plans = plan_windows_desktop_layout(&report, &actual);
-        assert_eq!(plans[2].display_id, 113);
-        assert!(plans[2].is_primary);
-        assert_eq!((plans[2].x, plans[2].y), (0, 0));
-        assert!(!plans[1].is_primary);
-        assert!(!plans[0].is_primary);
+        assert_eq!(plans[0].display_id, 111);
+        assert_eq!((plans[0].x, plans[0].y), (0, 0));
+        assert!(plans[0].is_primary);
+        // Degraded left screen snaps flush to x = -2560 (no 1280px gap); right screen touches x = 3024.
+        assert_eq!((plans[1].x, plans[1].y), (-2560, 0));
+        assert_eq!((plans[2].x, plans[2].y), (3024, 0));
+        let rects: Vec<_> = plans
+            .iter()
+            .map(|p| (p.x, p.y, p.width, p.height))
+            .collect();
+        assert!(rects_edge_connected(&rects));
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(!rects_overlap_i64(rects[i], rects[j]));
+            }
+        }
+    }
+
+    #[test]
+    fn reconcile_unscheduled_sources_avoids_origin_conflict_corner_contact_and_gaps() {
+        // T-shaped planned layout: primary at (0,0) and rightmost 4K panel elevated at (1408, -2160).
+        let planned = [
+            (0, 0, 3024, 1964),
+            (-2432, -2160, 3840, 2160),
+            (1408, -2160, 3840, 2160),
+        ];
+        // Extra 0: old physical primary stuck at (0,0). Extra 1: disconnected orphan island.
+        let mut extras = [(0, 0, 1920, 1080), (20_000, 5_000, 1280, 720)];
+        let changed = reconcile_unscheduled_source_positions(&planned, &mut extras);
+        assert_eq!(changed, 2);
+        // Attached flush to rightmost edge (1408 + 3840 = 5248) sharing top y = -2160 (full edge contact).
+        assert_eq!(extras[0], (5248, -2160, 1920, 1080));
+        assert_eq!(extras[1], (5248 + 1920, -2160, 1280, 720));
+        let mut all = planned.to_vec();
+        all.extend_from_slice(&extras);
+        assert!(rects_edge_connected(&all));
+        assert_eq!(
+            all.iter().filter(|&&(x, y, _, _)| x == 0 && y == 0).count(),
+            1
+        );
+        for i in 0..all.len() {
+            for j in (i + 1)..all.len() {
+                assert!(!rects_overlap_i64(all[i], all[j]));
+            }
+        }
+
+        // First extra legitimately occupies the right edge untouched; the second extra conflicts
+        // with (0, 0) and must land after extras[0] (at 3840, 0) rather than overlapping it.
+        let planned_single = [(0, 0, 1920, 1080)];
+        let mut extras_mixed = [(1920, 0, 1920, 1080), (0, 0, 1280, 720)];
+        let changed_mixed = reconcile_unscheduled_source_positions(&planned_single, &mut extras_mixed);
+        assert_eq!(changed_mixed, 1);
+        assert_eq!(extras_mixed[0], (1920, 0, 1920, 1080));
+        assert_eq!(extras_mixed[1], (3840, 0, 1280, 720));
+        let mut all_mixed = planned_single.to_vec();
+        all_mixed.extend_from_slice(&extras_mixed);
+        assert!(rects_edge_connected(&all_mixed));
+        assert_eq!(
+            all_mixed
+                .iter()
+                .filter(|&&(x, y, _, _)| x == 0 && y == 0)
+                .count(),
+            1
+        );
+        for i in 0..all_mixed.len() {
+            for j in (i + 1)..all_mixed.len() {
+                assert!(!rects_overlap_i64(all_mixed[i], all_mixed[j]));
+            }
+        }
+    }
+
+    #[test]
+    fn compute_connected_windows_positions_recovers_connectivity_after_overlap_push() {
+        // Anchor at (0,0) 1920x1080; monitor 1 sits right of anchor but expands to 2560x1440;
+        // monitor 2 sits to the right of monitor 1's requested box (3840, 0) and monitor 3
+        // starts above monitor 1 slightly overlapping on a degraded size, risking detachment.
+        let specs = [
+            (0, 0, 1920, 1080, 1920, 1080),
+            (1920, 0, 1920, 1080, 2560, 1440),
+            (3840, 0, 1920, 1080, 1920, 1080),
+            (2000, -1080, 1920, 1080, 1280, 1024),
+        ];
+        let positions = compute_connected_windows_positions(0, &specs);
+        assert_eq!(positions[0], (0, 0));
+        let rects: Vec<(i32, i32, u32, u32)> = positions
+            .iter()
+            .zip(specs.iter())
+            .map(|(&(x, y), &(_, _, _, _, aw, ah))| (x, y, aw, ah))
+            .collect();
+        assert!(rects_edge_connected(&rects));
+        for i in 0..rects.len() {
+            for j in (i + 1)..rects.len() {
+                assert!(!rects_overlap_i64(rects[i], rects[j]));
+            }
+        }
+
+        // Also exercise the post-overlap-push reconnect branch directly: three monitors where
+        // monitor 2 is originally attached only to monitor 1's bottom edge, and monitor 1's
+        // actual width grows wide enough that pushing overlaps can separate components.
+        let chain_specs = [
+            (0, 0, 1920, 1080, 1920, 1080),
+            (1920, 0, 1000, 1080, 3000, 1080),
+            (1920, 1080, 1000, 1080, 1000, 1080),
+            (2920, 1080, 1000, 1080, 1000, 1080),
+        ];
+        let chain_pos = compute_connected_windows_positions(0, &chain_specs);
+        assert_eq!(chain_pos[0], (0, 0));
+        let chain_rects: Vec<(i32, i32, u32, u32)> = chain_pos
+            .iter()
+            .zip(chain_specs.iter())
+            .map(|(&(x, y), &(_, _, _, _, aw, ah))| (x, y, aw, ah))
+            .collect();
+        assert!(rects_edge_connected(&chain_rects));
+        for i in 0..chain_rects.len() {
+            for j in (i + 1)..chain_rects.len() {
+                assert!(!rects_overlap_i64(chain_rects[i], chain_rects[j]));
+            }
+        }
+    }
+
+    #[test]
+    fn physical_hotplug_commit_updates_arrived_virtual_layout_without_changing_ownership() {
+        let initial = topology(vec![physical_display(0)]);
+        let mut controller = VirtualDisplayController::new(initial).with_dry_run(true);
+        controller.apply_command(create_command()).unwrap();
+        // Promote owned virtual 100 to Appeared via a complete OS commit.
+        let mut arrived_virtual = preexisting_virtual_display(100, false);
+        arrived_virtual.name = r"\\.\DISPLAY2".into();
+        arrived_virtual.desktop_x = 1920;
+        arrived_virtual.desktop_y = 0;
+        arrived_virtual.width = 1920;
+        arrived_virtual.height = 1080;
+        arrived_virtual.is_primary = false;
+        let observed = topology(vec![physical_display(0), arrived_virtual.clone()]);
+        controller.commit_display_topology_with_observed(&observed, observed.clone());
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::Appeared)
+        );
+
+        // User swaps primary on host: virtual 100 moves to (0, 0) primary, physical 0 moves to (-1920, 0).
+        let mut moved_physical = physical_display(0);
+        moved_physical.is_primary = false;
+        moved_physical.desktop_x = -1920;
+        let mut promoted_virtual = arrived_virtual;
+        promoted_virtual.is_primary = true;
+        promoted_virtual.desktop_x = 0;
+        controller
+            .commit_physical_display_topology(topology(vec![moved_physical, promoted_virtual]));
+        assert_eq!(
+            controller.idd_ownership.get(&100),
+            Some(&IddOwnershipState::Appeared)
+        );
+        let virt = controller.find_display(100).expect("virtual 100 present");
+        assert!(virt.is_primary);
+        assert_eq!((virt.desktop_x, virt.desktop_y), (0, 0));
+        assert!(virt.is_virtual_idd);
+        assert_eq!(virt.name, r"\\.\DISPLAY2");
+        let phys = controller.find_display(0).expect("physical 0 present");
+        assert!(!phys.is_primary);
+        assert_eq!((phys.desktop_x, phys.desktop_y), (-1920, 0));
     }
 
     #[test]

@@ -170,6 +170,8 @@ pub struct WinBackend {
     audio: Option<Box<dyn AudioCaptureBackend>>,
     /// Whether audio capture is enabled for this session.
     audio_enabled: bool,
+    /// Token from the newest read-only DXGI observation awaiting confirmation.
+    pending_dxgi_observation_id: Option<u64>,
     /// True when `PRISMADESK_DRY_RUN_INPUT` was set; checked before DXGI topology refreshes
     /// after IDD changes so dry-run sessions do not poll the real desktop.
     _dry_run: bool,
@@ -273,6 +275,7 @@ impl WinBackend {
                 audio: (!dry_run)
                     .then(|| create_best_audio_capturer(AudioCaptureConfig::default())),
                 audio_enabled: !dry_run,
+                pending_dxgi_observation_id: None,
                 _dry_run: dry_run,
                 ffmpeg,
             });
@@ -335,6 +338,7 @@ impl WinBackend {
             clipboard: WinClipboardManager::new().with_dry_run(dry_run),
             audio: (!dry_run).then(|| create_best_audio_capturer(AudioCaptureConfig::default())),
             audio_enabled: !dry_run,
+            pending_dxgi_observation_id: None,
             _dry_run: dry_run,
             ffmpeg,
         })
@@ -1176,32 +1180,23 @@ impl HostBackend for WinBackend {
         }
         match &mut self.capture {
             Capture::Dxgi(dxgi) => {
-                let refresh = dxgi
-                    .refresh_physical_display_topology()
+                let observation = dxgi
+                    .observe_physical_display_topology()
                     .map_err(|err| err.to_string())?;
-                if !refresh.complete {
+                if !observation.complete {
                     return Err(
                         "incomplete physical display topology snapshot; keeping previous topology"
                             .into(),
                     );
                 }
-                Ok(refresh.topology)
+                self.pending_dxgi_observation_id = Some(observation.observation_id);
+                Ok(observation.topology)
             }
             Capture::Gdi(gdi) => gdi.observe_displays(),
         }
     }
 
-    /// Commits a merged physical-topology update without touching IDD lifecycle state.
-    ///
-    /// `topology` already carries the session's virtual IDD descriptors, privacy flag and Seamless
-    /// sandbox markers verbatim. The virtual-display controller is deliberately not committed:
-    /// polling must not advance Confirmed ownership to Appeared, retain or release RemovalPending
-    /// ownership, prune `idd_identities` or pending-create cleanup records, or rebuild virtual
-    /// outputs. Only physical capture bindings are refreshed here: a complete DXGI physical
-    /// refresh prunes disappeared outputs and pending cursors without touching IDD hints or
-    /// clearing `bind_failures` backoff/throttle state, GDI releases removed surfaces/cursor
-    /// state and updates only surfaces that already exist (new outputs allocate lazily on
-    /// configure or capture), and the input mapper is updated from the merged topology.
+    /// Commits a confirmed topology update from polling without modifying IDD ownership lifecycle.
     fn apply_physical_topology(&mut self, topology: DisplayTopology) {
         let previous_physical_ids: BTreeSet<u32> = self
             .topology
@@ -1226,25 +1221,31 @@ impl HostBackend for WinBackend {
         match &mut self.capture {
             Capture::Dxgi(dxgi) => {
                 if !self._dry_run {
-                    // Use the physical refresh entry instead of
-                    // refresh_display_topology_with_idd_identities: physical hotplug does not
-                    // change IDD hints, and this avoids clearing every display's bind_failures
-                    // backoff and warning throttle on each confirmed change. An incomplete read
-                    // leaves existing bindings and lookup tables untouched.
-                    match dxgi.refresh_physical_display_topology() {
-                        Ok(refresh) if refresh.complete => {}
-                        Ok(_) => warn!(
-                            "incomplete DXGI topology snapshot after physical topology change; keeping existing capture bindings"
-                        ),
-                        Err(error) => warn!(
-                            %error,
-                            "failed to refresh DXGI capture bindings after physical topology change"
-                        ),
+                    let committed = self
+                        .pending_dxgi_observation_id
+                        .take()
+                        .is_some_and(|obs_id| {
+                            dxgi.commit_physical_display_observation(obs_id).is_ok()
+                        });
+                    if !committed {
+                        match dxgi.refresh_physical_display_topology() {
+                            Ok(refresh) if refresh.complete => {}
+                            Ok(_) => warn!(
+                                "incomplete DXGI topology snapshot after physical topology change; keeping existing capture bindings"
+                            ),
+                            Err(error) => warn!(
+                                %error,
+                                "failed to refresh DXGI capture bindings after physical topology change"
+                            ),
+                        }
                     }
                 }
             }
             Capture::Gdi(gdi) => gdi.apply_physical_topology(&topology),
         }
+        self.virtual_display
+            .get_mut()
+            .commit_physical_display_topology(topology.clone());
         self.topology = topology;
         self.input
             .lock()
@@ -1579,7 +1580,9 @@ impl HostBackend for WinBackend {
         requests: &[(u32, u32)],
     ) -> Vec<(Result<Vec<EncodedFrame>, VideoCaptureError>, Duration)> {
         let mut unique_ids = BTreeSet::new();
-        let all_unique = requests.iter().all(|&(display_id, _)| unique_ids.insert(display_id));
+        let all_unique = requests
+            .iter()
+            .all(|&(display_id, _)| unique_ids.insert(display_id));
         if requests.len() <= 1 || !matches!(self.capture, Capture::Dxgi(_)) || !all_unique {
             return requests
                 .iter()
@@ -1714,7 +1717,16 @@ impl HostBackend for WinBackend {
                         create_best_encoder(cfg, device_addr as *mut c_void)
                     });
                     let mut out = Vec::with_capacity(handles.len() + 1);
-                    out.push((idx0, did0, tr0, pf0, sf0, cap0, enc_started0.elapsed(), res0));
+                    out.push((
+                        idx0,
+                        did0,
+                        tr0,
+                        pf0,
+                        sf0,
+                        cap0,
+                        enc_started0.elapsed(),
+                        res0,
+                    ));
                     for h in handles {
                         if let Ok(item) = h.join() {
                             out.push(item);
@@ -1736,14 +1748,26 @@ impl HostBackend for WinBackend {
             };
 
             let mut deferred_reports = Vec::new();
-            for (req_idx, display_id, track, pending_force, submit_force, cap_dur, enc_dur, step_res) in
-                encoded_steps
+            for (
+                req_idx,
+                display_id,
+                track,
+                pending_force,
+                submit_force,
+                cap_dur,
+                enc_dur,
+                step_res,
+            ) in encoded_steps
             {
                 let total_elapsed = cap_dur.saturating_add(enc_dur);
                 match step_res {
                     Ok(step) => {
                         if step.fallback_applied {
-                            deferred_reports.push((display_id, track.profile(), track.quality_report()));
+                            deferred_reports.push((
+                                display_id,
+                                track.profile(),
+                                track.quality_report(),
+                            ));
                         }
                         if submit_force {
                             self.keyframe_recovery.force_submitted(display_id);
@@ -2006,6 +2030,7 @@ impl HostBackend for WinBackend {
                 })?;
             }
         }
+        self.pending_dxgi_observation_id = None;
         let virtual_display = self.virtual_display.get_mut();
         let mut topo = virtual_display
             .apply_command(cmd)
@@ -2084,13 +2109,35 @@ impl HostBackend for WinBackend {
                 ));
             };
             if is_reconcile && virtual_display.apply_reconciled_os_layout_and_dpi(&actual) {
-                #[cfg(not(test))]
-                std::thread::sleep(std::time::Duration::from_millis(80));
-                if let Ok(post_refresh) =
-                    dxgi.refresh_display_topology_with_idd_identities_complete(&identities)
-                {
-                    actual = post_refresh.topology;
-                    os_complete = post_refresh.complete;
+                let before_layout = actual.clone();
+                let mut prev_post: Option<DisplayTopology> = None;
+                let mut stable_post = 0_u32;
+                for post_attempt in 0..12 {
+                    #[cfg(not(test))]
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                    if let Ok(post_refresh) =
+                        dxgi.refresh_display_topology_with_idd_identities_complete(&identities)
+                    {
+                        actual = post_refresh.topology;
+                        os_complete = post_refresh.complete;
+                        if virtual_display.reconciled_layout_matches_actual(&actual) {
+                            break;
+                        }
+                        if !same_display_generation(&before_layout, &actual)
+                            && prev_post
+                                .as_ref()
+                                .is_some_and(|prev| same_display_generation(prev, &actual))
+                        {
+                            stable_post += 1;
+                            if stable_post >= 2 {
+                                break;
+                            }
+                        } else {
+                            stable_post = 0;
+                        }
+                        prev_post = Some(actual.clone());
+                    }
+                    let _ = post_attempt;
                 }
             }
             topo = bind_refreshed_dxgi_displays(
@@ -3030,6 +3077,34 @@ unsafe fn read_cursor_icon_shape(cursor: *mut c_void) -> Option<CursorShapePaylo
     }
 }
 
+/// Assigns stable display IDs to GDI monitors keyed by stable `\\.\DISPLAYx` device names so
+/// swapping primary monitors never exchanges display IDs across refreshes.
+fn assign_stable_gdi_display_ids(
+    table: &mut BTreeMap<String, u32>,
+    displays: &mut [DisplayDescriptor],
+) {
+    let mut used: BTreeSet<u32> = table.values().copied().collect();
+    for display in displays.iter_mut() {
+        if !is_stable_gdi_device_name(&display.name) {
+            continue;
+        }
+        if let Some(&existing) = table.get(&display.name) {
+            display.display_id = existing;
+            continue;
+        }
+        let chosen = if !used.contains(&display.display_id) {
+            display.display_id
+        } else {
+            (0..u32::MAX)
+                .find(|candidate| !used.contains(candidate))
+                .unwrap_or(display.display_id)
+        };
+        used.insert(chosen);
+        table.insert(display.name.clone(), chosen);
+        display.display_id = chosen;
+    }
+}
+
 /// Captures each physical monitor individually into its own top-down BGRA DIB surface.
 struct GdiCapture {
     /// Adapter / encoder description recorded in every `DisplayDescriptor`.
@@ -3038,6 +3113,8 @@ struct GdiCapture {
     screen_dc: *mut c_void,
     /// Cached display descriptors from the last `refresh_displays` call.
     displays: Vec<DisplayDescriptor>,
+    /// Session-lifetime stable `\\.\DISPLAYx -> display_id` map across primary swaps.
+    device_display_ids: RefCell<BTreeMap<String, u32>>,
     /// One DIB surface per `display_id`; created lazily by `capture_display` if missing.
     surfaces: BTreeMap<u32, GdiMonitorSurface>,
     /// Per-display remote-cursor fast-path state.
@@ -3111,6 +3188,7 @@ impl GdiCapture {
                 adapter_name: adapter_name.to_string(),
                 screen_dc,
                 displays: Vec::new(),
+                device_display_ids: RefCell::new(BTreeMap::new()),
                 surfaces: BTreeMap::new(),
                 cursor_states: BTreeMap::new(),
                 active_cursor_display: None,
@@ -3144,12 +3222,17 @@ impl GdiCapture {
         if let Some(observed) = &self.observed_topology {
             return Ok(observed.clone());
         }
-        gdi_topology_from_observation(
+        let mut topology = gdi_topology_from_observation(
             &self.adapter_name,
             enumerate_physical_gdi_monitors(),
             gdi_virtual_screen_fallback(),
             PRIVACY_BLANK_ACTIVE.load(Ordering::Acquire),
-        )
+        )?;
+        assign_stable_gdi_display_ids(
+            &mut self.device_display_ids.borrow_mut(),
+            &mut topology.displays,
+        );
+        Ok(topology)
     }
 
     /// Enumerates physical monitors and replaces the cached display list with the result.
@@ -3774,6 +3857,7 @@ mod tests {
             adapter_name: "test-gdi".into(),
             screen_dc: ptr::null_mut(),
             displays: initial.displays.clone(),
+            device_display_ids: RefCell::new(BTreeMap::new()),
             surfaces: BTreeMap::new(),
             cursor_states: BTreeMap::new(),
             active_cursor_display: None,
@@ -3806,6 +3890,7 @@ mod tests {
             clipboard: WinClipboardManager::new().with_dry_run(true),
             audio: None,
             audio_enabled: false,
+            pending_dxgi_observation_id: None,
             _dry_run: true,
             ffmpeg: None,
         };
@@ -5315,6 +5400,7 @@ mod tests {
             clipboard: WinClipboardManager::new().with_dry_run(true),
             audio: None,
             audio_enabled: false,
+            pending_dxgi_observation_id: None,
             _dry_run: true,
             ffmpeg: None,
         }
@@ -6004,6 +6090,7 @@ mod tests {
             adapter_name: "test-gdi".into(),
             screen_dc: ptr::null_mut(),
             displays: vec![display],
+            device_display_ids: RefCell::new(BTreeMap::new()),
             surfaces: BTreeMap::new(),
             cursor_states: BTreeMap::new(),
             active_cursor_display: None,
@@ -6036,6 +6123,7 @@ mod tests {
             clipboard: WinClipboardManager::new().with_dry_run(true),
             audio: None,
             audio_enabled: false,
+            pending_dxgi_observation_id: None,
             _dry_run: true,
             ffmpeg: None,
         }
@@ -6263,6 +6351,7 @@ mod tests {
             adapter_name: "test-gdi".into(),
             screen_dc: ptr::null_mut(),
             displays: vec![left.clone(), right],
+            device_display_ids: RefCell::new(BTreeMap::new()),
             surfaces: BTreeMap::new(),
             cursor_states: BTreeMap::new(),
             active_cursor_display: None,
@@ -6582,6 +6671,7 @@ mod tests {
             adapter_name: "test-gdi".into(),
             screen_dc: ptr::null_mut(),
             displays: vec![physical.clone()],
+            device_display_ids: RefCell::new(BTreeMap::new()),
             surfaces: BTreeMap::new(),
             cursor_states: BTreeMap::new(),
             active_cursor_display: None,
@@ -6703,12 +6793,36 @@ mod tests {
     }
 
     #[test]
+    fn assign_stable_gdi_display_ids_preserves_ids_across_primary_swap() {
+        let mut table = BTreeMap::new();
+        let mut first = vec![
+            win_test_physical_descriptor(0, true, 0, 1920, 1080),
+            win_test_physical_descriptor(1, false, 1920, 1920, 1080),
+        ];
+        first[0].name = r"\\.\DISPLAY1".into();
+        first[1].name = r"\\.\DISPLAY2".into();
+        assign_stable_gdi_display_ids(&mut table, &mut first);
+        assert_eq!((first[0].display_id, first[1].display_id), (0, 1));
+
+        // Primary swap reverses sorted GDI order: DISPLAY2 comes first with index 0.
+        let mut swapped = vec![
+            win_test_physical_descriptor(0, true, 0, 1920, 1080),
+            win_test_physical_descriptor(1, false, -1920, 1920, 1080),
+        ];
+        swapped[0].name = r"\\.\DISPLAY2".into();
+        swapped[1].name = r"\\.\DISPLAY1".into();
+        assign_stable_gdi_display_ids(&mut table, &mut swapped);
+        assert_eq!((swapped[0].display_id, swapped[1].display_id), (1, 0));
+    }
+
+    #[test]
     fn gdi_physical_apply_updates_existing_surfaces_without_preallocating_new_displays() {
         let existing = win_test_physical_descriptor(0, true, 0, 64, 64);
         let mut gdi = GdiCapture {
             adapter_name: "test-gdi".into(),
             screen_dc: ptr::null_mut(),
             displays: vec![existing.clone()],
+            device_display_ids: RefCell::new(BTreeMap::new()),
             surfaces: BTreeMap::new(),
             cursor_states: BTreeMap::new(),
             active_cursor_display: None,

@@ -4683,6 +4683,7 @@ pub(crate) mod viewport_backend {
         input_tx: SatelliteEventSender,
         windows: HashMap<u32, ViewportWindowEntry>,
         show_windows: bool,
+        excluded_monitor_device_id: Option<u64>,
         next_generation: u64,
         next_lifecycle: u64,
         keyframe_requests: Vec<(u16, u32, u64)>,
@@ -4738,6 +4739,7 @@ pub(crate) mod viewport_backend {
                 input_tx: SatelliteEventSender::new(input_tx),
                 windows: HashMap::new(),
                 show_windows: true,
+                excluded_monitor_device_id: None,
                 next_generation: 1,
                 next_lifecycle: 1,
                 keyframe_requests: Vec::new(),
@@ -4767,12 +4769,34 @@ pub(crate) mod viewport_backend {
             lc
         }
 
+        pub fn set_excluded_monitor_device_id(&mut self, device_id: Option<u64>) {
+            self.excluded_monitor_device_id = device_id;
+        }
+
         fn current_monitors(&self) -> Vec<LocalMonitorRect> {
-            #[cfg(test)]
-            if let Some(monitors) = &self.monitors_override {
-                return monitors.clone();
+            let base = {
+                #[cfg(test)]
+                if let Some(monitors) = &self.monitors_override {
+                    monitors.clone()
+                } else {
+                    local_monitors()
+                }
+                #[cfg(not(test))]
+                {
+                    local_monitors()
+                }
+            };
+            if let Some(excluded_id) = self.excluded_monitor_device_id {
+                let filtered: Vec<LocalMonitorRect> = base
+                    .iter()
+                    .copied()
+                    .filter(|monitor| monitor.device_id != excluded_id)
+                    .collect();
+                if !filtered.is_empty() {
+                    return filtered;
+                }
             }
-            local_monitors()
+            base
         }
 
         pub fn set_show_windows(&mut self, show: bool) {
@@ -5600,6 +5624,14 @@ impl SatelliteWindowManager {
     /// ascending.
     pub fn active_display_ids(&self) -> Vec<u32> {
         self.inner.active_display_ids()
+    }
+
+    /// Excludes the local monitor currently hosting the ROOT projection window so secondary
+    /// egui viewport windows never stack onto the primary screen when no `DisplayMappingReport`
+    /// is available (falls back to all monitors on single-display setups).
+    #[cfg(not(windows))]
+    pub fn set_excluded_monitor_device_id(&mut self, device_id: Option<u64>) {
+        self.inner.set_excluded_monitor_device_id(device_id);
     }
 
     /// Returns active viewport-backed satellite window snapshots (always empty on Windows, which
@@ -7599,6 +7631,79 @@ mod tests {
             .expect("replace on moved monitor");
         assert_ne!(mgr.window_lifecycle(0).unwrap(), lc1);
         assert_eq!(mgr.viewport_windows()[0].monitor.work_left, 1920);
+    }
+
+    #[test]
+    fn viewport_backend_excludes_root_monitor_without_report_and_keeps_single_display() {
+        let mon = |id: u64, x: i32, w: u32, h: u32, primary: bool| LocalMonitorRect {
+            device_id: id,
+            left: x,
+            top: 0,
+            right: x + w as i32,
+            bottom: h as i32,
+            work_left: x,
+            work_top: 0,
+            work_right: x + w as i32,
+            work_bottom: h as i32,
+            is_primary: primary,
+            os_monitor_index: Some(id as usize),
+        };
+
+        // Dual monitor: [Primary(1), Secondary(2)] with no DisplayMappingReport.
+        let (tx, _rx) = mpsc::channel();
+        let mut dual = viewport_backend::ViewportInnerManager::new(tx);
+        dual.set_monitors_override(vec![mon(1, 0, 1920, 1080, true), mon(2, 1920, 2560, 1440, false)]);
+        dual.set_excluded_monitor_device_id(Some(1));
+        dual.sync_topology(&[test_desc(100, 1920, 0, 2560, 1440)], None, |_| (1, 1), false)
+            .expect("dual secondary sync");
+        let dual_wins = dual.viewport_windows();
+        assert_eq!(dual_wins.len(), 1);
+        assert_eq!(dual_wins[0].monitor.device_id, 2);
+
+        // Triple monitor: [Left(1), CenterPrimary(2), Right(3)] with no DisplayMappingReport.
+        let (tx3, _rx3) = mpsc::channel();
+        let mut triple = viewport_backend::ViewportInnerManager::new(tx3);
+        triple.set_monitors_override(vec![
+            mon(1, -1920, 1920, 1080, false),
+            mon(2, 0, 3024, 1964, true),
+            mon(3, 3024, 2560, 1440, false),
+        ]);
+        triple.set_excluded_monitor_device_id(Some(2));
+        triple
+            .sync_topology(
+                &[
+                    test_desc(10, -1920, 0, 1920, 1080),
+                    test_desc(30, 3024, 0, 2560, 1440),
+                ],
+                None,
+                |did| (did as u16, 1),
+                false,
+            )
+            .expect("triple secondary sync");
+        let triple_wins = triple.viewport_windows();
+        assert_eq!(triple_wins.len(), 2);
+        let mon_for = |did: u32| {
+            triple_wins
+                .iter()
+                .find(|w| w.display_id == did)
+                .expect("window present")
+                .monitor
+                .device_id
+        };
+        assert_eq!(mon_for(10), 1);
+        assert_eq!(mon_for(30), 3);
+
+        // Single monitor: excluding the only monitor safely falls back instead of returning empty.
+        let (tx1, _rx1) = mpsc::channel();
+        let mut single = viewport_backend::ViewportInnerManager::new(tx1);
+        single.set_monitors_override(vec![mon(1, 0, 1920, 1080, true)]);
+        single.set_excluded_monitor_device_id(Some(1));
+        single
+            .sync_topology(&[test_desc(100, 0, 0, 1920, 1080)], None, |_| (1, 1), false)
+            .expect("single monitor fallback");
+        let single_wins = single.viewport_windows();
+        assert_eq!(single_wins.len(), 1);
+        assert_eq!(single_wins[0].monitor.device_id, 1);
     }
 
     #[test]
