@@ -499,7 +499,9 @@ pub struct DesktopPlacementPlan {
     pub width: u32,
     /// Actual OS output height in pixels.
     pub height: u32,
-    /// Whether this output is the requested primary monitor.
+    /// Actual OS output refresh rate in Hz (`current.refresh_hz`).
+    pub refresh_hz: u16,
+    /// Whether this output is the planned Windows OS primary monitor (anchored at `(0, 0)`).
     pub is_primary: bool,
     /// Quantized Windows DPI scaling percentage (member of [`WINDOWS_DPI_SCALE_TABLE`]).
     pub target_dpi_percent: u16,
@@ -535,8 +537,52 @@ pub fn compute_dpi_relative_step(
     (desired_rel != cur_rel).then_some(desired_rel)
 }
 
-/// Plans non-overlapping Win32 desktop positions (primary shifted to `(0, 0)`) and quantized DPI
-/// tiers from a pending [`DisplayMappingReport`] and observed OS [`DisplayTopology`].
+/// Selects `(requested_anchor_idx, selected_anchor_idx)` for anchoring Windows `(0, 0)`.
+///
+/// If the requested primary monitor already runs at the highest actual OS refresh rate, it is
+/// kept as the anchor. Otherwise the highest-refresh output is promoted so Windows DWM and
+/// Chromium `VSyncThreadWin` tick at the fastest active panel rate, preferring virtual IDD
+/// outputs (no physical mode risk) and the current OS primary monitor for idempotency.
+fn select_windows_primary_anchor(
+    plans: &[DesktopPlacementPlan],
+    actual: &DisplayTopology,
+) -> (usize, usize) {
+    let requested_anchor_idx = plans
+        .iter()
+        .position(|p| p.is_primary)
+        .or_else(|| {
+            actual
+                .displays
+                .iter()
+                .find(|d| d.is_primary)
+                .and_then(|prim| plans.iter().position(|p| p.display_id == prim.display_id))
+        })
+        .unwrap_or(0);
+    let max_refresh_hz = plans.iter().map(|p| p.refresh_hz).max().unwrap_or(0);
+    if plans[requested_anchor_idx].refresh_hz >= max_refresh_hz {
+        return (requested_anchor_idx, requested_anchor_idx);
+    }
+    let actual_is_primary = |display_id: u32| {
+        actual
+            .displays
+            .iter()
+            .any(|d| d.display_id == display_id && d.is_primary)
+    };
+    let selected_anchor_idx = (0..plans.len())
+        .filter(|&idx| plans[idx].refresh_hz == max_refresh_hz)
+        .min_by_key(|&idx| {
+            (
+                !plans[idx].is_virtual_idd,
+                !actual_is_primary(plans[idx].display_id),
+                idx,
+            )
+        })
+        .unwrap_or(requested_anchor_idx);
+    (requested_anchor_idx, selected_anchor_idx)
+}
+
+/// Plans non-overlapping Win32 desktop positions (highest-refresh anchor shifted to `(0, 0)`) and
+/// quantized DPI tiers from a pending [`DisplayMappingReport`] and observed OS [`DisplayTopology`].
 ///
 /// Reuses [`VirtualDisplayController::assign_outputs_one_to_one`] so renumbered physical outputs
 /// whose device names still match are paired identically to report revalidation.
@@ -544,6 +590,14 @@ pub fn plan_windows_desktop_layout(
     report: &DisplayMappingReport,
     actual: &DisplayTopology,
 ) -> Vec<DesktopPlacementPlan> {
+    plan_windows_desktop_layout_with_anchor(report, actual).0
+}
+
+/// Internal layout planner returning both placement plans and `(requested_idx, selected_idx)`.
+fn plan_windows_desktop_layout_with_anchor(
+    report: &DisplayMappingReport,
+    actual: &DisplayTopology,
+) -> (Vec<DesktopPlacementPlan>, Option<(usize, usize)>) {
     let candidates: Vec<&prismadesk_proto::DisplayMappingEntry> = report
         .entries
         .iter()
@@ -569,24 +623,18 @@ pub fn plan_windows_desktop_layout(
             y: entry.requested.desktop_y,
             width: current.width.max(1),
             height: current.height.max(1),
+            refresh_hz: current.refresh_hz,
             is_primary: entry.requested.is_primary,
             target_dpi_percent: quantize_windows_dpi_percent(entry.requested.dpi_scale_percent),
         });
     }
     if plans.is_empty() {
-        return plans;
+        return (plans, None);
     }
-    let anchor_idx = plans
-        .iter()
-        .position(|p| p.is_primary)
-        .or_else(|| {
-            actual
-                .displays
-                .iter()
-                .find(|d| d.is_primary)
-                .and_then(|prim| plans.iter().position(|p| p.display_id == prim.display_id))
-        })
-        .unwrap_or(0);
+    let (requested_anchor_idx, anchor_idx) = select_windows_primary_anchor(&plans, actual);
+    for (idx, plan) in plans.iter_mut().enumerate() {
+        plan.is_primary = idx == anchor_idx;
+    }
     let shift_x = plans[anchor_idx].x;
     let shift_y = plans[anchor_idx].y;
     for plan in &mut plans {
@@ -645,7 +693,7 @@ pub fn plan_windows_desktop_layout(
             break;
         }
     }
-    plans
+    (plans, Some((requested_anchor_idx, anchor_idx)))
 }
 
 /// RAII guard that snapshots each physical monitor's original `DEVMODEW` before any session mode
@@ -1109,9 +1157,24 @@ impl VirtualDisplayController {
             let Some(report) = self.pending_display_mapping_report.as_ref() else {
                 return false;
             };
-            let plans = plan_windows_desktop_layout(report, actual);
+            let (plans, anchor_pair) = plan_windows_desktop_layout_with_anchor(report, actual);
             if plans.is_empty() {
                 return false;
+            }
+            if let Some((requested_idx, selected_idx)) = anchor_pair
+                && requested_idx != selected_idx
+            {
+                let req = &plans[requested_idx];
+                let sel = &plans[selected_idx];
+                info!(
+                    promoted_display_id = sel.display_id,
+                    promoted_device = %sel.device_name,
+                    promoted_refresh_hz = sel.refresh_hz,
+                    requested_primary_display_id = req.display_id,
+                    requested_primary_device = %req.device_name,
+                    requested_primary_refresh_hz = req.refresh_hz,
+                    "auto-promoted highest-refresh display as Windows primary monitor"
+                );
             }
             let mut safe_plans = Vec::with_capacity(plans.len());
             for plan in plans {
@@ -6517,6 +6580,223 @@ mod tests {
         assert_eq!(plans[0].display_id, 42);
         assert_eq!(plans[0].device_name, "\\\\.\\DISPLAY1");
         assert_eq!((plans[0].x, plans[0].y), (0, 0));
+    }
+
+    fn make_layout_entry(
+        idx: u32,
+        did: u32,
+        is_virtual_idd: bool,
+        req_x: i32,
+        req_y: i32,
+        req_w: u32,
+        req_h: u32,
+        req_hz: u16,
+        actual_hz: u16,
+        requested_primary: bool,
+        actual_primary: bool,
+    ) -> prismadesk_proto::DisplayMappingEntry {
+        prismadesk_proto::DisplayMappingEntry {
+            display_index: idx,
+            requested: ClientMonitorSpec {
+                display_index: idx,
+                desktop_x: req_x,
+                desktop_y: req_y,
+                width: req_w,
+                height: req_h,
+                refresh_hz: req_hz,
+                dpi_scale_percent: 200,
+                is_primary: requested_primary,
+            },
+            applied: Some(DisplayDescriptor {
+                display_id: did,
+                name: format!("\\\\.\\DISPLAY{did}"),
+                gpu_adapter_name: "gpu".into(),
+                is_primary: actual_primary,
+                is_virtual_idd,
+                is_seamless_sandbox: false,
+                desktop_x: 0,
+                desktop_y: 0,
+                width: req_w,
+                height: req_h,
+                refresh_hz: actual_hz,
+                dpi_scale_percent: 200,
+                hdr_enabled: false,
+            }),
+            status: DisplayMappingStatus::Degraded,
+            detail: String::new(),
+        }
+    }
+
+    #[test]
+    fn plan_windows_desktop_layout_promotes_highest_actual_refresh_idd_as_windows_primary() {
+        let report = DisplayMappingReport {
+            request_id: 10,
+            entries: vec![
+                // Requested primary (Mac built-in 120Hz IDD)
+                make_layout_entry(0, 111, true, 0, 0, 3024, 1964, 120, 120, true, true),
+                // Physical 4K@60Hz reused for a requested 160Hz screen
+                make_layout_entry(
+                    1,
+                    1,
+                    false,
+                    -2432,
+                    -2160,
+                    3840,
+                    2160,
+                    160,
+                    60,
+                    false,
+                    false,
+                ),
+                // Virtual 4K@160Hz IDD screen
+                make_layout_entry(
+                    2,
+                    112,
+                    true,
+                    1408,
+                    -2160,
+                    3840,
+                    2160,
+                    160,
+                    160,
+                    false,
+                    false,
+                ),
+            ],
+        };
+        let actual = DisplayTopology {
+            displays: report
+                .entries
+                .iter()
+                .filter_map(|e| e.applied.clone())
+                .collect(),
+            privacy_blank_screen: false,
+        };
+        let plans = plan_windows_desktop_layout(&report, &actual);
+        assert_eq!(plans.len(), 3);
+        // 160Hz IDD promoted to (0, 0) primary.
+        assert_eq!(plans[2].display_id, 112);
+        assert_eq!((plans[2].x, plans[2].y), (0, 0));
+        assert!(plans[2].is_primary);
+        assert_eq!(plans[2].refresh_hz, 160);
+        // 120Hz IDD shifted relative to 160Hz anchor.
+        assert_eq!((plans[0].x, plans[0].y), (-1408, 2160));
+        assert!(!plans[0].is_primary);
+        // 60Hz physical shifted relative to 160Hz anchor, never promoted despite requested 160Hz.
+        assert_eq!((plans[1].x, plans[1].y), (-3840, 0));
+        assert!(!plans[1].is_primary);
+        assert_eq!(plans[1].refresh_hz, 60);
+        // Zero overlap across all planned rectangles.
+        for i in 0..plans.len() {
+            for j in (i + 1)..plans.len() {
+                let ax2 = i64::from(plans[i].x) + i64::from(plans[i].width);
+                let ay2 = i64::from(plans[i].y) + i64::from(plans[i].height);
+                let bx2 = i64::from(plans[j].x) + i64::from(plans[j].width);
+                let by2 = i64::from(plans[j].y) + i64::from(plans[j].height);
+                let overlap = i64::from(plans[i].x) < bx2
+                    && i64::from(plans[j].x) < ax2
+                    && i64::from(plans[i].y) < by2
+                    && i64::from(plans[j].y) < ay2;
+                assert!(!overlap, "plan {i} overlaps plan {j}: {plans:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn plan_windows_desktop_layout_keeps_requested_primary_when_already_highest_or_tied() {
+        // Equal refresh rates (both 120Hz): keep requested primary.
+        let tied = DisplayMappingReport {
+            request_id: 11,
+            entries: vec![
+                make_layout_entry(0, 111, true, 0, 0, 3024, 1964, 120, 120, true, true),
+                make_layout_entry(1, 112, true, 3024, 0, 3840, 2160, 120, 120, false, false),
+            ],
+        };
+        let tied_actual = DisplayTopology {
+            displays: tied
+                .entries
+                .iter()
+                .filter_map(|e| e.applied.clone())
+                .collect(),
+            privacy_blank_screen: false,
+        };
+        let tied_plans = plan_windows_desktop_layout(&tied, &tied_actual);
+        assert_eq!((tied_plans[0].x, tied_plans[0].y), (0, 0));
+        assert!(tied_plans[0].is_primary);
+        assert!(!tied_plans[1].is_primary);
+
+        // Requested primary already fastest (160Hz physical vs 120Hz virtual): keep requested.
+        let fastest = DisplayMappingReport {
+            request_id: 12,
+            entries: vec![
+                make_layout_entry(0, 1, false, 0, 0, 3840, 2160, 160, 160, true, true),
+                make_layout_entry(1, 111, true, 3840, 0, 3024, 1964, 120, 120, false, false),
+            ],
+        };
+        let fastest_actual = DisplayTopology {
+            displays: fastest
+                .entries
+                .iter()
+                .filter_map(|e| e.applied.clone())
+                .collect(),
+            privacy_blank_screen: false,
+        };
+        let fastest_plans = plan_windows_desktop_layout(&fastest, &fastest_actual);
+        assert_eq!((fastest_plans[0].x, fastest_plans[0].y), (0, 0));
+        assert!(fastest_plans[0].is_primary);
+        assert!(!fastest_plans[1].is_primary);
+    }
+
+    #[test]
+    fn plan_windows_desktop_layout_prefers_virtual_over_physical_on_equal_max_refresh() {
+        let report = DisplayMappingReport {
+            request_id: 13,
+            entries: vec![
+                make_layout_entry(0, 111, true, 0, 0, 3024, 1964, 120, 120, true, true),
+                make_layout_entry(1, 1, false, -3840, 0, 3840, 2160, 160, 160, false, false),
+                make_layout_entry(2, 112, true, 3024, 0, 3840, 2160, 160, 160, false, false),
+            ],
+        };
+        let actual = DisplayTopology {
+            displays: report
+                .entries
+                .iter()
+                .filter_map(|e| e.applied.clone())
+                .collect(),
+            privacy_blank_screen: false,
+        };
+        let plans = plan_windows_desktop_layout(&report, &actual);
+        assert_eq!(plans[2].display_id, 112);
+        assert!(plans[2].is_primary);
+        assert_eq!((plans[2].x, plans[2].y), (0, 0));
+        assert!(!plans[1].is_primary);
+        assert!(!plans[0].is_primary);
+    }
+
+    #[test]
+    fn plan_windows_desktop_layout_keeps_current_os_primary_on_dual_max_refresh_idempotency() {
+        let report = DisplayMappingReport {
+            request_id: 14,
+            entries: vec![
+                make_layout_entry(0, 111, true, 0, 0, 3024, 1964, 120, 120, true, false),
+                make_layout_entry(1, 112, true, -3840, 0, 3840, 2160, 160, 160, false, false),
+                make_layout_entry(2, 113, true, 3024, 0, 3840, 2160, 160, 160, false, true),
+            ],
+        };
+        let actual = DisplayTopology {
+            displays: report
+                .entries
+                .iter()
+                .filter_map(|e| e.applied.clone())
+                .collect(),
+            privacy_blank_screen: false,
+        };
+        let plans = plan_windows_desktop_layout(&report, &actual);
+        assert_eq!(plans[2].display_id, 113);
+        assert!(plans[2].is_primary);
+        assert_eq!((plans[2].x, plans[2].y), (0, 0));
+        assert!(!plans[1].is_primary);
+        assert!(!plans[0].is_primary);
     }
 
     #[test]

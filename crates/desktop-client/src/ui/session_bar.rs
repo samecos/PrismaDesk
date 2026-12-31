@@ -738,7 +738,7 @@ impl DesktopApp {
                             });
                             ui.horizontal_wrapped(|ui| {
                                 ui.label("最高帧率");
-                                for fps in [60_u16, 120, 144, 240, 360] {
+                                for fps in [60_u16, 120, 144, 160, 240, 360] {
                                     if ui
                                         .selectable_label(
                                             self.cfg.max_fps == fps,

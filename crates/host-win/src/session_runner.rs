@@ -187,7 +187,7 @@ impl Default for HostConfig {
             cluster_key: None,
             access_password: None,
             default_quality: EncodeQualityMode::VisualLossless444,
-            target_fps: 120,
+            target_fps: 160,
             max_bitrate_kbps: 150_000,
             fec_overhead_percent: 20,
             retransmit_cache_size: 2048,
@@ -2308,7 +2308,7 @@ fn refresh_provisional_idd_topology(
             }
         }
     }
-    let Some((actual, os_complete)) = refreshed else {
+    let Some((mut actual, mut os_complete)) = refreshed else {
         let _ = virtual_display.take_display_mapping_report();
         // Any IDD command entering a failure finish first attempts one no-output
         // revalidation/reclaim, including reconciliation requests. Unreported created outputs
@@ -2335,6 +2335,16 @@ fn refresh_provisional_idd_topology(
             Err(error) => Err(IddRefreshError::ValidationFailed { error, evidence }),
         };
     };
+    if virtual_display.apply_reconciled_os_layout_and_dpi(&actual) {
+        #[cfg(not(test))]
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        if let Ok(post_refresh) =
+            capture.refresh_display_topology_with_idd_identities_complete(identities)
+        {
+            actual = post_refresh.topology;
+            os_complete = post_refresh.complete;
+        }
+    }
     let refreshed = complete_refreshed_idd_update(
         virtual_display,
         capture,
@@ -2506,7 +2516,7 @@ async fn finish_pending_idd_command_off_lock(
             }
         }
     }
-    let Some((actual, os_complete)) = refreshed else {
+    let Some((mut actual, mut os_complete)) = refreshed else {
         let finish = {
             let mut guard = engine.lock();
             // Capture is not held by this task when the refresh phase fails; still run one
@@ -2521,6 +2531,26 @@ async fn finish_pending_idd_command_off_lock(
             .sanitize_seamless_sandbox_launch_actions(&mut actions, false);
         return Ok(actions);
     };
+    if context.reconcile_request.is_some() {
+        let layout_changed = {
+            let mut guard = engine.lock();
+            guard
+                .virtual_display
+                .apply_reconciled_os_layout_and_dpi(&actual)
+        };
+        if layout_changed {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            if let Ok(Ok(post_refresh)) = tokio::time::timeout(
+                IDD_REFRESH_ATTEMPT_TIMEOUT,
+                refresh_idd_topology_attempt_off_lock(capture_handle, &identities),
+            )
+            .await
+            {
+                actual = post_refresh.topology;
+                os_complete = post_refresh.complete;
+            }
+        }
+    }
     finish_pending_idd_refreshed_off_lock(
         engine,
         &context,

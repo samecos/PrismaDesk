@@ -5342,7 +5342,7 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
     state.all_tracks_failure_defer_started = None;
     state.end_physical_topology_confirmation();
     if state.streaming {
-        state.update_streaming(media_tx, settings.target_fps);
+        state.update_streaming(media_tx, effective_fps);
     }
     Ok(())
 }
@@ -18833,5 +18833,66 @@ mod tests {
         assert_eq!(batch.len(), 2);
         assert_eq!(batch[0].0.as_ref().unwrap()[0].frame_id, 1);
         assert_eq!(batch[1].0.as_ref().unwrap()[0].frame_id, 2);
+    }
+
+    #[tokio::test]
+    async fn sync_tracks_uses_stream_control_effective_fps_when_streaming() {
+        let info = single_physical_display_info();
+        let (params, _) = test_params(0xE060_0099, "Secret99");
+        let mut settings = (*params.settings).clone();
+        settings.target_fps = 160;
+        let (media_tx, media_rx) = std_mpsc::channel();
+        let (ctl_tx, mut ctl_rx) = mpsc::unbounded_channel();
+        let mut state = test_state(
+            &info,
+            direct_ip(99),
+            Arc::new(Mutex::new(AuthThrottle::new())),
+        );
+        state.authenticated = true;
+        state.capabilities_ready = true;
+        state.streaming = true;
+        state.view_mode = f05_desktop_mode();
+        state.stream_control = Some(StreamControlState {
+            max_total_bitrate_kbps: 20_000,
+            target_fps: 120,
+            quality_mode: EncodeQualityMode::VisualLossless444,
+            prefer_yuv420: false,
+        });
+
+        let sync_fut = sync_tracks(&mut state, &settings, &media_tx, &ctl_tx);
+        let responder = tokio::task::spawn_blocking(move || {
+            let mut streaming_fps = Vec::new();
+            let mut configure_fps = Vec::new();
+            while let Ok(cmd) = media_rx.recv_timeout(Duration::from_secs(2)) {
+                match cmd {
+                    MediaCmd::Configure {
+                        target_fps,
+                        max_bitrate_kbps,
+                        reply,
+                        ..
+                    } => {
+                        configure_fps.push(target_fps);
+                        let mut profile = e10_profile(VideoCodec::Hevc, ChromaFormat::Yuv444Native);
+                        profile.target_fps = target_fps;
+                        profile.max_bitrate_kbps = max_bitrate_kbps;
+                        let _ = reply.send(Ok(profile));
+                    }
+                    MediaCmd::SetStreaming { fps, .. } => {
+                        streaming_fps.push(fps);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            (configure_fps, streaming_fps)
+        });
+
+        sync_fut
+            .await
+            .expect("sync_tracks should preserve stream_control effective_fps");
+        while ctl_rx.try_recv().is_ok() {}
+        let (configure_fps, streaming_fps) = responder.await.expect("media responder");
+        assert_eq!(configure_fps, vec![120]);
+        assert_eq!(streaming_fps, vec![120]);
     }
 }
