@@ -49,6 +49,9 @@ mod input;
 mod input_target;
 /// Native local-display enumeration used when reconciling the host topology.
 mod local_displays;
+/// macOS zero-copy IOSurface-backed `GL_TEXTURE_RECTANGLE` presenter for `egui_glow`.
+#[cfg(target_os = "macos")]
+mod macos_gl_surface;
 /// Shared Media Foundation start-up, device manager and hardware transform lookup.
 #[cfg(windows)]
 mod mf;

@@ -24,11 +24,12 @@
 //! [`supports_av1_420_hw`], [`supports_av1_444_hw`], [`supports_metal_dual_nv12`]) are cached
 //! once per process.
 
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -96,6 +97,9 @@ const DUAL_MAX_NON_KEYFRAME_ERRORS: u32 = 45;
 /// Maximum consecutive superseded intermediate frames decoded with `Frame_DoNotOutputFrame`
 /// before forcing a visible output frame.
 const MAX_CONSECUTIVE_SKIPPED_OUTPUTS: u32 = 3;
+
+/// Maximum in-flight single-stream asynchronous VideoToolbox decode calls overlapped with Metal.
+const MAX_SINGLE_IN_FLIGHT: usize = 2;
 
 /// Maximum number of unpaired Dual-NV12 callback images retained per substream.
 const DUAL_PAIR_CACHE_LIMIT: usize = 8;
@@ -314,6 +318,7 @@ struct VtStreamDecoder {
 }
 
 /// Newest callback image together with whether this decode call produced it.
+#[allow(dead_code)]
 struct DecodedImage {
     /// Retained image callback result.
     image: CFRetained<CVImageBuffer>,
@@ -562,6 +567,7 @@ impl VtStreamDecoder {
     ///
     /// Returns an error when the sample buffer cannot be created, `decode_frame` returns a
     /// non-zero OSStatus, or the callback reported an error without producing a frame.
+    #[allow(dead_code)]
     fn decode_image(
         &mut self,
         codec: VideoCodec,
@@ -681,6 +687,26 @@ impl VtStreamDecoder {
             return Err(format!("VideoToolbox 回调错误（OSStatus {code}）"));
         }
         Ok(images)
+    }
+
+    /// Waits until all asynchronous decode calls submitted to this session have completed.
+    fn flush_async(&mut self) {
+        // SAFETY: `self.session` is live for the lifetime of `VtStreamDecoder`.
+        unsafe {
+            self.session.wait_for_asynchronous_frames();
+        }
+    }
+
+    /// Waits up to `timeout` for the next callback item produced by an asynchronous decode call.
+    fn recv_callback_timeout(
+        &mut self,
+        timeout: Duration,
+    ) -> Result<Option<(u64, Result<CFRetained<CVImageBuffer>, i32>)>, ()> {
+        match self.frames.recv_timeout(timeout) {
+            Ok(item) => Ok(Some(item)),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err(()),
+        }
     }
 
     /// Wraps `sample_bytes` in a `CMBlockBuffer` and a one-sample `CMSampleBuffer` with the
@@ -1043,6 +1069,284 @@ fn is_newer_frame_id(candidate: u32, reference: u32) -> bool {
     candidate != reference && candidate.wrapping_sub(reference) < (u32::MAX / 2)
 }
 
+#[derive(Debug, Clone)]
+struct PendingSingleFrame {
+    submission: u64,
+    track_id: u16,
+    frame_id: u32,
+    width: u32,
+    height: u32,
+    codec: VideoCodec,
+    chroma: ChromaFormat,
+    submitted_at: Instant,
+}
+
+/// Converts and publishes one single-stream decoded `CVImageBuffer` (preferring macOS zero-copy
+/// IOSurface output when enabled on `slot`).
+#[allow(clippy::too_many_arguments)]
+fn publish_single_image(
+    metal: &mut Option<MetalConverter>,
+    slot: &Arc<FrameSlot>,
+    hardware: bool,
+    color_hint: ColorHint,
+    meta: &PendingSingleFrame,
+    img: &CVImageBuffer,
+    from_current_submission: bool,
+    vt_us: u32,
+) -> Result<(), String> {
+    let (publish_track, publish_frame, capture_pts_us) = if from_current_submission {
+        (
+            meta.track_id,
+            meta.frame_id,
+            slot.lookup_pts_hint(meta.track_id, meta.frame_id),
+        )
+    } else {
+        // Delayed or unmatched picture keeps its track id while leaving frame id / PTS unknown.
+        (meta.track_id, 0, 0)
+    };
+    let pf_code = CVPixelBufferGetPixelFormatType(img);
+    if let Some(conv) = metal.as_mut() {
+        let csc_started = Instant::now();
+        let mode_label = format!(
+            "VideoToolbox {} + Metal ({:?}/{:?})",
+            if hardware { "硬解" } else { "解码" },
+            meta.codec,
+            meta.chroma
+        );
+        if slot.gpu_surface_enabled() {
+            let gpu_target = slot
+                .checkout_gpu_frame(meta.width, meta.height)
+                .map(Ok)
+                .unwrap_or_else(|| conv.allocate_iosurface_frame(meta.width, meta.height).map(Arc::new));
+            match gpu_target.and_then(|target| {
+                conv.convert_single_to_iosurface(
+                    img,
+                    meta.width,
+                    meta.height,
+                    color_hint,
+                    &target,
+                )
+                .map(|()| target)
+            }) {
+                Ok(target) => {
+                    let csc_us = csc_started.elapsed().as_micros() as u32;
+                    let total_us = meta.submitted_at.elapsed().as_micros() as u32;
+                    debug!(
+                        track_id = meta.track_id,
+                        frame_id = meta.frame_id,
+                        width = meta.width,
+                        height = meta.height,
+                        pf = fourcc_label(pf_code),
+                        vt_us,
+                        csc_us,
+                        total_us,
+                        zerocopy = true,
+                        "VideoToolbox frame timing"
+                    );
+                    slot.set_decoder_info(mode_label, hardware, fourcc_label(pf_code));
+                    slot.record_decode_us(total_us);
+                    slot.publish_gpu_frame_with_meta(
+                        publish_track,
+                        publish_frame,
+                        capture_pts_us,
+                        target,
+                    );
+                    return Ok(());
+                }
+                Err(err) => {
+                    warn!("macOS zero-copy Metal IOSurface output failed ({err}); falling back to CPU ColorImage");
+                }
+            }
+        }
+        let conv_res = if let Some(mut recycled) = slot.checkout_image(meta.width, meta.height) {
+            conv.convert_single_into_color32_slice(
+                img,
+                meta.width,
+                meta.height,
+                color_hint,
+                recycled.pixels_mut(),
+            )
+            .map(|()| recycled)
+        } else {
+            let mut pixels = Vec::new();
+            conv.convert_single_into_color32(
+                img,
+                meta.width,
+                meta.height,
+                color_hint,
+                &mut pixels,
+            )
+            .map(|()| egui::ColorImage::new([meta.width as usize, meta.height as usize], pixels))
+        };
+        let csc_us = csc_started.elapsed().as_micros() as u32;
+        let color_image = conv_res?;
+        let total_us = meta.submitted_at.elapsed().as_micros() as u32;
+        debug!(
+            track_id = meta.track_id,
+            frame_id = meta.frame_id,
+            width = meta.width,
+            height = meta.height,
+            pf = fourcc_label(pf_code),
+            vt_us,
+            csc_us,
+            total_us,
+            zerocopy = false,
+            "VideoToolbox frame timing"
+        );
+        slot.set_decoder_info(mode_label, hardware, fourcc_label(pf_code));
+        slot.record_decode_us(total_us);
+        slot.publish_color_image_with_meta(
+            publish_track,
+            publish_frame,
+            capture_pts_us,
+            meta.width,
+            meta.height,
+            color_image,
+        );
+        Ok(())
+    } else if let Some(frame) = unsafe { copy_bgra_cpu(img, meta.width, meta.height) } {
+        slot.record_decode_us(meta.submitted_at.elapsed().as_micros() as u32);
+        slot.publish_with_meta(publish_track, publish_frame, capture_pts_us, frame);
+        Ok(())
+    } else {
+        Ok(())
+    }
+}
+
+/// Converts and publishes one Dual-NV12 reconstructed pair (preferring macOS zero-copy IOSurface
+/// output when enabled on `slot`).
+#[allow(clippy::too_many_arguments)]
+fn publish_dual_image_pair(
+    conv: &mut MetalConverter,
+    slot: &Arc<FrameSlot>,
+    hardware: bool,
+    publish_track: u16,
+    publish_frame: u32,
+    capture_pts_us: u64,
+    width: u32,
+    height: u32,
+    pri_image: &CVImageBuffer,
+    aux_image: &CVImageBuffer,
+    started: Instant,
+) -> Result<(), String> {
+    let pf = fourcc_label(CVPixelBufferGetPixelFormatType(pri_image));
+    let label = format!(
+        "VideoToolbox {} + Metal Dual-NV12 4:4:4",
+        if hardware { "硬解" } else { "解码" }
+    );
+    if slot.gpu_surface_enabled() {
+        let gpu_target = slot
+            .checkout_gpu_frame(width, height)
+            .map(Ok)
+            .unwrap_or_else(|| conv.allocate_iosurface_frame(width, height).map(Arc::new));
+        match gpu_target.and_then(|target| {
+            conv.convert_dual_nv12_to_iosurface(pri_image, aux_image, width, height, &target)
+                .map(|()| target)
+        }) {
+            Ok(target) => {
+                slot.set_decoder_info(label, hardware, pf);
+                slot.record_decode_us(started.elapsed().as_micros() as u32);
+                slot.publish_gpu_frame_with_meta(
+                    publish_track,
+                    publish_frame,
+                    capture_pts_us,
+                    target,
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                warn!("macOS zero-copy Dual-NV12 IOSurface output failed ({err}); falling back to CPU ColorImage");
+            }
+        }
+    }
+    let color_image = if let Some(mut recycled) = slot.checkout_image(width, height) {
+        conv.convert_dual_nv12_into_color32_slice(
+            pri_image,
+            aux_image,
+            width,
+            height,
+            recycled.pixels_mut(),
+        )
+        .map(|()| recycled)
+    } else {
+        let mut pixels = Vec::new();
+        conv.convert_dual_nv12_into_color32(pri_image, aux_image, width, height, &mut pixels)
+            .map(|()| egui::ColorImage::new([width as usize, height as usize], pixels))
+    }?;
+    slot.set_decoder_info(label, hardware, pf);
+    slot.record_decode_us(started.elapsed().as_micros() as u32);
+    slot.publish_color_image_with_meta(
+        publish_track,
+        publish_frame,
+        capture_pts_us,
+        width,
+        height,
+        color_image,
+    );
+    Ok(())
+}
+
+/// Resolves the submission metadata matching `tag` from `in_flight`, dropping older unmatched tags.
+fn pop_matching_pending(
+    in_flight: &mut VecDeque<PendingSingleFrame>,
+    tag: u64,
+    fallback: &PendingSingleFrame,
+) -> (PendingSingleFrame, bool) {
+    if let Some(pos) = in_flight.iter().position(|item| item.submission == tag) {
+        let mut matched = None;
+        for _ in 0..=pos {
+            matched = in_flight.pop_front();
+        }
+        if let Some(meta) = matched {
+            return (meta, true);
+        }
+    }
+    // Remove strictly older entries superseded by this callback tag.
+    while in_flight
+        .front()
+        .is_some_and(|item| item.submission < tag)
+    {
+        in_flight.pop_front();
+    }
+    (fallback.clone(), false)
+}
+
+/// Flushes asynchronous single-stream frames and publishes the newest picture before closing.
+fn flush_single_session_and_publish(
+    pri_dec: &mut VtStreamDecoder,
+    in_flight: &mut VecDeque<PendingSingleFrame>,
+    metal: &mut Option<MetalConverter>,
+    slot: &Arc<FrameSlot>,
+    session_emitted_frame: &mut bool,
+) {
+    if in_flight.is_empty() {
+        return;
+    }
+    pri_dec.flush_async();
+    let fallback = in_flight.back().cloned();
+    if let (Ok(mut images), Some(fallback)) = (pri_dec.drain_callbacks(), fallback)
+        && let Some((tag, img)) = images.pop()
+    {
+        let (meta, matched) = pop_matching_pending(in_flight, tag, &fallback);
+        let vt_us = meta.submitted_at.elapsed().as_micros() as u32;
+        if publish_single_image(
+            metal,
+            slot,
+            pri_dec.hardware,
+            pri_dec.color_hint,
+            &meta,
+            &img,
+            matched,
+            vt_us,
+        )
+        .is_ok()
+        {
+            *session_emitted_frame = true;
+        }
+    }
+    in_flight.clear();
+}
+
 pub fn run(
     rx: impl Into<super::ChunkReceiver>,
     slot: Arc<FrameSlot>,
@@ -1074,6 +1378,7 @@ pub fn run(
     let mut last_submitted_frame_id: Option<u32> = None;
     let mut session_emitted_frame = false;
     let mut skipped_outputs: u32 = 0;
+    let mut in_flight: VecDeque<PendingSingleFrame> = VecDeque::with_capacity(MAX_SINGLE_IN_FLIGHT);
 
     let request_kf = |track_id: u16, frame_id: u32, last_req: &mut Option<Instant>| {
         let should_send = last_req.is_none_or(|at| at.elapsed() >= KEYFRAME_REQUEST_COOLDOWN);
@@ -1089,7 +1394,25 @@ pub fn run(
     loop {
         let chunk = match rx.recv_allowed(&stop, &mut gate) {
             RecvOutcome::Chunk(chunk) => chunk,
-            RecvOutcome::Stopped | RecvOutcome::Disconnected => break,
+            RecvOutcome::Disconnected => {
+                if let Some(pri_dec) = primary.as_mut() {
+                    flush_single_session_and_publish(
+                        pri_dec,
+                        &mut in_flight,
+                        &mut metal,
+                        &slot,
+                        &mut session_emitted_frame,
+                    );
+                }
+                break;
+            }
+            RecvOutcome::Stopped => {
+                if let Some(pri_dec) = primary.as_mut() {
+                    pri_dec.flush_async();
+                }
+                in_flight.clear();
+                break;
+            }
         };
 
         if chunk.is_keyframe {
@@ -1119,6 +1442,16 @@ pub fn run(
         };
 
         if need_primary_init {
+            if let Some(old_dec) = primary.as_mut() {
+                flush_single_session_and_publish(
+                    old_dec,
+                    &mut in_flight,
+                    &mut metal,
+                    &slot,
+                    &mut session_emitted_frame,
+                );
+            }
+            in_flight.clear();
             match VtStreamDecoder::from_chunk(
                 chunk.codec,
                 &chunk.bitstream,
@@ -1231,6 +1564,15 @@ pub fn run(
         }
 
         if is_dual {
+            if !in_flight.is_empty() {
+                flush_single_session_and_publish(
+                    pri_dec,
+                    &mut in_flight,
+                    &mut metal,
+                    &slot,
+                    &mut session_emitted_frame,
+                );
+            }
             let Some(aux_dec) = aux.as_mut() else {
                 continue;
             };
@@ -1340,46 +1682,20 @@ pub fn run(
                     (track_id, 0, 0)
                 };
                 let conv = metal.as_mut().expect("checked above");
-                let conv_res = if let Some(mut recycled) = slot.checkout_image(width, height) {
-                    conv.convert_dual_nv12_into_color32_slice(
-                        &pri_image,
-                        &aux_image,
-                        width,
-                        height,
-                        recycled.pixels_mut(),
-                    )
-                    .map(|()| recycled)
-                } else {
-                    let mut pixels = Vec::new();
-                    conv.convert_dual_nv12_into_color32(
-                        &pri_image,
-                        &aux_image,
-                        width,
-                        height,
-                        &mut pixels,
-                    )
-                    .map(|()| egui::ColorImage::new([width as usize, height as usize], pixels))
-                };
-                match conv_res {
-                    Ok(color_image) => {
-                        let pf = fourcc_label(CVPixelBufferGetPixelFormatType(&pri_image));
-                        slot.set_decoder_info(
-                            format!(
-                                "VideoToolbox {} + Metal Dual-NV12 4:4:4",
-                                if pri_dec.hardware && aux_dec.hardware { "硬解" } else { "解码" }
-                            ),
-                            pri_dec.hardware && aux_dec.hardware,
-                            pf,
-                        );
-                        slot.record_decode_us(started.elapsed().as_micros() as u32);
-                        slot.publish_color_image_with_meta(
-                            publish_track,
-                            publish_frame,
-                            capture_pts_us,
-                            width,
-                            height,
-                            color_image,
-                        );
+                match publish_dual_image_pair(
+                    conv,
+                    &slot,
+                    pri_dec.hardware && aux_dec.hardware,
+                    publish_track,
+                    publish_frame,
+                    capture_pts_us,
+                    width,
+                    height,
+                    &pri_image,
+                    &aux_image,
+                    started,
+                ) {
+                    Ok(()) => {
                         session_emitted_frame = true;
                     }
                     Err(err) => {
@@ -1425,131 +1741,183 @@ pub fn run(
             continue;
         }
 
-        // Decode-All, Convert-Latest: when a newer decodable frame is already queued, decode this
-        // intermediate frame with `Frame_DoNotOutputFrame` so the hardware DPB stays intact while
-        // skipping redundant Metal CSC + GPU sync + 4K CPU copy.
+        // Decode-All, Convert-Latest with bounded async VideoToolbox pipelining:
+        // keep up to `MAX_SINGLE_IN_FLIGHT` decodes overlapping across the media engine and Metal
+        // CSC without adding artificial queueing latency when no newer frame is queued.
         let skip_output = session_emitted_frame
             && !need_primary_init
             && skipped_outputs < MAX_CONSECUTIVE_SKIPPED_OUTPUTS
             && rx.has_pending_allowed(&mut gate);
         let decode_flags = if skip_output {
-            VTDecodeFrameFlags::Frame_DoNotOutputFrame
+            VTDecodeFrameFlags::Frame_EnableAsynchronousDecompression
+                | VTDecodeFrameFlags::Frame_DoNotOutputFrame
         } else {
-            VTDecodeFrameFlags(0)
+            VTDecodeFrameFlags::Frame_EnableAsynchronousDecompression
         };
         let single_submission = submission_tokens.allocate();
-        match pri_dec.decode_image(
+        let submit_res = pri_dec.submit_sample(
             chunk.codec,
             &chunk.bitstream,
             chunk.is_keyframe,
             single_submission,
             decode_flags,
-        ) {
-            Ok(Some(decoded)) => {
-                consecutive_errors = 0;
-                keyframe_create_failures = 0;
-                skipped_outputs = 0;
-                let (publish_track, publish_frame, capture_pts_us) =
-                    if decoded.from_current_submission {
-                        (
-                            chunk.track_id,
-                            chunk.frame_id,
-                            slot.lookup_pts_hint(chunk.track_id, chunk.frame_id),
-                        )
-                    } else {
-                        // A delayed picture still belongs to this track; its frame id and
-                        // timestamp are not proven, so only those stay unknown (0).
-                        (chunk.track_id, 0, 0)
+        );
+        let drain_result: Result<Vec<(u64, CFRetained<CVImageBuffer>)>, String> = match submit_res {
+            Ok(false) => Ok(Vec::new()),
+            Ok(true) => {
+                if skip_output {
+                    skipped_outputs = skipped_outputs.saturating_add(1);
+                } else {
+                    in_flight.push_back(PendingSingleFrame {
+                        submission: single_submission,
+                        track_id: chunk.track_id,
+                        frame_id: chunk.frame_id,
+                        width: chunk.width,
+                        height: chunk.height,
+                        codec: chunk.codec,
+                        chroma: chunk.chroma,
+                        submitted_at: started,
+                    });
+                }
+                let mut collected = pri_dec.drain_callbacks();
+                if let Ok(ref mut images) = collected
+                    && images.is_empty()
+                    && !in_flight.is_empty()
+                {
+                    if in_flight.len() < MAX_SINGLE_IN_FLIGHT && rx.has_pending_allowed(&mut gate) {
+                        // Let the next queued frame overlap inside VideoToolbox immediately.
+                        continue;
+                    }
+                    let mut callback_err: Option<i32> = None;
+                    while images.is_empty() && callback_err.is_none() {
+                        if stop.load(Ordering::Relaxed) {
+                            pri_dec.flush_async();
+                            in_flight.clear();
+                            return;
+                        }
+                        match pri_dec.recv_callback_timeout(Duration::from_millis(2)) {
+                            Ok(Some((tag, Ok(buf)))) => {
+                                images.push((tag, buf));
+                                if let Ok(more) = pri_dec.drain_callbacks() {
+                                    images.extend(more);
+                                }
+                            }
+                            Ok(Some((_, Err(code)))) => callback_err = Some(code),
+                            Ok(None) => {}
+                            Err(()) => break,
+                        }
+                    }
+                    if images.is_empty()
+                        && let Some(code) = callback_err
+                    {
+                        collected = Err(format!("VideoToolbox 回调错误（OSStatus {code}）"));
+                    }
+                }
+                collected
+            }
+            Err(err) => Err(err),
+        };
+        match drain_result {
+            Ok(mut images) => {
+                if let Some((tag, img)) = images.pop() {
+                    consecutive_errors = 0;
+                    keyframe_create_failures = 0;
+                    skipped_outputs = 0;
+                    let fallback = PendingSingleFrame {
+                        submission: single_submission,
+                        track_id: chunk.track_id,
+                        frame_id: chunk.frame_id,
+                        width: chunk.width,
+                        height: chunk.height,
+                        codec: chunk.codec,
+                        chroma: chunk.chroma,
+                        submitted_at: started,
                     };
-                let vt_us = started.elapsed().as_micros() as u32;
-                let img = decoded.image;
-                let pf_code = CVPixelBufferGetPixelFormatType(&img);
-                if let Some(conv) = metal.as_mut() {
-                    let csc_started = Instant::now();
-                    let conv_res =
-                        if let Some(mut recycled) = slot.checkout_image(chunk.width, chunk.height) {
-                            conv.convert_single_into_color32_slice(
-                                &img,
-                                chunk.width,
-                                chunk.height,
-                                pri_dec.color_hint,
-                                recycled.pixels_mut(),
-                            )
-                            .map(|()| recycled)
-                        } else {
-                            let mut pixels = Vec::new();
-                            conv.convert_single_into_color32(
-                                &img,
-                                chunk.width,
-                                chunk.height,
-                                pri_dec.color_hint,
-                                &mut pixels,
-                            )
-                            .map(|()| {
-                                egui::ColorImage::new(
-                                    [chunk.width as usize, chunk.height as usize],
-                                    pixels,
-                                )
-                            })
-                        };
-                    let csc_us = csc_started.elapsed().as_micros() as u32;
-                    match conv_res {
-                        Ok(color_image) => {
-                            let total_us = started.elapsed().as_micros() as u32;
-                            debug!(
-                                track_id = chunk.track_id,
-                                frame_id = chunk.frame_id,
-                                width = chunk.width,
-                                height = chunk.height,
-                                pf = fourcc_label(pf_code),
-                                vt_us,
-                                csc_us,
-                                total_us,
-                                "VideoToolbox frame timing"
+                    let (meta, matched) = pop_matching_pending(&mut in_flight, tag, &fallback);
+                    let vt_us = meta.submitted_at.elapsed().as_micros() as u32;
+
+                    // Overlap next queued single-stream frame on the VT engine while Metal converts `img`.
+                    if in_flight.len() < MAX_SINGLE_IN_FLIGHT
+                        && !stop.load(Ordering::Relaxed)
+                        && let Some(next) = rx.peek_allowed(&mut gate)
+                    {
+                        let next_is_dual = next.chroma == ChromaFormat::Yuv444DualNv12
+                            && next.aux_chroma_bitstream.is_some();
+                        let next_needs_recreate = (next.is_keyframe || next.is_intra_refresh)
+                            && pri_dec.needs_recreate(
+                                next.codec,
+                                &next.bitstream,
+                                next.width,
+                                next.height,
                             );
-                            slot.set_decoder_info(
-                                format!(
-                                    "VideoToolbox {} + Metal ({:?}/{:?})",
-                                    if pri_dec.hardware { "硬解" } else { "解码" },
-                                    chunk.codec,
-                                    chunk.chroma
-                                ),
-                                pri_dec.hardware,
-                                fourcc_label(pf_code),
-                            );
-                            slot.record_decode_us(total_us);
-                            slot.publish_color_image_with_meta(
-                                publish_track,
-                                publish_frame,
-                                capture_pts_us,
-                                chunk.width,
-                                chunk.height,
-                                color_image,
-                            );
+                        let next_stale = !next.is_keyframe
+                            && next.frame_id != 0
+                            && last_submitted_frame_id
+                                .is_some_and(|last| !is_newer_frame_id(next.frame_id, last));
+                        if !next_is_dual && !next_needs_recreate && !next_stale {
+                            if let RecvOutcome::Chunk(prefetched) =
+                                rx.recv_allowed(&stop, &mut gate)
+                            {
+                                if prefetched.is_keyframe {
+                                    newest_keyframe = Some(prefetched.clone());
+                                }
+                                if prefetched.frame_id != 0 {
+                                    last_submitted_frame_id = Some(prefetched.frame_id);
+                                }
+                                let sub = submission_tokens.allocate();
+                                let next_started = Instant::now();
+                                if let Ok(true) = pri_dec.submit_sample(
+                                    prefetched.codec,
+                                    &prefetched.bitstream,
+                                    prefetched.is_keyframe,
+                                    sub,
+                                    VTDecodeFrameFlags::Frame_EnableAsynchronousDecompression,
+                                ) {
+                                    in_flight.push_back(PendingSingleFrame {
+                                        submission: sub,
+                                        track_id: prefetched.track_id,
+                                        frame_id: prefetched.frame_id,
+                                        width: prefetched.width,
+                                        height: prefetched.height,
+                                        codec: prefetched.codec,
+                                        chroma: prefetched.chroma,
+                                        submitted_at: next_started,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    match publish_single_image(
+                        &mut metal,
+                        &slot,
+                        pri_dec.hardware,
+                        pri_dec.color_hint,
+                        &meta,
+                        &img,
+                        matched,
+                        vt_us,
+                    ) {
+                        Ok(()) => {
                             session_emitted_frame = true;
                         }
                         Err(err) => {
                             warn!("Metal CSC failed ({err}); falling back to 32BGRA VT session");
+                            pri_dec.flush_async();
+                            in_flight.clear();
                             metal = None;
                             primary = None;
                             last_submitted_frame_id = None;
                             session_emitted_frame = false;
                             skipped_outputs = 0;
-                            request_kf(chunk.track_id, chunk.frame_id, &mut last_kf_request);
+                            request_kf(meta.track_id, meta.frame_id, &mut last_kf_request);
                         }
                     }
-                } else if let Some(frame) = unsafe { copy_bgra_cpu(&img, chunk.width, chunk.height) } {
-                    slot.record_decode_us(started.elapsed().as_micros() as u32);
-                    slot.publish_with_meta(publish_track, publish_frame, capture_pts_us, frame);
-                    session_emitted_frame = true;
-                }
-            }
-            Ok(None) => {
-                if skip_output {
-                    skipped_outputs = skipped_outputs.saturating_add(1);
                 }
             }
             Err(err) => {
+                pri_dec.flush_async();
+                in_flight.clear();
                 consecutive_errors += 1;
                 if chunk.is_keyframe {
                     keyframe_create_failures += 1;
@@ -2008,6 +2376,75 @@ mod tests {
         assert!(
             blue_px[2] > 210 && blue_px[0] < 50,
             "Dual-NV12 1px odd stripe must stay blue, got {blue_px:?}"
+        );
+    }
+
+    #[test]
+    fn macos_zerocopy_videotoolbox_async_hevc_444_preserves_subpixels() {
+        let (w, h) = (128u32, 96u32);
+        let src = synthetic_rgba_pattern(w as usize, h as usize);
+        let Some(bitstream) = encode_single_frame_with_ffmpeg(
+            &src,
+            w,
+            h,
+            &[
+                "-vf",
+                "scale=in_color_matrix=bt709:out_color_matrix=bt709,format=yuv444p",
+                "-colorspace",
+                "bt709",
+                "-color_primaries",
+                "bt709",
+                "-color_trc",
+                "bt709",
+                "-c:v",
+                "libx265",
+                "-x265-params",
+                "qp=4:colormatrix=bt709:repeat-headers=1",
+                "-f",
+                "hevc",
+            ],
+        ) else {
+            return;
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let slot = FrameSlot::new(None);
+        slot.set_gpu_surface_enabled(true);
+        let stop = Arc::new(AtomicBool::new(false));
+        let bs = Bytes::from(bitstream);
+        for frame_id in 1..=4u32 {
+            tx.send(EncodedChunk {
+                track_id: 1,
+                frame_id,
+                bitstream: bs.clone(),
+                aux_chroma_bitstream: None,
+                width: w,
+                height: h,
+                is_keyframe: true,
+                is_intra_refresh: false,
+                codec: VideoCodec::Hevc,
+                chroma: ChromaFormat::Yuv444Native,
+            })
+            .unwrap();
+        }
+        drop(tx);
+
+        run(rx, Arc::clone(&slot), stop, crate::decode::find_ffmpeg(""), None, None);
+        let ready = slot.take().expect("async HEVC 4:4:4 zero-copy frame decoded");
+        assert!(ready.gpu_frame.is_some(), "expected zero-copy IOSurface frame");
+        assert!(ready.image.pixels().is_empty(), "expected empty CPU placeholder");
+        let img = ready.materialize_color_image();
+        let decoded = img.as_raw();
+        let wu = w as usize;
+        let red_px = &decoded[(10 * wu + 10) * 4..][..4];
+        let blue_px = &decoded[(10 * wu + 11) * 4..][..4];
+        assert!(
+            red_px[0] > 200 && red_px[2] < 60,
+            "async zero-copy 1px even stripe must stay red, got {red_px:?}"
+        );
+        assert!(
+            blue_px[2] > 200 && blue_px[0] < 60,
+            "async zero-copy 1px odd stripe must stay blue, got {blue_px:?}"
         );
     }
 }

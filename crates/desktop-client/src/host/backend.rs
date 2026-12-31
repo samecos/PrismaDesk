@@ -519,6 +519,38 @@ pub trait HostBackend: Send {
         timeout_ms: u32,
     ) -> Result<Vec<EncodedFrame>, VideoCaptureError>;
 
+    /// Returns `true` when this backend can capture and encode multiple displays in parallel
+    /// through [`Self::capture_and_encode_batch`].
+    ///
+    /// Defaults to `false` so sequential backends and deterministic scheduling tests keep exact
+    /// per-track timing order.
+    fn supports_parallel_batch_capture(&self) -> bool {
+        false
+    }
+
+    /// Captures and encodes multiple displays in one tick, returning one `(result, elapsed)` pair
+    /// per `(display_id, timeout_ms)` request in the same order.
+    ///
+    /// The default implementation polls each display sequentially. Hardware multi-display backends
+    /// (such as Windows DXGI + NVENC) override this to capture ready frames first and encode them
+    /// concurrently across multiple NVENC engines.
+    fn capture_and_encode_batch(
+        &mut self,
+        requests: &[(u32, u32)],
+    ) -> Vec<(
+        Result<Vec<EncodedFrame>, VideoCaptureError>,
+        std::time::Duration,
+    )> {
+        requests
+            .iter()
+            .map(|&(display_id, timeout_ms)| {
+                let started = std::time::Instant::now();
+                let res = self.capture_and_encode(display_id, timeout_ms);
+                (res, started.elapsed())
+            })
+            .collect()
+    }
+
     /// Takes the profile that must be re-announced via `ConfigureVideoTrack` after the encoder
     /// fell back to a different codec/chroma on its first frame.
     ///

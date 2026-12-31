@@ -281,6 +281,8 @@ impl DecodedFrame {
                 [self.width as usize, self.height as usize],
                 pixels,
             )),
+            #[cfg(target_os = "macos")]
+            gpu_frame: None,
         }
     }
 }
@@ -446,6 +448,14 @@ impl<K: Copy + PartialEq, T> DualPairCache<K, T> {
 /// Maximum number of hot pixel buffers kept in each [`FrameSlot`] recycle pool.
 const FRAME_RECYCLE_POOL_CAPACITY: usize = 4;
 
+/// Shared zero-sized placeholder image used when a macOS frame is published strictly as a
+/// zero-copy IOSurface texture (avoids per-frame heap allocation).
+#[cfg(target_os = "macos")]
+fn empty_color_image() -> Arc<egui::ColorImage> {
+    static EMPTY: std::sync::OnceLock<Arc<egui::ColorImage>> = std::sync::OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::new(egui::ColorImage::new([0, 0], Vec::new()))))
+}
+
 /// Ready-to-upload frame prepared off the UI thread.
 pub struct ReadyFrame {
     /// Logical video track that produced these pixels.
@@ -460,6 +470,26 @@ pub struct ReadyFrame {
     pub height: u32,
     /// Shared pixels ready for `egui` upload, laid out as `width` by `height`.
     pub image: Arc<egui::ColorImage>,
+    /// Optional zero-copy IOSurface-backed Metal texture on macOS (`image` is empty when set).
+    #[cfg(target_os = "macos")]
+    pub gpu_frame: Option<Arc<metal_csc::MacIoSurfaceFrame>>,
+}
+
+impl ReadyFrame {
+    /// Returns CPU `ColorImage` pixels, reading back from `gpu_frame` only when needed (such as
+    /// smoke PPM export, takeover replay, or an attached `RgbaFrameSink`).
+    pub fn materialize_color_image(&self) -> Arc<egui::ColorImage> {
+        if !self.image.pixels().is_empty() {
+            return Arc::clone(&self.image);
+        }
+        #[cfg(target_os = "macos")]
+        if let Some(gpu) = &self.gpu_frame
+            && let Some(img) = gpu.to_color_image()
+        {
+            return Arc::new(img);
+        }
+        Arc::clone(&self.image)
+    }
 }
 
 /// Live decoder backend telemetry shown in the toolbar and smoke logs.
@@ -496,6 +526,12 @@ pub struct FrameSlot {
     pts_hints: Mutex<VecDeque<(u16, u32, u64)>>,
     /// Hot `Arc<egui::ColorImage>` pool avoiding per-frame 4K `mach_vm_allocate`/TLB churn.
     recycle_pool: Mutex<Vec<Arc<egui::ColorImage>>>,
+    /// macOS zero-copy IOSurface toggle; off by default so headless unit tests keep CPU output.
+    #[cfg(target_os = "macos")]
+    gpu_surface_enabled: AtomicBool,
+    /// FIFO ring of hot `MacIoSurfaceFrame` handles to keep at least 3 frames of GL safety slack.
+    #[cfg(target_os = "macos")]
+    gpu_recycle_pool: Mutex<VecDeque<Arc<metal_csc::MacIoSurfaceFrame>>>,
     /// Number of frames published since creation.
     decoded: AtomicU64,
     /// Duration of the most recent decode step in microseconds.
@@ -517,6 +553,10 @@ impl FrameSlot {
             sink: Mutex::new(None),
             pts_hints: Mutex::new(VecDeque::with_capacity(64)),
             recycle_pool: Mutex::new(Vec::with_capacity(FRAME_RECYCLE_POOL_CAPACITY)),
+            #[cfg(target_os = "macos")]
+            gpu_surface_enabled: AtomicBool::new(false),
+            #[cfg(target_os = "macos")]
+            gpu_recycle_pool: Mutex::new(VecDeque::with_capacity(FRAME_RECYCLE_POOL_CAPACITY)),
             decoded: AtomicU64::new(0),
             last_decode_us: AtomicU32::new(0),
             last_capture_pts_us: AtomicU64::new(0),
@@ -535,6 +575,70 @@ impl FrameSlot {
             .position(|img| Arc::strong_count(img) == 1 && img.pixels().len() == expected)?;
         let recycled = pool.swap_remove(pos);
         Arc::try_unwrap(recycled).ok()
+    }
+
+    /// Enables or disables zero-copy IOSurface frame publishing on macOS.
+    #[cfg(target_os = "macos")]
+    pub fn set_gpu_surface_enabled(&self, enabled: bool) {
+        self.gpu_surface_enabled.store(enabled, Ordering::Release);
+    }
+
+    /// Returns whether zero-copy IOSurface frame publishing is currently enabled on macOS.
+    #[cfg(target_os = "macos")]
+    pub fn gpu_surface_enabled(&self) -> bool {
+        self.gpu_surface_enabled.load(Ordering::Acquire)
+    }
+
+    /// Checks out the oldest exclusively owned `MacIoSurfaceFrame` matching `(width, height)`.
+    ///
+    /// Stale entries with mismatched dimensions are dropped immediately after resolution changes.
+    #[cfg(target_os = "macos")]
+    pub fn checkout_gpu_frame(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Option<Arc<metal_csc::MacIoSurfaceFrame>> {
+        let mut pool = self.gpu_recycle_pool.lock();
+        pool.retain(|frame| frame.width() == width && frame.height() == height);
+        let pos = pool.iter().position(|frame| Arc::strong_count(frame) == 1)?;
+        pool.remove(pos)
+    }
+
+    /// Returns a `MacIoSurfaceFrame` to the tail of the FIFO recycle ring when spare capacity
+    /// remains and no extra unexpected owners retain it.
+    #[cfg(target_os = "macos")]
+    pub fn recycle_gpu_frame(&self, frame: Arc<metal_csc::MacIoSurfaceFrame>) {
+        if frame.width() == 0 || frame.height() == 0 {
+            return;
+        }
+        let mut pool = self.gpu_recycle_pool.lock();
+        if pool.len() < FRAME_RECYCLE_POOL_CAPACITY && Arc::strong_count(&frame) <= 2 {
+            pool.push_back(frame);
+        }
+    }
+
+    /// Publishes a zero-copy IOSurface frame on macOS without allocating or copying CPU pixels.
+    ///
+    /// If an optional `RgbaFrameSink` is attached, pixels are materialized on demand for the sink;
+    /// on the normal macOS UI path the sink is `None` and zero CPU pixel bytes are touched.
+    #[cfg(target_os = "macos")]
+    pub fn publish_gpu_frame_with_meta(
+        &self,
+        track_id: u16,
+        frame_id: u32,
+        capture_pts_us: u64,
+        frame: Arc<metal_csc::MacIoSurfaceFrame>,
+    ) {
+        let ready = ReadyFrame {
+            track_id,
+            frame_id,
+            capture_pts_us,
+            width: frame.width(),
+            height: frame.height(),
+            image: empty_color_image(),
+            gpu_frame: Some(frame),
+        };
+        self.publish_ready_with_meta(track_id, frame_id, capture_pts_us, ready);
     }
 
     /// Publishes an already-populated `egui::ColorImage` in O(1) zero-copy while recycling any
@@ -556,6 +660,8 @@ impl FrameSlot {
             width,
             height,
             image: Arc::new(image),
+            #[cfg(target_os = "macos")]
+            gpu_frame: None,
         };
         self.publish_ready_with_meta(track_id, frame_id, capture_pts_us, ready);
     }
@@ -682,6 +788,8 @@ impl FrameSlot {
                 [width as usize, height as usize],
                 pixels,
             )),
+            #[cfg(target_os = "macos")]
+            gpu_frame: None,
         };
         self.publish_ready_with_meta(track_id, frame_id, capture_pts_us, ready);
     }
@@ -700,17 +808,22 @@ impl FrameSlot {
         self.last_capture_pts_us
             .store(capture_pts_us, Ordering::Relaxed);
         if let Some(sink) = self.sink.lock().clone() {
+            let materialized = ready.materialize_color_image();
             sink(RgbaFrameView {
                 track_id,
                 frame_id,
                 capture_pts_us,
                 width: ready.width,
                 height: ready.height,
-                rgba: color32_as_rgba(ready.image.pixels()),
+                rgba: color32_as_rgba(materialized.pixels()),
             });
         }
         let replaced = self.frame.lock().replace(ready);
         if let Some(old) = replaced {
+            #[cfg(target_os = "macos")]
+            if let Some(old_gpu) = old.gpu_frame {
+                self.recycle_gpu_frame(old_gpu);
+            }
             self.recycle_image(old.image);
         }
         self.decoded.fetch_add(1, Ordering::Relaxed);
@@ -1369,6 +1482,14 @@ impl PeekableChunkReceiver {
             };
         }
         recv_allowed(&self.rx, stop, gate)
+    }
+
+    pub(crate) fn peek_allowed(&mut self, gate: &mut DecodeGate) -> Option<&EncodedChunk> {
+        if self.has_pending_allowed(gate) {
+            self.prefetched.as_ref()
+        } else {
+            None
+        }
     }
 
     pub(crate) fn has_pending_allowed(&mut self, gate: &mut DecodeGate) -> bool {
@@ -2152,5 +2273,43 @@ mod tests {
             .checkout_image(16, 16)
             .expect("superseded unread image returned to pool");
         assert_eq!(recycled_again.pixels().as_ptr(), orig_ptr);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frame_slot_gpu_recycle_pool_is_fifo_and_drops_mismatched_sizes() {
+        let conv = metal_csc::MetalConverter::new().expect("MetalConverter::new");
+        let slot = FrameSlot::new(None);
+        slot.set_gpu_surface_enabled(true);
+        assert!(slot.gpu_surface_enabled());
+
+        let f1 = Arc::new(conv.allocate_iosurface_frame(16, 16).expect("f1"));
+        let f2 = Arc::new(conv.allocate_iosurface_frame(16, 16).expect("f2"));
+        let id1 = f1.surface_id();
+        let id2 = f2.surface_id();
+
+        slot.publish_gpu_frame_with_meta(1, 1, 10, f1);
+        // Publishing f2 overwrites unread f1, returning f1 to the FIFO pool tail.
+        slot.publish_gpu_frame_with_meta(1, 2, 20, f2);
+        let ready = slot.take().expect("f2 ready");
+        assert_eq!(ready.gpu_frame.as_ref().unwrap().surface_id(), id2);
+        assert!(ready.image.pixels().is_empty());
+
+        // While GL holds an extra clone of f2, f2 enters the pool (`strong_count == 2`) but cannot
+        // be checked out for overwrite.
+        let f2_ref = ready.gpu_frame.unwrap();
+        let gl_holder = Arc::clone(&f2_ref);
+        slot.recycle_gpu_frame(f2_ref);
+        assert_eq!(slot.checkout_gpu_frame(16, 16).unwrap().surface_id(), id1);
+        assert!(slot.checkout_gpu_frame(16, 16).is_none());
+
+        drop(gl_holder);
+        assert_eq!(slot.checkout_gpu_frame(16, 16).unwrap().surface_id(), id2);
+
+        // Requesting a different size drops stale entries from the pool.
+        let f3 = Arc::new(conv.allocate_iosurface_frame(16, 16).expect("f3"));
+        slot.recycle_gpu_frame(f3);
+        assert!(slot.checkout_gpu_frame(32, 32).is_none());
+        assert!(slot.checkout_gpu_frame(16, 16).is_none());
     }
 }

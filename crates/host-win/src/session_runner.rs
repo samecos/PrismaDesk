@@ -5672,6 +5672,12 @@ impl HostSessionEngine {
         };
         let mut pending_configs: Vec<ControlMessage> = Vec::new();
         let mut newly_terminal_tracks: Vec<u16> = Vec::new();
+        // Stage 1: acquire all due frames quickly under the capture guard so multiple tracks do
+        // not serialize NVENC encoding while holding the capture lock.
+        let mut captured_jobs: BTreeMap<
+            u16,
+            (crate::capture_dxgi_wgc::CapturedFrame, Instant, bool),
+        > = BTreeMap::new();
         for (track_id, target) in targets {
             if self
                 .tracks
@@ -5743,94 +5749,7 @@ impl HostSessionEngine {
                         // encode can fail, so a previous failed attempt must not lose the request.
                         track.encoder.force_keyframe();
                     }
-                    match track.encoder.encode_frame(&frame, false) {
-                        Ok(encoded_frames) => {
-                            if let Some(actual) = track.encoder.take_fallback_config() {
-                                let display_id = track.display_id;
-                                info!(
-                                    track_id,
-                                    display_id,
-                                    requested_quality_mode = ?actual.requested_quality_mode,
-                                    actual_quality_mode = ?actual.quality_mode,
-                                    degradation_reason = actual.degradation_reason,
-                                    codec = ?actual.codec,
-                                    chroma = ?actual.chroma,
-                                    "re-announcing video track configuration after encoder fallback"
-                                );
-                                pending_configs.push(Self::video_track_config_message(
-                                    track_id, display_id, &actual,
-                                ));
-                            }
-                            let dual_nv12 = track.encoder.config().dual_nv12_mode;
-                            let complete_recovery = !recovery_required
-                                || Self::is_complete_keyframe_recovery_batch(
-                                    &encoded_frames,
-                                    dual_nv12,
-                                );
-                            if complete_recovery && !encoded_frames.is_empty() {
-                                // Only a real emitted batch clears failures and the explicit request.
-                                track.health.record_success(started.elapsed());
-                                track.recovery_pending = false;
-                                track.keyframe_requested = false;
-                                track.incomplete_recovery_attempts = 0;
-                                for encoded in encoded_frames {
-                                    out.frames.push(TrackFrame {
-                                        track_id,
-                                        frame: encoded,
-                                    });
-                                }
-                            } else if recovery_required {
-                                // Predicted, empty or partial output cannot complete recovery. Bound
-                                // this forced-retry loop independently of transient error budgets.
-                                track.incomplete_recovery_attempts =
-                                    track.incomplete_recovery_attempts.saturating_add(1);
-                                if track.incomplete_recovery_attempts
-                                    >= MAX_INCOMPLETE_RECOVERY_ATTEMPTS
-                                {
-                                    let reason = format!(
-                                        "forced keyframe recovery produced incomplete or empty output {MAX_INCOMPLETE_RECOVERY_ATTEMPTS} consecutive times while awaiting fence recovery"
-                                    );
-                                    Self::record_media_terminal_failure(
-                                        track_id,
-                                        track.display_id,
-                                        &mut track.health,
-                                        started.elapsed(),
-                                        &reason,
-                                    );
-                                    newly_terminal_tracks.push(track_id);
-                                } else {
-                                    track.health.record_attempt(started.elapsed());
-                                    debug!(
-                                        track_id,
-                                        attempts = track.incomplete_recovery_attempts,
-                                        "discarding incomplete keyframe batch while awaiting fence recovery"
-                                    );
-                                }
-                            } else {
-                                track.health.record_attempt(started.elapsed());
-                            }
-                        }
-                        Err(err) => {
-                            if err.is_terminal() {
-                                Self::record_media_terminal_failure(
-                                    track_id,
-                                    track.display_id,
-                                    &mut track.health,
-                                    started.elapsed(),
-                                    &err,
-                                );
-                                newly_terminal_tracks.push(track_id);
-                            } else if Self::record_media_failure(
-                                track_id,
-                                track.display_id,
-                                &mut track.health,
-                                started.elapsed(),
-                                &err,
-                            ) {
-                                newly_terminal_tracks.push(track_id);
-                            }
-                        }
-                    }
+                    captured_jobs.insert(track_id, (frame, started, recovery_required));
                 }
                 Ok(None) => {
                     if let Some(track) = self.tracks.get_mut(&track_id) {
@@ -5853,6 +5772,151 @@ impl HostSessionEngine {
                 Err(err) => {
                     if let Some(track) = self.tracks.get_mut(&track_id) {
                         if Self::record_media_failure(
+                            track_id,
+                            track.display_id,
+                            &mut track.health,
+                            started.elapsed(),
+                            &err,
+                        ) {
+                            newly_terminal_tracks.push(track_id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 2: encode captured frames concurrently across independent NVENC sessions when two
+        // or more displays produced frames in this tick.
+        if !captured_jobs.is_empty() {
+            let mut matched: Vec<(
+                u16,
+                &mut TrackState,
+                crate::capture_dxgi_wgc::CapturedFrame,
+                Instant,
+                bool,
+            )> = Vec::with_capacity(captured_jobs.len());
+            for (&track_id, track) in self.tracks.iter_mut() {
+                if let Some((frame, started, recovery_required)) = captured_jobs.remove(&track_id) {
+                    matched.push((track_id, track, frame, started, recovery_required));
+                }
+            }
+            let encoded_batch: Vec<(
+                u16,
+                &mut TrackState,
+                Instant,
+                bool,
+                Result<Vec<EncodedFrameOutput>, EncoderError>,
+            )> = if matched.len() >= 2 {
+                std::thread::scope(|scope| {
+                    let mut iter = matched.into_iter();
+                    let (id0, tr0, fr0, st0, rec0) = iter.next().expect("len >= 2");
+                    let handles: Vec<_> = iter
+                        .map(|(tid, track, frame, started, recovery_required)| {
+                            scope.spawn(move || {
+                                let res = track.encoder.encode_frame(&frame, false);
+                                (tid, track, started, recovery_required, res)
+                            })
+                        })
+                        .collect();
+                    let res0 = tr0.encoder.encode_frame(&fr0, false);
+                    let mut results = Vec::with_capacity(handles.len() + 1);
+                    results.push((id0, tr0, st0, rec0, res0));
+                    for h in handles {
+                        if let Ok(item) = h.join() {
+                            results.push(item);
+                        }
+                    }
+                    results
+                })
+            } else {
+                matched
+                    .into_iter()
+                    .map(|(tid, track, frame, started, recovery_required)| {
+                        let res = track.encoder.encode_frame(&frame, false);
+                        (tid, track, started, recovery_required, res)
+                    })
+                    .collect()
+            };
+
+            for (track_id, track, started, recovery_required, encode_res) in encoded_batch {
+                match encode_res {
+                    Ok(encoded_frames) => {
+                        if let Some(actual) = track.encoder.take_fallback_config() {
+                            let display_id = track.display_id;
+                            info!(
+                                track_id,
+                                display_id,
+                                requested_quality_mode = ?actual.requested_quality_mode,
+                                actual_quality_mode = ?actual.quality_mode,
+                                degradation_reason = actual.degradation_reason,
+                                codec = ?actual.codec,
+                                chroma = ?actual.chroma,
+                                "re-announcing video track configuration after encoder fallback"
+                            );
+                            pending_configs.push(Self::video_track_config_message(
+                                track_id, display_id, &actual,
+                            ));
+                        }
+                        let dual_nv12 = track.encoder.config().dual_nv12_mode;
+                        let complete_recovery = !recovery_required
+                            || Self::is_complete_keyframe_recovery_batch(
+                                &encoded_frames,
+                                dual_nv12,
+                            );
+                        if complete_recovery && !encoded_frames.is_empty() {
+                            // Only a real emitted batch clears failures and the explicit request.
+                            track.health.record_success(started.elapsed());
+                            track.recovery_pending = false;
+                            track.keyframe_requested = false;
+                            track.incomplete_recovery_attempts = 0;
+                            for encoded in encoded_frames {
+                                out.frames.push(TrackFrame {
+                                    track_id,
+                                    frame: encoded,
+                                });
+                            }
+                        } else if recovery_required {
+                            // Predicted, empty or partial output cannot complete recovery. Bound
+                            // this forced-retry loop independently of transient error budgets.
+                            track.incomplete_recovery_attempts =
+                                track.incomplete_recovery_attempts.saturating_add(1);
+                            if track.incomplete_recovery_attempts
+                                >= MAX_INCOMPLETE_RECOVERY_ATTEMPTS
+                            {
+                                let reason = format!(
+                                    "forced keyframe recovery produced incomplete or empty output {MAX_INCOMPLETE_RECOVERY_ATTEMPTS} consecutive times while awaiting fence recovery"
+                                );
+                                Self::record_media_terminal_failure(
+                                    track_id,
+                                    track.display_id,
+                                    &mut track.health,
+                                    started.elapsed(),
+                                    &reason,
+                                );
+                                newly_terminal_tracks.push(track_id);
+                            } else {
+                                track.health.record_attempt(started.elapsed());
+                                debug!(
+                                    track_id,
+                                    attempts = track.incomplete_recovery_attempts,
+                                    "discarding incomplete keyframe batch while awaiting fence recovery"
+                                );
+                            }
+                        } else {
+                            track.health.record_attempt(started.elapsed());
+                        }
+                    }
+                    Err(err) => {
+                        if err.is_terminal() {
+                            Self::record_media_terminal_failure(
+                                track_id,
+                                track.display_id,
+                                &mut track.health,
+                                started.elapsed(),
+                                &err,
+                            );
+                            newly_terminal_tracks.push(track_id);
+                        } else if Self::record_media_failure(
                             track_id,
                             track.display_id,
                             &mut track.health,
@@ -8048,6 +8112,67 @@ async fn run_peer_session(
         })
     };
 
+    // Bounded Phase B FEC pipeline overlaps CPU GF(2^8) packetization with the next tick's GPU
+    // capture and NVENC encode without growing memory unboundedly under load.
+    struct FecPipelineJob {
+        epoch: u64,
+        cache: Arc<Mutex<OutboundShardRetransmitCache>>,
+        raw: RawMediaTick,
+        mtu_override: Option<usize>,
+    }
+    let (fec_tx, mut fec_rx) = tokio::sync::mpsc::channel::<FecPipelineJob>(4);
+    let fec_task = {
+        let media = Arc::clone(&media);
+        let media_queue = media_queue.clone();
+        tokio::spawn(async move {
+            while let Some(job) = fec_rx.recv().await {
+                if job.epoch != media.current() {
+                    continue;
+                }
+                let FecPipelineJob {
+                    epoch,
+                    cache,
+                    raw,
+                    mtu_override,
+                } = job;
+                let packetized = tokio::task::spawn_blocking(move || {
+                    let shards = packetize_media_tick_with_mtu(&raw, mtu_override)?;
+                    cache.lock().record_all(shards.clone());
+                    Ok::<_, prismadesk_net::NetError>(shards)
+                })
+                .await;
+                let shards = match packetized {
+                    Ok(Ok(shards)) => shards,
+                    Ok(Err(err)) => {
+                        warn!("FEC packetization failed: {err}");
+                        continue;
+                    }
+                    Err(err) => {
+                        warn!("FEC packetization task failed: {err}");
+                        continue;
+                    }
+                };
+                if epoch != media.current() {
+                    continue;
+                }
+                // One channel item is one complete logical frame, including every Dual-NV12
+                // substream. Capacity, expiry and dependency recovery therefore apply atomically.
+                let frames = group_logical_video_frames(shards);
+                for ((track_id, _), batch) in frames {
+                    let bytes: usize = batch.iter().map(|shard| shard.payload.len()).sum();
+                    if bytes > MAX_QUEUED_VIDEO_BYTES {
+                        debug!(track_id, bytes, "oversized video frame dropped");
+                        media.request_recovery(track_id);
+                        continue;
+                    }
+                    // Admission is non-blocking for every track, including keyframes. Per-track
+                    // replacement and the shared byte bound are handled by the queue itself.
+                    media_queue.push(EgressItem::Shards(epoch, batch, Instant::now()));
+                }
+            }
+        })
+    };
+
     // The media pipeline runs in its own task: a multi-megabyte lossless keyframe takes long to
     // FEC-encode and send, and must never delay control messages (input, NACK, RFI, power).
     let media_task = {
@@ -8056,6 +8181,7 @@ async fn run_peer_session(
         let media = Arc::clone(&media);
         let control_tx = control_tx.clone();
         let session_terminated = Arc::clone(&session_terminated);
+        let fec_tx = fec_tx.clone();
         tokio::spawn(async move {
             let mut media_tick = tokio::time::interval(frame_period);
             // Never burst to catch up: a late tick just means the next frame is captured late.
@@ -8126,40 +8252,24 @@ async fn run_peer_session(
                         .await;
                 }
 
-                // GF(256) FEC is CPU-bound: run it on the blocking pool, without the engine lock.
-                let mtu_override = media
-                    .use_tunnel_mtu()
-                    .then_some(prismadesk_proto::TUNNEL_SAFE_UDP_MTU);
-                let packetized = tokio::task::spawn_blocking(move || {
-                    let shards = packetize_media_tick_with_mtu(&raw, mtu_override)?;
-                    cache.lock().record_all(shards.clone());
-                    Ok::<_, prismadesk_net::NetError>(shards)
-                })
-                .await;
-                let shards = match packetized {
-                    Ok(Ok(shards)) => shards,
-                    Ok(Err(err)) => {
-                        warn!("FEC packetization failed: {err}");
-                        continue;
+                // GF(256) FEC is CPU-bound: hand off to the bounded FEC pipeline task so the next
+                // tick's GPU capture/encode can overlap with packetization.
+                if !raw.frames.is_empty() {
+                    let mtu_override = media
+                        .use_tunnel_mtu()
+                        .then_some(prismadesk_proto::TUNNEL_SAFE_UDP_MTU);
+                    if fec_tx
+                        .send(FecPipelineJob {
+                            epoch,
+                            cache,
+                            raw,
+                            mtu_override,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        break;
                     }
-                    Err(err) => {
-                        warn!("FEC packetization task failed: {err}");
-                        continue;
-                    }
-                };
-                // One channel item is one complete logical frame, including every Dual-NV12
-                // substream. Capacity, expiry and dependency recovery therefore apply atomically.
-                let frames = group_logical_video_frames(shards);
-                for ((track_id, _), batch) in frames {
-                    let bytes: usize = batch.iter().map(|shard| shard.payload.len()).sum();
-                    if bytes > MAX_QUEUED_VIDEO_BYTES {
-                        debug!(track_id, bytes, "oversized video frame dropped");
-                        media.request_recovery(track_id);
-                        continue;
-                    }
-                    // Admission is non-blocking for every track, including keyframes. Per-track
-                    // replacement and the shared byte bound are handled by the queue itself.
-                    media_queue.push(EgressItem::Shards(epoch, batch, Instant::now()));
                 }
             }
         })
@@ -8477,10 +8587,13 @@ async fn run_peer_session(
     // Lower this session's banner entry as soon as the control loop ends, before the media and
     // egress tasks are torn down.
     drop(banner_guard);
+    drop(fec_tx);
     media_task.abort();
+    fec_task.abort();
     audio_aux_task.abort();
     audio_lifecycle.abort();
     let _ = media_task.await;
+    let _ = fec_task.await;
     let _ = audio_aux_task.await;
     // Never abort the egress task before its queued reliable control replies are acknowledged
     // (or the bounded flush timeout expires): the terminal rejection must leave before the

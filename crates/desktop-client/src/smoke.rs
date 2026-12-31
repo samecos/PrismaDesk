@@ -208,6 +208,10 @@ pub fn connect(
         .build()?;
     let route = viewer::route_for(&cfg, target)?;
     let tracks = MultiTrackSink::new(find_ffmpeg(&cfg.ffmpeg), None);
+    #[cfg(target_os = "macos")]
+    let smoke_zerocopy = std::env::var("PRISMADESK_SMOKE_ZEROCOPY")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on"));
     let events = Arc::new(Mutex::new(Vec::new()));
     let cursor_slot = viewer::RemoteCursorSlot::new(None);
     let viewer_sess = runtime.block_on(viewer::connect(
@@ -281,6 +285,10 @@ pub fn connect(
             .spawn(move || {
                 while started.elapsed() < Duration::from_secs(secs + 2) {
                     for (tid, _meta, slot) in tracks_probe.track_snapshots() {
+                        #[cfg(target_os = "macos")]
+                        if smoke_zerocopy {
+                            slot.set_gpu_surface_enabled(true);
+                        }
                         let pts = slot.last_capture_pts_us();
                         if pts > 0 {
                             clock.record_track_video_pts(tid, pts);
@@ -299,6 +307,10 @@ pub fn connect(
         let mut first_dec = crate::decode::DecoderInfo::default();
         let mut first_err = None;
         for (tid, _meta, slot) in tracks.track_snapshots() {
+            #[cfg(target_os = "macos")]
+            if smoke_zerocopy {
+                slot.set_gpu_surface_enabled(true);
+            }
             total_decoded += slot.decoded();
             if first_dec.backend.is_empty() {
                 first_dec = slot.decoder_info();
@@ -406,7 +418,8 @@ pub fn connect(
         let mut f = std::fs::File::create(&path)?;
         writeln!(f, "P6\n{} {}\n255", ready.width, ready.height)?;
         let mut rgb = Vec::with_capacity((ready.width as usize) * (ready.height as usize) * 3);
-        for px in ready.image.as_raw().chunks_exact(4) {
+        let img = ready.materialize_color_image();
+        for px in img.as_raw().chunks_exact(4) {
             rgb.extend_from_slice(&px[..3]);
         }
         f.write_all(&rgb)?;

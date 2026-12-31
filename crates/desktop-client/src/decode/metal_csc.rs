@@ -27,26 +27,43 @@
 use std::ffi::c_void;
 use std::mem;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicU64, Ordering};
 
+use objc2::msg_send;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
-use objc2_core_foundation::{CFEqual, CFRetained, CFType};
+use objc2_core_foundation::{CFBoolean, CFDictionary, CFEqual, CFRetained, CFType};
 use objc2_core_video::{
-    CVImageBuffer, CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture,
-    CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow, CVPixelBufferGetHeight,
-    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetPlaneCount,
-    CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane, CVPixelBufferLockBaseAddress,
-    CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress, kCVImageBufferYCbCrMatrixKey,
-    kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_709_2,
-    kCVImageBufferYCbCrMatrix_ITU_R_2020, kCVPixelFormatType_32BGRA, kCVPixelFormatType_32RGBA,
-    kCVPixelFormatType_Lossless_32BGRA, kCVPixelFormatType_Lossy_32BGRA, kCVReturnSuccess,
+    CVImageBuffer, CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBuffer,
+    CVPixelBufferCreate, CVPixelBufferGetBaseAddress, CVPixelBufferGetBytesPerRow,
+    CVPixelBufferGetHeight, CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
+    CVPixelBufferGetPlaneCount, CVPixelBufferGetWidth, CVPixelBufferGetWidthOfPlane,
+    CVPixelBufferLockBaseAddress, CVPixelBufferLockFlags, CVPixelBufferUnlockBaseAddress,
+    kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+    kCVImageBufferYCbCrMatrix_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_2020,
+    kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey, kCVPixelBufferIOSurfacePropertiesKey,
+    kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferOpenGLCompatibilityKey,
+    kCVPixelFormatType_32BGRA, kCVPixelFormatType_32RGBA, kCVPixelFormatType_Lossless_32BGRA,
+    kCVPixelFormatType_Lossy_32BGRA, kCVReturnSuccess,
 };
 use objc2_foundation::NSString;
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLComputeCommandEncoder, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice,
-    MTLLibrary, MTLPixelFormat, MTLResourceOptions, MTLSize, MTLTexture,
+    MTLLibrary, MTLPixelFormat, MTLResourceOptions, MTLSize, MTLStorageMode, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage,
 };
+
+#[link(name = "CoreVideo", kind = "framework")]
+unsafe extern "C" {
+    #[link_name = "CVPixelBufferGetIOSurface"]
+    fn cv_pixel_buffer_get_iosurface_raw(pixel_buffer: *const c_void) -> *mut c_void;
+}
+
+#[link(name = "IOSurface", kind = "framework")]
+unsafe extern "C" {
+    fn IOSurfaceGetID(buffer: *mut c_void) -> u32;
+}
 
 use crate::pixel::{ColorMatrix, ColorRange};
 
@@ -330,7 +347,228 @@ kernel void bgra_to_rgba(
     float4 c = tex_bgra.read(gid);
     out_rgba[gid.y * u.out_width + gid.x] = rgb_to_rgba8(c.rgb);
 }
+
+// 6. Zero-copy IOSurface-backed BGRA8Unorm texture outputs (texture(4), uniforms at buffer(1)).
+kernel void biplanar_420_to_tex(
+    texture2d<float, access::read> tex_y [[texture(0)]],
+    texture2d<float, access::sample> tex_uv [[texture(1)]],
+    texture2d<float, access::write> out_tex [[texture(4)]],
+    constant ConvertUniforms& u [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.out_width || gid.y >= u.out_height) {
+        return;
+    }
+    constexpr sampler uv_sampler(coord::normalized, filter::linear, address::clamp_to_edge);
+    float2 uv_coord = (float2(gid) + 0.5f) / float2(float(u.luma_width), float(u.luma_height));
+    float y = tex_y.read(gid).r;
+    float2 uv = tex_uv.sample(uv_sampler, uv_coord, level(0.0f)).rg;
+    float3 rgb = yuv_to_rgb(y, uv.x, uv.y, u.color_mode, u.is_10bit);
+    out_tex.write(float4(rgb, 1.0f), gid);
+}
+
+kernel void biplanar_444_to_tex(
+    texture2d<float, access::read> tex_y [[texture(0)]],
+    texture2d<float, access::read> tex_uv [[texture(1)]],
+    texture2d<float, access::write> out_tex [[texture(4)]],
+    constant ConvertUniforms& u [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.out_width || gid.y >= u.out_height) {
+        return;
+    }
+    float y = tex_y.read(gid).r;
+    float2 uv = tex_uv.read(gid).rg;
+    float3 rgb = yuv_to_rgb(y, uv.x, uv.y, u.color_mode, u.is_10bit);
+    out_tex.write(float4(rgb, 1.0f), gid);
+}
+
+kernel void triplanar_444_to_tex(
+    texture2d<float, access::read> tex_y [[texture(0)]],
+    texture2d<float, access::read> tex_u [[texture(1)]],
+    texture2d<float, access::read> tex_v [[texture(2)]],
+    texture2d<float, access::write> out_tex [[texture(4)]],
+    constant ConvertUniforms& u [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.out_width || gid.y >= u.out_height) {
+        return;
+    }
+    float y = tex_y.read(gid).r;
+    float cb = tex_u.read(gid).r;
+    float cr = tex_v.read(gid).r;
+    float3 rgb = yuv_to_rgb(y, cb, cr, u.color_mode, u.is_10bit);
+    out_tex.write(float4(rgb, 1.0f), gid);
+}
+
+kernel void triplanar_420_to_tex(
+    texture2d<float, access::read> tex_y [[texture(0)]],
+    texture2d<float, access::sample> tex_u [[texture(1)]],
+    texture2d<float, access::sample> tex_v [[texture(2)]],
+    texture2d<float, access::write> out_tex [[texture(4)]],
+    constant ConvertUniforms& u [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.out_width || gid.y >= u.out_height) {
+        return;
+    }
+    constexpr sampler uv_sampler(coord::normalized, filter::linear, address::clamp_to_edge);
+    float2 uv_coord = (float2(gid) + 0.5f) / float2(float(u.luma_width), float(u.luma_height));
+    float y = tex_y.read(gid).r;
+    float cb = tex_u.sample(uv_sampler, uv_coord, level(0.0f)).r;
+    float cr = tex_v.sample(uv_sampler, uv_coord, level(0.0f)).r;
+    float3 rgb = yuv_to_rgb(y, cb, cr, u.color_mode, u.is_10bit);
+    out_tex.write(float4(rgb, 1.0f), gid);
+}
+
+kernel void dual_nv12_to_tex(
+    texture2d<float, access::read> tex0_y [[texture(0)]],
+    texture2d<float, access::read> tex0_uv [[texture(1)]],
+    texture2d<float, access::read> tex1_y [[texture(2)]],
+    texture2d<float, access::read> tex1_uv [[texture(3)]],
+    texture2d<float, access::write> out_tex [[texture(4)]],
+    constant ConvertUniforms& u [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.out_width || gid.y >= u.out_height) {
+        return;
+    }
+    uint2 block = gid >> 1u;
+    uint2 base = block << 1u;
+    uint parity = ((gid.y & 1u) << 1u) | (gid.x & 1u);
+    uint max_x = max(u.luma_width, 1u) - 1u;
+    uint max_y = max(u.luma_height, 1u) - 1u;
+
+    float2 uv;
+    if (parity == 0u) {
+        uv = tex0_uv.read(block).rg;
+    } else if (parity == 1u) {
+        float cb = tex1_y.read(uint2(base.x, base.y)).r;
+        float cr = tex1_y.read(uint2(min(base.x + 1u, max_x), base.y)).r;
+        uv = float2(cb, cr);
+    } else if (parity == 2u) {
+        uint row_y = min(base.y + 1u, max_y);
+        float cb = tex1_y.read(uint2(base.x, row_y)).r;
+        float cr = tex1_y.read(uint2(min(base.x + 1u, max_x), row_y)).r;
+        uv = float2(cb, cr);
+    } else {
+        uv = tex1_uv.read(block).rg;
+    }
+
+    float y = tex0_y.read(gid).r;
+    float3 rgb = yuv_to_rgb(y, uv.x, uv.y, u.color_mode, u.is_10bit);
+    out_tex.write(float4(rgb, 1.0f), gid);
+}
+
+kernel void bgra_to_tex(
+    texture2d<float, access::read> tex_bgra [[texture(0)]],
+    texture2d<float, access::write> out_tex [[texture(4)]],
+    constant ConvertUniforms& u [[buffer(1)]],
+    uint2 gid [[thread_position_in_grid]]
+) {
+    if (gid.x >= u.out_width || gid.y >= u.out_height) {
+        return;
+    }
+    float4 c = tex_bgra.read(gid);
+    out_tex.write(float4(c.rgb, 1.0f), gid);
+}
 "#;
+
+/// Zero-copy IOSurface-backed `BGRA8Unorm` frame written directly by Metal compute and sampled
+/// directly by OpenGL (`CGLTexImageIOSurface2D` with `GL_TEXTURE_RECTANGLE`).
+pub struct MacIoSurfaceFrame {
+    pixel_buffer: CFRetained<CVImageBuffer>,
+    mtl_texture: Retained<ProtocolObject<dyn MTLTexture>>,
+    iosurface_ptr: *mut c_void,
+    surface_id: u32,
+    width: u32,
+    height: u32,
+    write_seq: AtomicU64,
+}
+
+// SAFETY: `pixel_buffer` retains the underlying `IOSurfaceRef` for the entire lifetime of this
+// struct; GPU writes happen only while the decoder thread holds unique ownership (`strong_count
+// == 1`) and completes `waitUntilCompleted` before publishing to the UI thread for read-only GL
+// sampling.
+unsafe impl Send for MacIoSurfaceFrame {}
+unsafe impl Sync for MacIoSurfaceFrame {}
+
+impl MacIoSurfaceFrame {
+    /// Width of the backing IOSurface texture in pixels.
+    pub fn width(&self) -> u32 {
+        self.width
+    }
+
+    /// Height of the backing IOSurface texture in pixels.
+    pub fn height(&self) -> u32 {
+        self.height
+    }
+
+    /// Kernel-assigned IOSurface identifier for GL binding cache invalidation.
+    pub fn surface_id(&self) -> u32 {
+        self.surface_id
+    }
+
+    /// Raw `IOSurfaceRef` retained by `pixel_buffer`, valid while `self` is alive.
+    pub fn iosurface_ptr(&self) -> *mut c_void {
+        self.iosurface_ptr
+    }
+
+    /// Monotonic write sequence incremented after each completed Metal compute pass.
+    pub fn write_seq(&self) -> u64 {
+        self.write_seq.load(Ordering::Acquire)
+    }
+
+    fn bump_write_seq(&self) {
+        self.write_seq.fetch_add(1, Ordering::Release);
+    }
+
+    /// Materializes an `egui::ColorImage` by reading the `32BGRA` IOSurface on the CPU.
+    ///
+    /// Used only on demand (for example `--smoke-connect` PPM export, takeover replay, or tests),
+    /// never on the normal macOS zero-copy display path.
+    pub fn to_color_image(&self) -> Option<egui::ColorImage> {
+        let w = self.width as usize;
+        let h = self.height as usize;
+        if w == 0 || h == 0 {
+            return None;
+        }
+        // SAFETY: `self.pixel_buffer` is a live `32BGRA` pixel buffer; locked read-only and
+        // unlocked unconditionally before returning.
+        let lock_status =
+            unsafe { CVPixelBufferLockBaseAddress(&self.pixel_buffer, CVPixelBufferLockFlags::ReadOnly) };
+        if lock_status != kCVReturnSuccess {
+            return None;
+        }
+        let result = (|| {
+            let base = CVPixelBufferGetBaseAddress(&self.pixel_buffer).cast::<u8>();
+            if base.is_null() {
+                return None;
+            }
+            let stride = CVPixelBufferGetBytesPerRow(&self.pixel_buffer);
+            let row_bytes = w.checked_mul(4)?;
+            if stride < row_bytes {
+                return None;
+            }
+            let mut pixels = Vec::with_capacity(w.checked_mul(h)?);
+            for y in 0..h {
+                // SAFETY: base is locked read-only and `stride >= row_bytes`.
+                let row = unsafe { std::slice::from_raw_parts(base.add(y * stride), row_bytes) };
+                for px in row.chunks_exact(4) {
+                    pixels.push(egui::Color32::from_rgba_premultiplied(
+                        px[2], px[1], px[0], 255,
+                    ));
+                }
+            }
+            Some(egui::ColorImage::new([w, h], pixels))
+        })();
+        // SAFETY: matches the successful read-only lock above.
+        unsafe {
+            CVPixelBufferUnlockBaseAddress(&self.pixel_buffer, CVPixelBufferLockFlags::ReadOnly);
+        }
+        result
+    }
+}
 
 /// Retained `CVMetalTexture` paired with its underlying `MTLTexture`.
 /// Holding `_cv_tex` prevents CoreVideo from recycling the IOSurface plane before GPU completion.
@@ -365,6 +603,13 @@ pub struct MetalConverter {
     pipe_dual_nv12: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Pipeline running `bgra_to_rgba` for single-plane 32BGRA/32RGBA sources.
     pipe_bgra: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Zero-copy IOSurface-texture pipelines matching the 6 kernels above.
+    pipe_biplanar_420_tex: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pipe_biplanar_444_tex: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pipe_triplanar_444_tex: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pipe_triplanar_420_tex: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pipe_dual_nv12_tex: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    pipe_bgra_tex: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Reusable `StorageModeShared` RGBA8 output buffer, grown on demand.
     output_buf: Option<Retained<ProtocolObject<dyn MTLBuffer>>>,
 }
@@ -404,6 +649,12 @@ impl MetalConverter {
             let pipe_triplanar_420 = build_pipeline(&device, &library, "triplanar_420_to_rgba")?;
             let pipe_dual_nv12 = build_pipeline(&device, &library, "dual_nv12_to_rgba")?;
             let pipe_bgra = build_pipeline(&device, &library, "bgra_to_rgba")?;
+            let pipe_biplanar_420_tex = build_pipeline(&device, &library, "biplanar_420_to_tex")?;
+            let pipe_biplanar_444_tex = build_pipeline(&device, &library, "biplanar_444_to_tex")?;
+            let pipe_triplanar_444_tex = build_pipeline(&device, &library, "triplanar_444_to_tex")?;
+            let pipe_triplanar_420_tex = build_pipeline(&device, &library, "triplanar_420_to_tex")?;
+            let pipe_dual_nv12_tex = build_pipeline(&device, &library, "dual_nv12_to_tex")?;
+            let pipe_bgra_tex = build_pipeline(&device, &library, "bgra_to_tex")?;
 
             let mut cache_ptr: *mut CVMetalTextureCache = ptr::null_mut();
             // SAFETY: `device` is a live Metal device and `cache_ptr` is a valid out pointer that
@@ -436,6 +687,12 @@ impl MetalConverter {
                 pipe_triplanar_420,
                 pipe_dual_nv12,
                 pipe_bgra,
+                pipe_biplanar_420_tex,
+                pipe_biplanar_444_tex,
+                pipe_triplanar_444_tex,
+                pipe_triplanar_420_tex,
+                pipe_dual_nv12_tex,
+                pipe_bgra_tex,
                 output_buf: None,
             })
         })
@@ -1444,6 +1701,438 @@ impl MetalConverter {
         let src_ptr = out_buf.contents().as_ptr().cast::<u8>().cast_const();
         out.copy_from_raw(src_ptr, pixel_count)
     }
+
+    /// Allocates an IOSurface-backed `32BGRA` `CVImageBuffer` paired with a `BGRA8Unorm`
+    /// `MTLTexture` suitable for direct Metal compute writes and OpenGL rectangle-texture sampling.
+    pub fn allocate_iosurface_frame(
+        &self,
+        width: u32,
+        height: u32,
+    ) -> Result<MacIoSurfaceFrame, String> {
+        if width == 0 || height == 0 {
+            return Err(format!("invalid IOSurface frame size {width}x{height}"));
+        }
+        autoreleasepool(|_| {
+            let empty_iosurface: CFRetained<CFDictionary<CFType, CFType>> = CFDictionary::empty();
+            // SAFETY: CoreVideo dictionary keys are static `CFString` constants valid forever.
+            let (k_iosurface, k_metal, k_gl, k_gl_tex): (&CFType, &CFType, &CFType, &CFType) =
+                unsafe {
+                    (
+                        kCVPixelBufferIOSurfacePropertiesKey,
+                        kCVPixelBufferMetalCompatibilityKey,
+                        kCVPixelBufferOpenGLCompatibilityKey,
+                        kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey,
+                    )
+                };
+            let v_iosurface: &CFType = &*empty_iosurface;
+            let v_true: &CFType = CFBoolean::new(true);
+            let attrs: CFRetained<CFDictionary<CFType, CFType>> = CFDictionary::from_slices(
+                &[k_iosurface, k_metal, k_gl, k_gl_tex],
+                &[v_iosurface, v_true, v_true, v_true],
+            );
+
+            let mut pb_ptr: *mut CVPixelBuffer = ptr::null_mut();
+            // SAFETY: `attrs` is live and `pb_ptr` is a valid out pointer checked below.
+            let status = unsafe {
+                CVPixelBufferCreate(
+                    None,
+                    width as usize,
+                    height as usize,
+                    kCVPixelFormatType_32BGRA,
+                    Some(attrs.as_ref()),
+                    NonNull::from(&mut pb_ptr),
+                )
+            };
+            if status != kCVReturnSuccess || pb_ptr.is_null() {
+                return Err(format!(
+                    "CVPixelBufferCreate({width}x{height}, 32BGRA) failed (CVReturn {status})"
+                ));
+            }
+            // SAFETY: `CVPixelBufferCreate` returned an owned non-null `CVPixelBuffer`.
+            let pixel_buffer: CFRetained<CVImageBuffer> =
+                unsafe { CFRetained::from_raw(NonNull::new_unchecked(pb_ptr)) };
+            let iosurface_ptr = unsafe {
+                cv_pixel_buffer_get_iosurface_raw(CFRetained::as_ptr(&pixel_buffer).as_ptr().cast())
+            };
+            if iosurface_ptr.is_null() {
+                return Err("CVPixelBufferGetIOSurface returned null".into());
+            }
+            let surface_id = unsafe { IOSurfaceGetID(iosurface_ptr) };
+
+            // SAFETY: valid Metal pixel format and non-zero dimensions.
+            let desc = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    MTLPixelFormat::BGRA8Unorm,
+                    width as usize,
+                    height as usize,
+                    false,
+                )
+            };
+            desc.setUsage(MTLTextureUsage::ShaderWrite | MTLTextureUsage::ShaderRead);
+            desc.setStorageMode(MTLStorageMode::Shared);
+
+            // SAFETY: `self.device` is live, `desc` matches the `32BGRA` IOSurface dimensions and
+            // format, `iosurface_ptr` is retained by `pixel_buffer`, and `newTextureWithDescriptor`
+            // returns a +1 retained `MTLTexture`. `OpaqueIoSurface` carries the exact Objective-C
+            // type encoding `^{__IOSurface=}` checked by `objc2` debug assertions.
+            #[repr(C)]
+            struct OpaqueIoSurface {
+                _priv: [u8; 0],
+            }
+            unsafe impl objc2::encode::RefEncode for OpaqueIoSurface {
+                const ENCODING_REF: objc2::encode::Encoding =
+                    objc2::encode::Encoding::Pointer(&objc2::encode::Encoding::Struct(
+                        "__IOSurface",
+                        &[],
+                    ));
+            }
+            let io_surface_typed = iosurface_ptr.cast::<OpaqueIoSurface>();
+            let mtl_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>> = unsafe {
+                msg_send![
+                    &*self.device,
+                    newTextureWithDescriptor: &*desc,
+                    iosurface: io_surface_typed,
+                    plane: 0usize
+                ]
+            };
+            let mtl_texture = mtl_texture
+                .ok_or_else(|| "MTLDevice::newTextureWithDescriptor:iosurface: returned nil")?;
+
+            Ok(MacIoSurfaceFrame {
+                pixel_buffer,
+                mtl_texture,
+                iosurface_ptr,
+                surface_id,
+                width,
+                height,
+                write_seq: AtomicU64::new(0),
+            })
+        })
+    }
+
+    /// Converts a single `CVImageBuffer` straight into an IOSurface-backed `BGRA8Unorm` texture
+    /// with zero CPU pixel copy.
+    pub fn convert_single_to_iosurface(
+        &mut self,
+        image: &CVImageBuffer,
+        clean_width: u32,
+        clean_height: u32,
+        hint: ColorHint,
+        target: &MacIoSurfaceFrame,
+    ) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let pf = CVPixelBufferGetPixelFormatType(image);
+            let plane_count = CVPixelBufferGetPlaneCount(image);
+            let buf_w = CVPixelBufferGetWidth(image);
+            let buf_h = CVPixelBufferGetHeight(image);
+            let out_w = if clean_width > 0 {
+                (clean_width as usize).min(buf_w)
+            } else {
+                buf_w
+            };
+            let out_h = if clean_height > 0 {
+                (clean_height as usize).min(buf_h)
+            } else {
+                buf_h
+            };
+            if out_w == 0 || out_h == 0 {
+                return Err(format!(
+                    "empty frame dimensions: clean={clean_width}x{clean_height}, buffer={buf_w}x{buf_h}"
+                ));
+            }
+            if out_w != target.width as usize || out_h != target.height as usize {
+                return Err(format!(
+                    "IOSurface target size mismatch: frame={out_w}x{out_h}, target={}x{}",
+                    target.width, target.height
+                ));
+            }
+
+            let res = match plane_count {
+                0 => {
+                    let mtl_fmt = match pf {
+                        kCVPixelFormatType_32BGRA
+                        | kCVPixelFormatType_Lossless_32BGRA
+                        | kCVPixelFormatType_Lossy_32BGRA => MTLPixelFormat::BGRA8Unorm,
+                        kCVPixelFormatType_32RGBA => MTLPixelFormat::RGBA8Unorm,
+                        _ => {
+                            return Err(format!(
+                                "unsupported single-plane CVImageBuffer format '{}' (0x{pf:08x})",
+                                fourcc_string(pf)
+                            ));
+                        }
+                    };
+                    let plane = self.bind_plane(image, mtl_fmt, buf_w, buf_h, 0)?;
+                    let uniforms = ConvertUniforms {
+                        out_width: out_w as u32,
+                        out_height: out_h as u32,
+                        luma_width: buf_w as u32,
+                        luma_height: buf_h as u32,
+                        color_mode: COLOR_MODE_BT709_FULL,
+                        is_10bit: 0,
+                        _pad0: 0,
+                        _pad1: 0,
+                    };
+                    let r = self.run_compute_to_texture(
+                        &*self.pipe_bgra_tex,
+                        &[&*plane.mtl_tex],
+                        &*target.mtl_texture,
+                        &uniforms,
+                        out_w,
+                        out_h,
+                    );
+                    drop(plane);
+                    r
+                }
+                2 => {
+                    let w0 = CVPixelBufferGetWidthOfPlane(image, 0);
+                    let h0 = CVPixelBufferGetHeightOfPlane(image, 0);
+                    let w1 = CVPixelBufferGetWidthOfPlane(image, 1);
+                    let h1 = CVPixelBufferGetHeightOfPlane(image, 1);
+                    if w0 == 0 || h0 == 0 || w1 == 0 || h1 == 0 {
+                        return Err(format!(
+                            "invalid bi-planar dimensions: plane0={w0}x{h0}, plane1={w1}x{h1}"
+                        ));
+                    }
+                    let (fmt_y, fmt_uv) = biplanar_metal_formats(pf);
+                    let is_444 = w1 >= w0 && h1 >= h0;
+                    let color_mode = detect_color_mode(image, pf, hint);
+                    let uniforms = ConvertUniforms {
+                        out_width: out_w as u32,
+                        out_height: out_h as u32,
+                        luma_width: w0 as u32,
+                        luma_height: h0 as u32,
+                        color_mode,
+                        is_10bit: u32::from(is_10bit_fourcc(pf)),
+                        _pad0: 0,
+                        _pad1: 0,
+                    };
+                    let p0 = self.bind_plane(image, fmt_y, w0, h0, 0)?;
+                    let p1 = self.bind_plane(image, fmt_uv, w1, h1, 1)?;
+                    let pipeline = if is_444 {
+                        &*self.pipe_biplanar_444_tex
+                    } else {
+                        &*self.pipe_biplanar_420_tex
+                    };
+                    self.run_compute_to_texture(
+                        pipeline,
+                        &[&*p0.mtl_tex, &*p1.mtl_tex],
+                        &*target.mtl_texture,
+                        &uniforms,
+                        out_w,
+                        out_h,
+                    )
+                }
+                3 => {
+                    let w0 = CVPixelBufferGetWidthOfPlane(image, 0);
+                    let h0 = CVPixelBufferGetHeightOfPlane(image, 0);
+                    let w1 = CVPixelBufferGetWidthOfPlane(image, 1);
+                    let h1 = CVPixelBufferGetHeightOfPlane(image, 1);
+                    let w2 = CVPixelBufferGetWidthOfPlane(image, 2);
+                    let h2 = CVPixelBufferGetHeightOfPlane(image, 2);
+                    if w0 == 0 || h0 == 0 || w1 == 0 || h1 == 0 || w2 == 0 || h2 == 0 {
+                        return Err(format!(
+                            "invalid tri-planar dimensions: p0={w0}x{h0}, p1={w1}x{h1}, p2={w2}x{h2}"
+                        ));
+                    }
+                    let fmt = if is_16bit_fourcc(pf) {
+                        MTLPixelFormat::R16Unorm
+                    } else {
+                        MTLPixelFormat::R8Unorm
+                    };
+                    let is_444 = w1 >= w0 && h1 >= h0 && w2 >= w0 && h2 >= h0;
+                    let color_mode = detect_color_mode(image, pf, hint);
+                    let uniforms = ConvertUniforms {
+                        out_width: out_w as u32,
+                        out_height: out_h as u32,
+                        luma_width: w0 as u32,
+                        luma_height: h0 as u32,
+                        color_mode,
+                        is_10bit: u32::from(is_10bit_fourcc(pf)),
+                        _pad0: 0,
+                        _pad1: 0,
+                    };
+                    let p0 = self.bind_plane(image, fmt, w0, h0, 0)?;
+                    let p1 = self.bind_plane(image, fmt, w1, h1, 1)?;
+                    let p2 = self.bind_plane(image, fmt, w2, h2, 2)?;
+                    let pipeline = if is_444 {
+                        &*self.pipe_triplanar_444_tex
+                    } else {
+                        &*self.pipe_triplanar_420_tex
+                    };
+                    self.run_compute_to_texture(
+                        pipeline,
+                        &[&*p0.mtl_tex, &*p1.mtl_tex, &*p2.mtl_tex],
+                        &*target.mtl_texture,
+                        &uniforms,
+                        out_w,
+                        out_h,
+                    )
+                }
+                _ => Err(format!(
+                    "unsupported CVImageBuffer format '{}' (0x{pf:08x}) with {plane_count} planes",
+                    fourcc_string(pf)
+                )),
+            };
+            self.texture_cache.flush(0);
+            if res.is_ok() {
+                target.bump_write_seq();
+            }
+            res
+        })
+    }
+
+    /// Reconstructs Dual-NV12 4:4:4 straight into an IOSurface-backed `BGRA8Unorm` texture with
+    /// zero CPU pixel copy.
+    pub fn convert_dual_nv12_to_iosurface(
+        &mut self,
+        primary: &CVImageBuffer,
+        aux: &CVImageBuffer,
+        clean_width: u32,
+        clean_height: u32,
+        target: &MacIoSurfaceFrame,
+    ) -> Result<(), String> {
+        autoreleasepool(|_| {
+            let planes0 = CVPixelBufferGetPlaneCount(primary);
+            let planes1 = CVPixelBufferGetPlaneCount(aux);
+            if planes0 < 2 || planes1 < 2 {
+                return Err(format!(
+                    "Dual-NV12 requires two bi-planar CVImageBuffers (got {planes0} and {planes1} planes)"
+                ));
+            }
+            let pf0 = CVPixelBufferGetPixelFormatType(primary);
+            let pf1 = CVPixelBufferGetPixelFormatType(aux);
+            let p0_w0 = CVPixelBufferGetWidthOfPlane(primary, 0);
+            let p0_h0 = CVPixelBufferGetHeightOfPlane(primary, 0);
+            let p0_w1 = CVPixelBufferGetWidthOfPlane(primary, 1);
+            let p0_h1 = CVPixelBufferGetHeightOfPlane(primary, 1);
+            let p1_w0 = CVPixelBufferGetWidthOfPlane(aux, 0);
+            let p1_h0 = CVPixelBufferGetHeightOfPlane(aux, 0);
+            let p1_w1 = CVPixelBufferGetWidthOfPlane(aux, 1);
+            let p1_h1 = CVPixelBufferGetHeightOfPlane(aux, 1);
+
+            let max_w = p0_w0.min(p1_w0);
+            let max_h = p0_h0.min(p1_h0);
+            let out_w = if clean_width > 0 {
+                (clean_width as usize).min(max_w)
+            } else {
+                max_w
+            };
+            let out_h = if clean_height > 0 {
+                (clean_height as usize).min(max_h)
+            } else {
+                max_h
+            };
+            if out_w == 0 || out_h == 0 || p0_w1 == 0 || p0_h1 == 0 || p1_w1 == 0 || p1_h1 == 0 {
+                return Err("invalid Dual-NV12 dimensions".into());
+            }
+            if out_w != target.width as usize || out_h != target.height as usize {
+                return Err(format!(
+                    "IOSurface target size mismatch: frame={out_w}x{out_h}, target={}x{}",
+                    target.width, target.height
+                ));
+            }
+            let (fmt0_y, fmt0_uv) = biplanar_metal_formats(pf0);
+            let (fmt1_y, fmt1_uv) = biplanar_metal_formats(pf1);
+            let uniforms = ConvertUniforms {
+                out_width: out_w as u32,
+                out_height: out_h as u32,
+                luma_width: max_w as u32,
+                luma_height: max_h as u32,
+                color_mode: COLOR_MODE_BT709_FULL,
+                is_10bit: u32::from(is_10bit_fourcc(pf0)),
+                _pad0: 0,
+                _pad1: 0,
+            };
+            let res = {
+                let tex0_y = self.bind_plane(primary, fmt0_y, p0_w0, p0_h0, 0)?;
+                let tex0_uv = self.bind_plane(primary, fmt0_uv, p0_w1, p0_h1, 1)?;
+                let tex1_y = self.bind_plane(aux, fmt1_y, p1_w0, p1_h0, 0)?;
+                let tex1_uv = self.bind_plane(aux, fmt1_uv, p1_w1, p1_h1, 1)?;
+                self.run_compute_to_texture(
+                    &*self.pipe_dual_nv12_tex,
+                    &[
+                        &*tex0_y.mtl_tex,
+                        &*tex0_uv.mtl_tex,
+                        &*tex1_y.mtl_tex,
+                        &*tex1_uv.mtl_tex,
+                    ],
+                    &*target.mtl_texture,
+                    &uniforms,
+                    out_w,
+                    out_h,
+                )
+            };
+            self.texture_cache.flush(0);
+            if res.is_ok() {
+                target.bump_write_seq();
+            }
+            res
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_compute_to_texture(
+        &self,
+        pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+        in_textures: &[&ProtocolObject<dyn MTLTexture>],
+        out_tex: &ProtocolObject<dyn MTLTexture>,
+        uniforms: &ConvertUniforms,
+        out_w: usize,
+        out_h: usize,
+    ) -> Result<(), String> {
+        let cmd_buf = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| "MTLCommandQueue::commandBuffer returned nil".to_string())?;
+        let encoder = cmd_buf
+            .computeCommandEncoder()
+            .ok_or_else(|| "MTLCommandBuffer::computeCommandEncoder returned nil".to_string())?;
+
+        encoder.setComputePipelineState(pipeline);
+        for (idx, tex) in in_textures.iter().enumerate() {
+            // SAFETY: `tex` is a live Metal texture bound at shader slot `idx`.
+            unsafe {
+                encoder.setTexture_atIndex(Some(*tex), idx);
+            }
+        }
+        // SAFETY: `out_tex` is bound at shader slot 4 (`texture(4)`), and `setBytes` copies
+        // `ConvertUniforms` inline into the command buffer at `buffer(1)`.
+        unsafe {
+            encoder.setTexture_atIndex(Some(out_tex), 4);
+            encoder.setBytes_length_atIndex(
+                NonNull::from(uniforms).cast::<c_void>(),
+                mem::size_of::<ConvertUniforms>(),
+                1,
+            );
+        }
+
+        const TG_W: usize = 16;
+        const TG_H: usize = 16;
+        let threadgroups = MTLSize {
+            width: out_w.div_ceil(TG_W),
+            height: out_h.div_ceil(TG_H),
+            depth: 1,
+        };
+        let threads_per_group = MTLSize {
+            width: TG_W,
+            height: TG_H,
+            depth: 1,
+        };
+        encoder.dispatchThreadgroups_threadsPerThreadgroup(threadgroups, threads_per_group);
+        encoder.endEncoding();
+
+        cmd_buf.commit();
+        cmd_buf.waitUntilCompleted();
+
+        if cmd_buf.status() == MTLCommandBufferStatus::Error {
+            let msg = cmd_buf
+                .error()
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "unknown Metal command buffer error".to_string());
+            return Err(format!("Metal texture compute dispatch failed: {msg}"));
+        }
+        Ok(())
+    }
 }
 
 /// Destination buffer abstraction supporting both newly sized `Vec` and hot recycled slices.
@@ -2072,6 +2761,182 @@ mod tests {
         assert_eq!(rgba.len(), w * h * 4);
         for px in rgba.chunks_exact(4) {
             assert_eq!(px, &[240, 120, 10, 255]);
+        }
+    }
+
+    #[test]
+    fn macos_zerocopy_single_and_bgra_write_iosurface_and_read_back() {
+        let mut conv = MetalConverter::new().expect("MetalConverter::new");
+        let (w, h) = (16usize, 16usize);
+        let src = alloc_iosurface_pixel_buffer(w, h, kCVPixelFormatType_444YpCbCr8BiPlanarFullRange);
+
+        unsafe {
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&src, CVPixelBufferLockFlags(0)),
+                kCVReturnSuccess
+            );
+        }
+        let y_base = CVPixelBufferGetBaseAddressOfPlane(&src, 0).cast::<u8>();
+        let y_stride = CVPixelBufferGetBytesPerRowOfPlane(&src, 0);
+        let uv_base = CVPixelBufferGetBaseAddressOfPlane(&src, 1).cast::<u8>();
+        let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&src, 1);
+
+        let red = rgb_to_yuv709_full(255, 0, 0);
+        let green = rgb_to_yuv709_full(0, 255, 0);
+        let blue = rgb_to_yuv709_full(0, 0, 255);
+        for row in 0..h {
+            for col in 0..w {
+                let (yv, uv, vv) = match col % 3 {
+                    0 => red,
+                    1 => green,
+                    _ => blue,
+                };
+                unsafe {
+                    *y_base.add(row * y_stride + col) = yv;
+                    *uv_base.add(row * uv_stride + col * 2) = uv;
+                    *uv_base.add(row * uv_stride + col * 2 + 1) = vv;
+                }
+            }
+        }
+        unsafe {
+            CVPixelBufferUnlockBaseAddress(&src, CVPixelBufferLockFlags(0));
+        }
+
+        let target = conv
+            .allocate_iosurface_frame(w as u32, h as u32)
+            .expect("allocate_iosurface_frame");
+        assert_eq!(target.write_seq(), 0);
+        assert!(!target.iosurface_ptr().is_null());
+
+        conv.convert_single_to_iosurface(&src, w as u32, h as u32, ColorHint::default(), &target)
+            .expect("convert_single_to_iosurface");
+        assert_eq!(target.write_seq(), 1);
+
+        // Verify raw IOSurface memory layout is BGRA8.
+        unsafe {
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&target.pixel_buffer, CVPixelBufferLockFlags::ReadOnly),
+                kCVReturnSuccess
+            );
+        }
+        let base = CVPixelBufferGetBaseAddress(&target.pixel_buffer).cast::<u8>();
+        let stride = CVPixelBufferGetBytesPerRow(&target.pixel_buffer);
+        let px0 = unsafe { std::slice::from_raw_parts(base, 4) };
+        let px1 = unsafe { std::slice::from_raw_parts(base.add(4), 4) };
+        let px2 = unsafe { std::slice::from_raw_parts(base.add(8), 4) };
+        assert_rgba_near(&[px0[2], px0[1], px0[0], px0[3]], [255, 0, 0, 255], 2, "raw BGRA red");
+        assert_rgba_near(&[px1[2], px1[1], px1[0], px1[3]], [0, 255, 0, 255], 2, "raw BGRA green");
+        assert_rgba_near(&[px2[2], px2[1], px2[0], px2[3]], [0, 0, 255, 255], 2, "raw BGRA blue");
+        assert!(stride >= w * 4);
+        unsafe {
+            CVPixelBufferUnlockBaseAddress(&target.pixel_buffer, CVPixelBufferLockFlags::ReadOnly);
+        }
+
+        let img = target.to_color_image().expect("to_color_image");
+        for row in 0..h {
+            for col in 0..w {
+                let c = img.pixels()[row * w + col];
+                let expected = match col % 3 {
+                    0 => [255, 0, 0, 255],
+                    1 => [0, 255, 0, 255],
+                    _ => [0, 0, 255, 255],
+                };
+                assert_rgba_near(
+                    &[c.r(), c.g(), c.b(), c.a()],
+                    expected,
+                    2,
+                    &format!("iosurface 444 ({col},{row})"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn macos_zerocopy_dual_nv12_matches_cpu_reconstruction() {
+        let mut conv = MetalConverter::new().expect("MetalConverter::new");
+        let (w, h) = (16usize, 16usize);
+        let primary =
+            alloc_iosurface_pixel_buffer(w, h, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+        let aux =
+            alloc_iosurface_pixel_buffer(w, h, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange);
+
+        let mut expected_rgb = vec![[0u8; 3]; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                expected_rgb[y * w + x] = match ((x & 1), (y & 1)) {
+                    (0, 0) => [255, 0, 0],
+                    (1, 0) => [0, 255, 0],
+                    (0, 1) => [0, 0, 255],
+                    _ => [255, 255, 255],
+                };
+            }
+        }
+        unsafe {
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&primary, CVPixelBufferLockFlags(0)),
+                kCVReturnSuccess
+            );
+            assert_eq!(
+                CVPixelBufferLockBaseAddress(&aux, CVPixelBufferLockFlags(0)),
+                kCVReturnSuccess
+            );
+        }
+        let p0_y = CVPixelBufferGetBaseAddressOfPlane(&primary, 0).cast::<u8>();
+        let p0_y_stride = CVPixelBufferGetBytesPerRowOfPlane(&primary, 0);
+        let p0_uv = CVPixelBufferGetBaseAddressOfPlane(&primary, 1).cast::<u8>();
+        let p0_uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&primary, 1);
+        let p1_y = CVPixelBufferGetBaseAddressOfPlane(&aux, 0).cast::<u8>();
+        let p1_y_stride = CVPixelBufferGetBytesPerRowOfPlane(&aux, 0);
+        let p1_uv = CVPixelBufferGetBaseAddressOfPlane(&aux, 1).cast::<u8>();
+        let p1_uv_stride = CVPixelBufferGetBytesPerRowOfPlane(&aux, 1);
+
+        for by in 0..(h / 2) {
+            for bx in 0..(w / 2) {
+                let x = bx * 2;
+                let y = by * 2;
+                let (y00, u00, v00) = rgb_to_yuv709_full(255, 0, 0);
+                let (y10, u10, v10) = rgb_to_yuv709_full(0, 255, 0);
+                let (y01, u01, v01) = rgb_to_yuv709_full(0, 0, 255);
+                let (y11, u11, v11) = rgb_to_yuv709_full(255, 255, 255);
+                unsafe {
+                    *p0_y.add(y * p0_y_stride + x) = y00;
+                    *p0_y.add(y * p0_y_stride + x + 1) = y10;
+                    *p0_y.add((y + 1) * p0_y_stride + x) = y01;
+                    *p0_y.add((y + 1) * p0_y_stride + x + 1) = y11;
+                    *p0_uv.add(by * p0_uv_stride + bx * 2) = u00;
+                    *p0_uv.add(by * p0_uv_stride + bx * 2 + 1) = v00;
+                    *p1_y.add(y * p1_y_stride + x) = u10;
+                    *p1_y.add(y * p1_y_stride + x + 1) = v10;
+                    *p1_y.add((y + 1) * p1_y_stride + x) = u01;
+                    *p1_y.add((y + 1) * p1_y_stride + x + 1) = v01;
+                    *p1_uv.add(by * p1_uv_stride + bx * 2) = u11;
+                    *p1_uv.add(by * p1_uv_stride + bx * 2 + 1) = v11;
+                }
+            }
+        }
+        unsafe {
+            CVPixelBufferUnlockBaseAddress(&primary, CVPixelBufferLockFlags(0));
+            CVPixelBufferUnlockBaseAddress(&aux, CVPixelBufferLockFlags(0));
+        }
+
+        let target = conv
+            .allocate_iosurface_frame(w as u32, h as u32)
+            .expect("allocate_iosurface_frame");
+        conv.convert_dual_nv12_to_iosurface(&primary, &aux, w as u32, h as u32, &target)
+            .expect("convert_dual_nv12_to_iosurface");
+        assert_eq!(target.write_seq(), 1);
+        let img = target.to_color_image().expect("to_color_image");
+        for y in 0..h {
+            for x in 0..w {
+                let c = img.pixels()[y * w + x];
+                let [er, eg, eb] = expected_rgb[y * w + x];
+                assert_rgba_near(
+                    &[c.r(), c.g(), c.b(), c.a()],
+                    [er, eg, eb, 255],
+                    2,
+                    &format!("iosurface dual_nv12 ({x},{y})"),
+                );
+            }
         }
     }
 }

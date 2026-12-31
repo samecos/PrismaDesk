@@ -5350,6 +5350,74 @@ async fn sync_tracks_preserving_epoch<S: ControlSend + Sync>(
 mod media_flow;
 mod poll_budget;
 
+/// Packetizes one or more encoded frames in parallel across `std::thread::scope` when multiple
+/// displays or Dual-NV12 substreams are emitted in the same tick.
+fn packetize_frames_parallel(
+    packetizer: &FecVideoPacketizer,
+    items: &[(u16, &super::backend::EncodedFrame, u64)],
+) -> Vec<Result<Vec<EncodedVideoShard>, prismadesk_net::NetError>> {
+    if items.len() <= 1 {
+        return items
+            .iter()
+            .map(|&(track_id, frame, capture_pts_us)| {
+                packetizer.packetize_frame_with_pts(
+                    track_id,
+                    frame.substream_id,
+                    frame.frame_id,
+                    frame.is_keyframe,
+                    frame.is_intra_refresh,
+                    frame.host_encode_us,
+                    frame.format_tag,
+                    capture_pts_us,
+                    &frame.bitstream,
+                )
+            })
+            .collect();
+    }
+    std::thread::scope(|scope| {
+        let (&(tid0, frame0, pts0), rest) = items.split_first().expect("len >= 2");
+        let handles: Vec<_> = rest
+            .iter()
+            .map(|&(track_id, frame, capture_pts_us)| {
+                scope.spawn(move || {
+                    packetizer.packetize_frame_with_pts(
+                        track_id,
+                        frame.substream_id,
+                        frame.frame_id,
+                        frame.is_keyframe,
+                        frame.is_intra_refresh,
+                        frame.host_encode_us,
+                        frame.format_tag,
+                        capture_pts_us,
+                        &frame.bitstream,
+                    )
+                })
+            })
+            .collect();
+        let mut results = Vec::with_capacity(items.len());
+        results.push(packetizer.packetize_frame_with_pts(
+            tid0,
+            frame0.substream_id,
+            frame0.frame_id,
+            frame0.is_keyframe,
+            frame0.is_intra_refresh,
+            frame0.host_encode_us,
+            frame0.format_tag,
+            pts0,
+            &frame0.bitstream,
+        ));
+        for handle in handles {
+            match handle.join() {
+                Ok(res) => results.push(res),
+                Err(_) => results.push(Err(prismadesk_net::NetError::Protocol(
+                    "FEC worker thread panicked".into(),
+                ))),
+            }
+        }
+        results
+    })
+}
+
 /// One active capture track owned by the media thread, including the lifecycle fences of the
 /// configuration generation and track token that produced its frames.
 #[derive(Debug, Clone, Copy)]
@@ -5565,6 +5633,7 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
     let mut period = Duration::from_micros(1_000_000 / 160);
     let mut next_tick = Instant::now();
     let mut track_scheduler = media_flow::TrackScheduler::new(MAX_MEDIA_FAILURES);
+    let mut track_margins: BTreeMap<u16, Duration> = BTreeMap::new();
     let mut failed_tracks: BTreeMap<u16, TrackFailure> = BTreeMap::new();
     let mut track_display_sizes: BTreeMap<u32, (u32, u32)> = BTreeMap::new();
     let mut track_applied_rates: BTreeMap<u32, (u16, u32)> = BTreeMap::new();
@@ -5610,6 +5679,10 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                         &mut track_scheduler,
                         epoch,
                     );
+                    track_margins.retain(|tid, _| {
+                        configured_tracks.contains_key(tid)
+                            || tracks.iter().any(|t| t.track_id == *tid)
+                    });
                     finish_control_isolation(
                         closed_any,
                         &mut streaming,
@@ -5661,6 +5734,17 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                     });
                     for replaced in replaced_active {
                         track_scheduler.forget_track(replaced);
+                        track_margins.remove(&replaced);
+                    }
+                    if let Ok(profile) = &result {
+                        track_margins.insert(
+                            track_id,
+                            media_flow::track_encode_margin(
+                                profile.width,
+                                profile.height,
+                                profile.chroma,
+                            ),
+                        );
                     }
                     failed_tracks.retain(|_, failure| failure.display_id != display_id);
                     let track_token = media.track_token(track_id);
@@ -5722,6 +5806,7 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                 });
                 for closed in closed_active {
                     track_scheduler.forget_track(closed);
+                    track_margins.remove(&closed);
                 }
                 if allow_reentry {
                     // Only an explicit deselection releases the terminal-selection latch.
@@ -5916,6 +6001,9 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                 &mut track_scheduler,
                 epoch,
             );
+            track_margins.retain(|tid, _| {
+                configured_tracks.contains_key(tid) || tracks.iter().any(|t| t.track_id == *tid)
+            });
             finish_control_isolation(
                 closed_any,
                 &mut streaming,
@@ -5940,17 +6028,157 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
             let mut quarantined: Vec<TrackFailure> = Vec::new();
             let mut terminal_stopped: Vec<TrackFailure> = Vec::new();
             let active_track_ids: Vec<u16> = tracks.iter().map(|track| track.track_id).collect();
-            let poll_plans = track_scheduler.poll_plan(&active_track_ids, Instant::now(), period);
+            let poll_plans = track_scheduler.poll_plan_with_margins(
+                &active_track_ids,
+                &track_margins,
+                Instant::now(),
+                period,
+            );
+            let mut ready_items: Vec<(media_flow::TrackPollPlan, ActiveTrack, TrackFence)> =
+                Vec::with_capacity(poll_plans.len());
             for plan in poll_plans {
-                if tick_epoch != media.current() {
-                    break;
-                }
                 let Some(track) = tracks
                     .iter()
                     .find(|track| track.track_id == plan.track_id)
                     .copied()
                 else {
                     continue;
+                };
+                let fence = TrackFence {
+                    epoch: tick_epoch,
+                    track_id: track.track_id,
+                    display_id: track.display_id,
+                    profile_generation: track.profile_generation,
+                    track_token: track.track_token,
+                };
+                if !media.track_is_ready(fence) {
+                    continue;
+                }
+                ready_items.push((plan, track, fence));
+            }
+            let use_parallel_batch =
+                backend.supports_parallel_batch_capture() && ready_items.len() >= 2;
+            let packetizer = if media.use_tunnel_mtu() {
+                &tunnel_packetizer
+            } else {
+                &default_packetizer
+            };
+            let mut pre_polled: std::collections::VecDeque<(
+                media_flow::TrackPollPlan,
+                ActiveTrack,
+                TrackFence,
+                Instant,
+                Instant,
+                Duration,
+                Result<Vec<super::backend::EncodedFrame>, super::backend::VideoCaptureError>,
+                Option<Vec<Result<Vec<EncodedVideoShard>, prismadesk_net::NetError>>>,
+            )> = std::collections::VecDeque::new();
+            let mut seq_ready: std::vec::IntoIter<(
+                media_flow::TrackPollPlan,
+                ActiveTrack,
+                TrackFence,
+            )> = if use_parallel_batch {
+                for (plan, track, _) in &ready_items {
+                    if plan.resume_keyframe {
+                        backend.force_keyframe(track.display_id);
+                    }
+                }
+                let batch_reqs: Vec<(u32, u32)> = ready_items
+                    .iter()
+                    .map(|(plan, track, _)| (track.display_id, plan.timeout_ms))
+                    .collect();
+                let batch_started = Instant::now();
+                let batch_out = backend.capture_and_encode_batch(&batch_reqs);
+                let batch_finished = Instant::now();
+                let mut fec_inputs: Vec<(u16, &super::backend::EncodedFrame, u64)> = Vec::new();
+                let mut frame_ranges: Vec<std::ops::Range<usize>> =
+                    Vec::with_capacity(batch_out.len());
+                for ((_, track, _), (captured, _)) in ready_items.iter().zip(&batch_out) {
+                    let start = fec_inputs.len();
+                    if let Ok(frames) = captured {
+                        for frame in frames {
+                            fec_inputs.push((track.track_id, frame, capture_pts_us));
+                        }
+                    }
+                    frame_ranges.push(start..fec_inputs.len());
+                }
+                let mut fec_all: Vec<
+                    Result<Vec<EncodedVideoShard>, prismadesk_net::NetError>,
+                > = if fec_inputs.len() >= 2 {
+                    packetize_frames_parallel(packetizer, &fec_inputs)
+                } else {
+                    Vec::new()
+                };
+                let use_prefec = fec_inputs.len() >= 2;
+                let mut fec_drain = fec_all.drain(..);
+                for (((plan, track, fence), (captured, elapsed)), range) in
+                    ready_items.into_iter().zip(batch_out).zip(frame_ranges)
+                {
+                    let prefec = if use_prefec && !range.is_empty() {
+                        Some(fec_drain.by_ref().take(range.len()).collect())
+                    } else {
+                        None
+                    };
+                    pre_polled.push_back((
+                        plan,
+                        track,
+                        fence,
+                        batch_started,
+                        batch_finished,
+                        elapsed,
+                        captured,
+                        prefec,
+                    ));
+                }
+                Vec::new().into_iter()
+            } else {
+                ready_items.into_iter()
+            };
+            let loop_count = if use_parallel_batch {
+                pre_polled.len()
+            } else {
+                seq_ready.len()
+            };
+            for _ in 0..loop_count {
+                if tick_epoch != media.current() {
+                    break;
+                }
+                let (
+                    plan,
+                    track,
+                    current_fence,
+                    capture_started,
+                    capture_finished,
+                    capture_elapsed,
+                    captured,
+                    prefec_shards,
+                ) = if let Some(item) = pre_polled.pop_front() {
+                    item
+                } else {
+                    let Some((plan, track, fence)) = seq_ready.next() else {
+                        break;
+                    };
+                    if !media.track_is_ready(fence) {
+                        continue;
+                    }
+                    if plan.resume_keyframe {
+                        backend.force_keyframe(track.display_id);
+                    }
+                    let capture_started = Instant::now();
+                    let captured = backend.capture_and_encode(track.display_id, plan.timeout_ms);
+                    let capture_finished = Instant::now();
+                    let capture_elapsed =
+                        capture_finished.saturating_duration_since(capture_started);
+                    (
+                        plan,
+                        track,
+                        fence,
+                        capture_started,
+                        capture_finished,
+                        capture_elapsed,
+                        captured,
+                        None,
+                    )
                 };
                 let ActiveTrack {
                     track_id,
@@ -5960,24 +6188,7 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                 } = track;
                 let mut current_generation = profile_generation;
                 let mut current_token = track_token;
-                let current_fence = TrackFence {
-                    epoch: tick_epoch,
-                    track_id,
-                    display_id,
-                    profile_generation,
-                    track_token,
-                };
-                if !media.track_is_ready(current_fence) {
-                    continue;
-                }
-                if plan.resume_keyframe {
-                    // Cooldown broke the reference chain; request a fresh keyframe before resuming.
-                    backend.force_keyframe(display_id);
-                }
-                let capture_started = Instant::now();
-                let captured = backend.capture_and_encode(display_id, plan.timeout_ms);
-                let capture_finished = Instant::now();
-                let capture_elapsed = capture_finished.saturating_duration_since(capture_started);
+                let _ = capture_started;
                 if let Some(profile) = backend.take_profile_update(display_id) {
                     // Compare-and-advance: only the capture that still owns the shared generation
                     // and media epoch may publish a fallback profile.
@@ -6001,6 +6212,14 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                         current_generation = new_fence.profile_generation;
                         current_token = new_fence.track_token;
                         track_generations.insert(track_id, current_generation);
+                        track_margins.insert(
+                            track_id,
+                            media_flow::track_encode_margin(
+                                profile.width,
+                                profile.height,
+                                profile.chroma,
+                            ),
+                        );
                         if let Some(active) =
                             tracks.iter_mut().find(|active| active.track_id == track_id)
                         {
@@ -6049,7 +6268,33 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                         // or be displaced independently between its luma/chroma halves.
                         let mut logical_frames: Vec<(u32, bool, bool, Vec<EncodedVideoShard>)> =
                             Vec::new();
-                        for frame in frames {
+                        let per_frame_shards = if let Some(prefec) = prefec_shards {
+                            prefec
+                        } else if frames.len() >= 2 {
+                            let items: Vec<(u16, &super::backend::EncodedFrame, u64)> = frames
+                                .iter()
+                                .map(|frame| (track_id, frame, capture_pts_us))
+                                .collect();
+                            packetize_frames_parallel(packetizer, &items)
+                        } else {
+                            frames
+                                .iter()
+                                .map(|frame| {
+                                    packetizer.packetize_frame_with_pts(
+                                        track_id,
+                                        frame.substream_id,
+                                        frame.frame_id,
+                                        frame.is_keyframe,
+                                        frame.is_intra_refresh,
+                                        frame.host_encode_us,
+                                        frame.format_tag,
+                                        capture_pts_us,
+                                        &frame.bitstream,
+                                    )
+                                })
+                                .collect()
+                        };
+                        for (frame, pkt_res) in frames.into_iter().zip(per_frame_shards) {
                             let index = logical_frames
                                 .iter()
                                 .position(|(frame_id, _, _, _)| *frame_id == frame.frame_id)
@@ -6059,22 +6304,7 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                                 });
                             let logical = &mut logical_frames[index];
                             logical.1 &= frame.is_keyframe;
-                            let packetizer = if media.use_tunnel_mtu() {
-                                &tunnel_packetizer
-                            } else {
-                                &default_packetizer
-                            };
-                            match packetizer.packetize_frame_with_pts(
-                                track_id,
-                                frame.substream_id,
-                                frame.frame_id,
-                                frame.is_keyframe,
-                                frame.is_intra_refresh,
-                                frame.host_encode_us,
-                                frame.format_tag,
-                                capture_pts_us,
-                                &frame.bitstream,
-                            ) {
+                            match pkt_res {
                                 Ok(shards) => logical.3.extend(shards),
                                 Err(err) => {
                                     logical.2 = false;
@@ -6357,6 +6587,7 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                     failed_tracks.insert(track_id, failure);
                     tracks.retain(|candidate| candidate.track_id != track_id);
                     track_scheduler.forget_track(track_id);
+                    track_margins.remove(&track_id);
                     failed_this_tick.push((track_id, commit.announced));
                 } else {
                     debug!(
@@ -6398,6 +6629,7 @@ fn media_loop_with_cursor_sink<S: ControlSend + Send + 'static>(
                     failed_tracks.insert(track_id, failure);
                     tracks.retain(|candidate| candidate.track_id != track_id);
                     track_scheduler.forget_track(track_id);
+                    track_margins.remove(&track_id);
                     failed_this_tick.push((track_id, commit.announced));
                 } else {
                     debug!(
@@ -18478,5 +18710,128 @@ mod tests {
             ]),
             Some(2)
         );
+    }
+
+    #[test]
+    fn parallel_batch_capture_and_fec_preserve_per_track_outputs_and_order() {
+        let packetizer = FecVideoPacketizer::new(20);
+        let f1 = EncodedFrame {
+            substream_id: 0,
+            frame_id: 10,
+            is_keyframe: true,
+            is_intra_refresh: false,
+            host_encode_us: 1_200,
+            format_tag: format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444Native),
+            bitstream: Bytes::from(vec![0xAA; 8_192]),
+        };
+        let f2 = EncodedFrame {
+            substream_id: 0,
+            frame_id: 20,
+            is_keyframe: false,
+            is_intra_refresh: false,
+            host_encode_us: 900,
+            format_tag: format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444Native),
+            bitstream: Bytes::from(vec![0x55; 4_096]),
+        };
+        let items = vec![(1, &f1, 100), (2, &f2, 100)];
+        let outputs = packetize_frames_parallel(&packetizer, &items);
+        assert_eq!(outputs.len(), 2);
+        let s1 = outputs[0].as_ref().expect("track 1 shards");
+        let s2 = outputs[1].as_ref().expect("track 2 shards");
+        assert!(!s1.is_empty() && s1.iter().all(|s| s.header.track_id == 1));
+        assert!(!s2.is_empty() && s2.iter().all(|s| s.header.track_id == 2));
+
+        // Verify mock backend with `supports_parallel_batch_capture() == true` dispatches both
+        // displays through `capture_and_encode_batch`.
+        struct ParallelMockBackend {
+            batch_calls: Vec<Vec<(u32, u32)>>,
+        }
+        impl HostBackend for ParallelMockBackend {
+            fn name(&self) -> String {
+                "parallel-mock".into()
+            }
+            fn topology(&self) -> DisplayTopology {
+                DisplayTopology {
+                    displays: Vec::new(),
+                    privacy_blank_screen: false,
+                }
+            }
+            fn configure_track(
+                &mut self,
+                _display_id: u32,
+                _caps: ClientCaps,
+                _quality: EncodeQualityMode,
+                target_fps: u16,
+                max_bitrate_kbps: u32,
+            ) -> Result<TrackProfile, String> {
+                Ok(TrackProfile {
+                    codec: VideoCodec::Hevc,
+                    chroma: ChromaFormat::Yuv444Native,
+                    bit_depth: ColorBitDepth::Bit8Sdr,
+                    quality_mode: EncodeQualityMode::VisualLossless444,
+                    width: 3840,
+                    height: 2160,
+                    target_fps,
+                    max_bitrate_kbps,
+                    intra_refresh: false,
+                })
+            }
+            fn close_track(&mut self, _display_id: u32) {}
+            fn capture_and_encode(
+                &mut self,
+                _display_id: u32,
+                _timeout_ms: u32,
+            ) -> Result<Vec<EncodedFrame>, super::super::backend::VideoCaptureError> {
+                panic!("sequential capture_and_encode should not be used when batch is supported");
+            }
+            fn supports_parallel_batch_capture(&self) -> bool {
+                true
+            }
+            fn capture_and_encode_batch(
+                &mut self,
+                requests: &[(u32, u32)],
+            ) -> Vec<(
+                Result<Vec<EncodedFrame>, super::super::backend::VideoCaptureError>,
+                Duration,
+            )> {
+                self.batch_calls.push(requests.to_vec());
+                requests
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &(did, _))| {
+                        let frame = EncodedFrame {
+                            substream_id: 0,
+                            frame_id: (i as u32) + 1,
+                            is_keyframe: true,
+                            is_intra_refresh: false,
+                            host_encode_us: 1_000,
+                            format_tag: format_tag(VideoCodec::Hevc, ChromaFormat::Yuv444Native),
+                            bitstream: Bytes::from(vec![did as u8; 1024]),
+                        };
+                        (Ok(vec![frame]), Duration::from_millis(5))
+                    })
+                    .collect()
+            }
+            fn force_keyframe(&mut self, _display_id: u32) {}
+            fn invalidate_reference(
+                &mut self,
+                _display_id: u32,
+                _damaged_frame_id: u32,
+                _last_good_frame_id: u32,
+            ) {
+            }
+            fn inject_input(&mut self, _events: &[InputEvent]) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let mut mock = ParallelMockBackend {
+            batch_calls: Vec::new(),
+        };
+        assert!(mock.supports_parallel_batch_capture());
+        let batch = mock.capture_and_encode_batch(&[(1, 1), (2, 1)]);
+        assert_eq!(mock.batch_calls, vec![vec![(1, 1), (2, 1)]]);
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0].0.as_ref().unwrap()[0].frame_id, 1);
+        assert_eq!(batch[1].0.as_ref().unwrap()[0].frame_id, 2);
     }
 }

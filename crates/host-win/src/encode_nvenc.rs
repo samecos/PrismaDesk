@@ -2121,6 +2121,109 @@ impl NvencSession {
 // SAFETY: NVENC handles are only used through `&mut self` on the host's encode path.
 unsafe impl Send for NvencHardwareEncoder {}
 
+/// Copyable per-session NVENC encode descriptor used to drive Dual-NV12 substreams concurrently
+/// across `std::thread::scope` without sharing `&NvencHardwareEncoder`.
+#[derive(Clone, Copy)]
+struct NvencEncodeJob {
+    slot: usize,
+    handle_addr: usize,
+    bitstream_addr: usize,
+    mapped_addr: usize,
+    width: u32,
+    height: u32,
+    api: NvencApiVersion,
+    frame_id: u32,
+    timestamp_us: u64,
+    input_duration: u64,
+    force_idr: bool,
+    format: NvEncBufferFormat,
+    encode_picture: PfnNvEncEncodePicture,
+    lock_bitstream: PfnNvEncLockBitstream,
+    unlock_bitstream: PfnNvEncUnlockBitstream,
+    get_last_error: Option<PfnNvEncGetLastErrorString>,
+}
+
+impl NvencEncodeJob {
+    fn format_error(&self, call: &'static str, status: u32) -> EncoderError {
+        let detail = if let Some(get_last_error) = self.get_last_error {
+            // SAFETY: `self.handle_addr` is a live NVENC session handle for the duration of the
+            // scoped encode call.
+            let ptr = unsafe { get_last_error(self.handle_addr as *mut c_void) };
+            if ptr.is_null() {
+                String::new()
+            } else {
+                // SAFETY: `nvEncGetLastErrorString` returns a NUL-terminated driver string.
+                unsafe { std::ffi::CStr::from_ptr(ptr) }
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        } else {
+            String::new()
+        };
+        EncoderError::NvencCall {
+            call,
+            status,
+            detail,
+        }
+    }
+
+    fn execute(self) -> Result<(Bytes, u32, u32), EncodeOneError> {
+        let handle = self.handle_addr as *mut c_void;
+        let bitstream_buffer = self.bitstream_addr as *mut c_void;
+        let mapped = self.mapped_addr as *mut c_void;
+
+        let mut pic = NvEncPicParams::new(self.api);
+        pic.input_width = self.width;
+        pic.input_height = self.height;
+        pic.input_pitch = 0;
+        pic.encode_pic_flags = if self.force_idr {
+            NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS
+        } else {
+            0
+        };
+        // NVENC frame indices are 0-based and gapless; the protocol frame id stays 1-based.
+        pic.frame_idx = self.frame_id.wrapping_sub(1);
+        pic.input_time_stamp = self.timestamp_us;
+        pic.input_duration = self.input_duration;
+        pic.input_buffer = mapped;
+        pic.output_bitstream = bitstream_buffer;
+        pic.buffer_fmt = self.format as u32;
+        pic.picture_type = NV_ENC_PIC_TYPE_UNKNOWN; // enablePTD: the encoder picks I/P
+        // SAFETY: `handle` is a live NVENC session handle exclusively driven by this job during
+        // `encode_frame`; `pic` stays alive for the synchronous driver call.
+        let st = unsafe { (self.encode_picture)(handle, &mut pic) };
+        if st != NvEncStatus::Success as u32 {
+            return Err(self.format_error("nvEncEncodePicture", st).into());
+        }
+
+        let mut lock = NvEncLockBitstream::new(self.api);
+        lock.output_bitstream = bitstream_buffer;
+        lock.frame_idx = self.frame_id.wrapping_sub(1);
+        // SAFETY: matches the successful `nvEncEncodePicture` on the same session handle.
+        let st = unsafe { (self.lock_bitstream)(handle, &mut lock) };
+        if st != NvEncStatus::Success as u32 {
+            return Err(EncodeOneError {
+                error: self.format_error("nvEncLockBitstream", st),
+                picture_submitted: true,
+            });
+        }
+        let size = lock.bitstream_size_in_bytes as usize;
+        let bitstream = if size == 0 || lock.bitstream_buffer_ptr.is_null() {
+            Bytes::new()
+        } else {
+            // SAFETY: driver exposes `size` bytes until `nvEncUnlockBitstream`.
+            Bytes::copy_from_slice(unsafe {
+                std::slice::from_raw_parts(lock.bitstream_buffer_ptr as *const u8, size)
+            })
+        };
+        let picture_type = lock.picture_type;
+        let frame_avg_qp = lock.frame_avg_qp;
+        // SAFETY: unlocks the bitstream buffer locked immediately above.
+        let _ = unsafe { (self.unlock_bitstream)(handle, lock.output_bitstream) };
+        Ok((bitstream, picture_type, frame_avg_qp))
+    }
+}
+
 /// Failure from [`NvencHardwareEncoder::encode_one`], remembering whether `nvEncEncodePicture`
 /// already accepted the frame before a later step failed.
 struct EncodeOneError {
@@ -2967,7 +3070,7 @@ impl NvencHardwareEncoder {
     /// # Errors
     /// Returns an [`EncodeOneError`] wrapping `NotInitialized` for missing entry points or
     /// `NvencCall` when `nvEncEncodePicture` or `nvEncLockBitstream` fails.
-    fn encode_one(
+    fn build_encode_job(
         &self,
         slot: usize,
         mapped: *mut c_void,
@@ -2975,11 +3078,8 @@ impl NvencHardwareEncoder {
         timestamp_us: u64,
         force_idr: bool,
         format: NvEncBufferFormat,
-    ) -> Result<(Bytes, u32, u32), EncodeOneError> {
+    ) -> Result<NvencEncodeJob, EncoderError> {
         let session = self.sessions.get(slot).expect("session exists");
-        let handle = session.handle;
-        let bitstream_buffer = session.bitstream_buffer;
-        let api = self.api;
         let encode_picture = self
             .lib
             .fns
@@ -2995,59 +3095,39 @@ impl NvencHardwareEncoder {
             .fns
             .nv_enc_unlock_bitstream
             .ok_or(EncoderError::NotInitialized)?;
+        Ok(NvencEncodeJob {
+            slot,
+            handle_addr: session.handle as usize,
+            bitstream_addr: session.bitstream_buffer as usize,
+            mapped_addr: mapped as usize,
+            width: session.width,
+            height: session.height,
+            api: self.api,
+            frame_id,
+            timestamp_us,
+            input_duration: 1_000_000 / self.config.target_fps.max(1) as u64,
+            force_idr,
+            format,
+            encode_picture,
+            lock_bitstream,
+            unlock_bitstream,
+            get_last_error: self.lib.fns.nv_enc_get_last_error_string,
+        })
+    }
 
-        let mut pic = NvEncPicParams::new(api);
-        pic.input_width = session.width;
-        pic.input_height = session.height;
-        pic.input_pitch = 0;
-        pic.encode_pic_flags = if force_idr {
-            NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS
-        } else {
-            0
-        };
-        // NVENC frame indices are 0-based and gapless; the protocol frame id stays 1-based.
-        pic.frame_idx = frame_id.wrapping_sub(1);
-        pic.input_time_stamp = timestamp_us;
-        pic.input_duration = 1_000_000 / self.config.target_fps.max(1) as u64;
-        pic.input_buffer = mapped;
-        pic.output_bitstream = bitstream_buffer;
-        pic.buffer_fmt = format as u32;
-        pic.picture_type = NV_ENC_PIC_TYPE_UNKNOWN; // enablePTD: the encoder picks I/P
-        // SAFETY: Calls an NVENC entry point with the live session handle and pointers to valid
-        // stack parameter blocks created by this encoder.
-        let st = unsafe { encode_picture(handle, &mut pic) };
-        if st != NvEncStatus::Success as u32 {
-            return Err(Self::call_failed(&self.lib, handle, "nvEncEncodePicture", st).into());
-        }
-
-        let mut lock = NvEncLockBitstream::new(api);
-        lock.output_bitstream = bitstream_buffer;
-        lock.frame_idx = frame_id.wrapping_sub(1);
-        // SAFETY: Calls an NVENC entry point with the live session handle and pointers to valid
-        // stack parameter blocks created by this encoder.
-        let st = unsafe { lock_bitstream(handle, &mut lock) };
-        if st != NvEncStatus::Success as u32 {
-            return Err(EncodeOneError {
-                error: Self::call_failed(&self.lib, handle, "nvEncLockBitstream", st),
-                picture_submitted: true,
-            });
-        }
-        let size = lock.bitstream_size_in_bytes as usize;
-        let bitstream = if size == 0 || lock.bitstream_buffer_ptr.is_null() {
-            Bytes::new()
-        } else {
-            // SAFETY: Calls an NVENC entry point with the live session handle and pointers to valid
-            // stack parameter blocks created by this encoder.
-            Bytes::copy_from_slice(unsafe {
-                std::slice::from_raw_parts(lock.bitstream_buffer_ptr as *const u8, size)
-            })
-        };
-        let picture_type = lock.picture_type;
-        let frame_avg_qp = lock.frame_avg_qp;
-        // SAFETY: Calls an NVENC entry point with the live session handle and pointers to valid
-        // stack parameter blocks created by this encoder.
-        let _ = unsafe { unlock_bitstream(handle, lock.output_bitstream) };
-        Ok((bitstream, picture_type, frame_avg_qp))
+    #[allow(dead_code)]
+    fn encode_one(
+        &self,
+        slot: usize,
+        mapped: *mut c_void,
+        frame_id: u32,
+        timestamp_us: u64,
+        force_idr: bool,
+        format: NvEncBufferFormat,
+    ) -> Result<(Bytes, u32, u32), EncodeOneError> {
+        let job = self
+            .build_encode_job(slot, mapped, frame_id, timestamp_us, force_idr, format)?;
+        job.execute()
     }
 
     /// Encodes one captured GPU texture and returns one output per substream.
@@ -3127,52 +3207,102 @@ impl NvencHardwareEncoder {
             }
         };
 
-        let mut outputs = Vec::with_capacity(inputs.len());
+        let mut jobs = Vec::with_capacity(inputs.len());
         for (slot, (input_texture, format)) in inputs.into_iter().enumerate() {
-            let encoded = match self.ensure_session_input(slot, input_texture, enc_w, enc_h, format)
+            let mapped = match self.ensure_session_input(slot, input_texture, enc_w, enc_h, format)
             {
-                Ok(mapped) => self.encode_one(
-                    slot,
-                    mapped,
-                    frame_id,
-                    frame.capture_timestamp_us,
-                    force_idr,
-                    format,
-                ),
-                Err(err) => Err(err.into()),
-            };
-            let (bitstream, picture_type, frame_avg_qp) = match encoded {
-                Ok(encoded) => encoded,
+                Ok(mapped) => mapped,
                 Err(err) => {
-                    if err.picture_submitted || !outputs.is_empty() {
-                        // The driver may have retained a reference to a partial frame that was
-                        // never returned or sent: either a later substream failed after partial
-                        // output or `nvEncEncodePicture` accepted a substream before
-                        // `nvEncLockBitstream` failed. Reuse its wire id only with independently
-                        // decodable IDR output on every affected session.
+                    if !jobs.is_empty() {
                         self.force_idr_next = true;
                     }
-                    return Err(err.error);
+                    return Err(err);
                 }
             };
-            debug!(
+            let job = match self.build_encode_job(
+                slot,
+                mapped,
                 frame_id,
-                substream = slot,
-                bytes = bitstream.len(),
-                picture_type,
-                frame_avg_qp,
-                "encoded frame with NVENC"
-            );
-            outputs.push(EncodedFrameOutput {
-                substream_id: slot as u8,
-                frame_id,
-                is_keyframe: matches!(picture_type, NV_ENC_PIC_TYPE_IDR | NV_ENC_PIC_TYPE_I),
-                is_intra_refresh: picture_type == NV_ENC_PIC_TYPE_INTRA_REFRESH,
-                host_encode_us: 0,
-                format_tag,
-                capture_pts_us: frame.capture_timestamp_us,
-                bitstream,
-            });
+                frame.capture_timestamp_us,
+                force_idr,
+                format,
+            ) {
+                Ok(job) => job,
+                Err(err) => {
+                    if !jobs.is_empty() {
+                        self.force_idr_next = true;
+                    }
+                    return Err(err);
+                }
+            };
+            jobs.push(job);
+        }
+
+        // Dispatch Dual-NV12 substreams concurrently across dual NVENC engines (e.g. RTX 5070 Ti).
+        let encoded_results: Vec<(usize, Result<(Bytes, u32, u32), EncodeOneError>)> =
+            if jobs.len() == 2 {
+                let job0 = jobs[0];
+                let job1 = jobs[1];
+                std::thread::scope(|scope| {
+                    let aux = scope.spawn(move || job1.execute());
+                    let pri_res = job0.execute();
+                    let aux_res = aux.join().unwrap_or_else(|_| {
+                        Err(EncodeOneError {
+                            error: EncoderError::InvalidConfig(
+                                "Dual-NV12 worker thread panicked".into(),
+                            ),
+                            picture_submitted: true,
+                        })
+                    });
+                    vec![(job0.slot, pri_res), (job1.slot, aux_res)]
+                })
+            } else {
+                jobs.into_iter()
+                    .map(|job| (job.slot, job.execute()))
+                    .collect()
+            };
+
+        let mut any_submitted = false;
+        let mut any_ok = false;
+        let mut first_err: Option<EncoderError> = None;
+        let mut outputs = Vec::with_capacity(encoded_results.len());
+        for (slot, result) in encoded_results {
+            match result {
+                Ok((bitstream, picture_type, frame_avg_qp)) => {
+                    any_ok = true;
+                    debug!(
+                        frame_id,
+                        substream = slot,
+                        bytes = bitstream.len(),
+                        picture_type,
+                        frame_avg_qp,
+                        "encoded frame with NVENC"
+                    );
+                    outputs.push(EncodedFrameOutput {
+                        substream_id: slot as u8,
+                        frame_id,
+                        is_keyframe: matches!(picture_type, NV_ENC_PIC_TYPE_IDR | NV_ENC_PIC_TYPE_I),
+                        is_intra_refresh: picture_type == NV_ENC_PIC_TYPE_INTRA_REFRESH,
+                        host_encode_us: 0,
+                        format_tag,
+                        capture_pts_us: frame.capture_timestamp_us,
+                        bitstream,
+                    });
+                }
+                Err(err) => {
+                    any_submitted |= err.picture_submitted;
+                    if first_err.is_none() {
+                        first_err = Some(err.error);
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            if any_submitted || any_ok {
+                // Retain recovery IDR whenever either substream may have updated its DPB.
+                self.force_idr_next = true;
+            }
+            return Err(err);
         }
 
         let elapsed_us = start.elapsed().as_micros() as u32;

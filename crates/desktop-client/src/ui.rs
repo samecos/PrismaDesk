@@ -937,6 +937,15 @@ struct Viewer {
     route: String,
     /// Per-track live GPU textures, uploaded without generating mipmaps.
     track_textures: BTreeMap<u16, egui::TextureHandle>,
+    /// Per-track zero-copy IOSurface-backed Metal textures on macOS.
+    #[cfg(target_os = "macos")]
+    track_gpu_frames: BTreeMap<
+        u16,
+        (
+            Arc<crate::decode::metal_csc::MacIoSurfaceFrame>,
+            egui::TextureOptions,
+        ),
+    >,
     /// Exact target and generation confirmed by a successful texture upload for each track.
     track_bindings: BTreeMap<u16, TrackBinding>,
     /// Last decoded frame dimensions in remote pixels per `track_id`.
@@ -1068,6 +1077,7 @@ impl Viewer {
         ctx: &egui::Context,
         main_paint_tracks: &[u16],
         ppp: f32,
+        #[cfg(target_os = "macos")] mac_gl_fallback_triggered: bool,
     ) -> Vec<(u16, String)> {
         let live_track_ids = self.remote.tracks.track_ids();
         let preferred_track_id = track_for_surface(
@@ -1086,6 +1096,9 @@ impl Viewer {
             .clock()
             .retain_video_tracks_with_preference(&live_track_ids, preferred_track_id);
         self.track_textures
+            .retain(|track_id, _| live_track_ids.contains(track_id));
+        #[cfg(target_os = "macos")]
+        self.track_gpu_frames
             .retain(|track_id, _| live_track_ids.contains(track_id));
         self.track_bindings
             .retain(|track_id, _| live_track_ids.contains(track_id));
@@ -1138,9 +1151,17 @@ impl Viewer {
             if self.track_bindings.get(&track_id) != Some(&binding) {
                 self.track_bindings.remove(&track_id);
                 self.track_textures.remove(&track_id);
+                #[cfg(target_os = "macos")]
+                if let Some((old_gpu, _)) = self.track_gpu_frames.remove(&track_id) {
+                    slot.recycle_gpu_frame(old_gpu);
+                }
                 self.track_sizes.remove(&track_id);
                 self.track_rects.remove(&track_id);
             }
+            #[cfg(target_os = "macos")]
+            slot.set_gpu_surface_enabled(
+                crate::macos_gl_surface::macos_zerocopy_enabled() && !mac_gl_fallback_triggered,
+            );
             if !self
                 .remote
                 .tracks
@@ -1219,6 +1240,10 @@ impl Viewer {
                 // metric, watermark or binding commit.
                 if !track_output_generation_current(&self.remote.tracks, track_id, meta.generation)
                 {
+                    #[cfg(target_os = "macos")]
+                    if let Some(gpu) = ready.gpu_frame {
+                        slot.recycle_gpu_frame(gpu);
+                    }
                     slot.recycle_image(ready.image);
                     latest_upload = None;
                     break;
@@ -1271,6 +1296,10 @@ impl Viewer {
                 // Keep only the newest frame for OpenGL texture upload in this UI tick; superseded
                 // frames are recycled immediately without queueing redundant `glTexSubImage2D`.
                 if let Some(superseded) = latest_upload.replace(ready) {
+                    #[cfg(target_os = "macos")]
+                    if let Some(gpu) = superseded.gpu_frame {
+                        slot.recycle_gpu_frame(gpu);
+                    }
                     slot.recycle_image(superseded.image);
                 }
             }
@@ -1286,7 +1315,25 @@ impl Viewer {
                     && self.satellites_open
                     && self.satellite_sink_tracks.contains(&track_id)
                     && !main_paint_tracks.contains(&track_id);
-                if !skip_main_gl_upload {
+                #[cfg(target_os = "macos")]
+                let used_gpu_frame = if let Some(gpu_frame) = ready.gpu_frame {
+                    if let Some((old_gpu, _)) = self
+                        .track_gpu_frames
+                        .insert(track_id, (gpu_frame, tex_options))
+                    {
+                        slot.recycle_gpu_frame(old_gpu);
+                    }
+                    self.track_textures.remove(&track_id);
+                    true
+                } else {
+                    if let Some((old_gpu, _)) = self.track_gpu_frames.remove(&track_id) {
+                        slot.recycle_gpu_frame(old_gpu);
+                    }
+                    false
+                };
+                #[cfg(not(target_os = "macos"))]
+                let used_gpu_frame = false;
+                if !skip_main_gl_upload && !used_gpu_frame {
                     let new_res = [ready.width as usize, ready.height as usize];
                     let img_data = egui::ImageData::Color(Arc::clone(&ready.image));
                     match self.track_textures.get_mut(&track_id) {
@@ -1859,6 +1906,9 @@ pub struct DesktopApp {
     root_projection_borderless_applied: bool,
     /// Saved `(outer_position, inner_size)` of the ROOT window before entering projection.
     saved_root_window_rect: Option<(egui::Pos2, egui::Vec2)>,
+    /// Shared macOS zero-copy IOSurface -> OpenGL presenter across main and satellite viewports.
+    #[cfg(target_os = "macos")]
+    mac_gl_renderer: Arc<Mutex<crate::macos_gl_surface::MacGlIoSurfaceRenderer>>,
 }
 
 /// 决定发起连接时是否直接携带已知凭据或需要原地弹出密码输入框。
@@ -2046,6 +2096,10 @@ impl DesktopApp {
             fullscreen_sequencer: ProjectionFullscreenSequencer::default(),
             root_projection_borderless_applied: false,
             saved_root_window_rect: None,
+            #[cfg(target_os = "macos")]
+            mac_gl_renderer: Arc::new(Mutex::new(
+                crate::macos_gl_surface::MacGlIoSurfaceRenderer::new(),
+            )),
         };
         app.start_services();
         #[cfg(windows)]
@@ -3904,6 +3958,8 @@ impl DesktopApp {
                         label,
                         route,
                         track_textures: BTreeMap::new(),
+                        #[cfg(target_os = "macos")]
+                        track_gpu_frames: BTreeMap::new(),
                         track_bindings: BTreeMap::new(),
                         track_sizes: BTreeMap::new(),
                         track_rects: BTreeMap::new(),
@@ -4493,7 +4549,14 @@ impl DesktopApp {
             } else {
                 Vec::new()
             };
-            let track_errors = viewer.update_track_frames(idx, &self.ctx, &main_paint_tracks, ppp);
+            let track_errors = viewer.update_track_frames(
+                idx,
+                &self.ctx,
+                &main_paint_tracks,
+                ppp,
+                #[cfg(target_os = "macos")]
+                self.mac_gl_renderer.lock().fallback_triggered(),
+            );
 
             // 按会话启动策略（`SessionLaunchMode::AutoMultiScreenProjection`）自动开启多屏投送；
             // 单显示器环境下自动回退为单窗口真·全屏。
@@ -4591,6 +4654,8 @@ impl DesktopApp {
                 if retry_due {
                     viewer.track_error_reset_at.insert(track_id, Instant::now());
                     viewer.track_textures.remove(&track_id);
+                    #[cfg(target_os = "macos")]
+                    viewer.track_gpu_frames.remove(&track_id);
                     viewer.track_bindings.remove(&track_id);
                     let _ = viewer.remote.tracks.reset_track(track_id);
                     mapping_notices.push((
@@ -5533,13 +5598,46 @@ impl DesktopApp {
                     );
                 }
 
-                if tile_arrived && let Some(texture) = viewer.track_textures.get(&tile.track_id) {
-                    painter.image(
-                        texture.id(),
-                        tile.image_rect,
-                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                        egui::Color32::WHITE,
-                    );
+                let painted_tile = if tile_arrived {
+                    #[cfg(target_os = "macos")]
+                    if let Some((gpu_frame, tex_opts)) = viewer.track_gpu_frames.get(&tile.track_id) {
+                        paint_macos_gpu_frame(
+                            &painter,
+                            tile.image_rect,
+                            &self.mac_gl_renderer,
+                            viewer.session_id.0,
+                            tile.track_id,
+                            Arc::clone(gpu_frame),
+                            tex_opts.magnification == egui::TextureFilter::Nearest,
+                        );
+                        true
+                    } else if let Some(texture) = viewer.track_textures.get(&tile.track_id) {
+                        painter.image(
+                            texture.id(),
+                            tile.image_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    if let Some(texture) = viewer.track_textures.get(&tile.track_id) {
+                        painter.image(
+                            texture.id(),
+                            tile.image_rect,
+                            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                            egui::Color32::WHITE,
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if painted_tile {
                     if viewer.remote.tracks.note_submitted(
                         tile.track_id,
                         current_binding
@@ -5953,21 +6051,51 @@ impl DesktopApp {
                             }
                         }
 
-                        if binding_ready
-                            && let Some(texture) = viewer.track_textures.get(&win.track_id)
-                        {
+                        #[cfg(target_os = "macos")]
+                        let sat_has_frame = viewer.track_gpu_frames.contains_key(&win.track_id)
+                            || viewer.track_textures.contains_key(&win.track_id);
+                        #[cfg(not(target_os = "macos"))]
+                        let sat_has_frame = viewer.track_textures.contains_key(&win.track_id);
+                        if binding_ready && sat_has_frame {
                             viewer
                                 .satellite_image_rects
                                 .insert(win.track_id, (win.display_id, image_rect, vp_ppp));
-                            painter.image(
-                                texture.id(),
-                                image_rect,
-                                egui::Rect::from_min_max(
-                                    egui::pos2(0.0, 0.0),
-                                    egui::pos2(1.0, 1.0),
-                                ),
-                                egui::Color32::WHITE,
-                            );
+                            #[cfg(target_os = "macos")]
+                            if let Some((gpu_frame, tex_opts)) =
+                                viewer.track_gpu_frames.get(&win.track_id)
+                            {
+                                paint_macos_gpu_frame(
+                                    &painter,
+                                    image_rect,
+                                    &self.mac_gl_renderer,
+                                    viewer.session_id.0,
+                                    win.track_id,
+                                    Arc::clone(gpu_frame),
+                                    tex_opts.magnification == egui::TextureFilter::Nearest,
+                                );
+                            } else if let Some(texture) = viewer.track_textures.get(&win.track_id) {
+                                painter.image(
+                                    texture.id(),
+                                    image_rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            if let Some(texture) = viewer.track_textures.get(&win.track_id) {
+                                painter.image(
+                                    texture.id(),
+                                    image_rect,
+                                    egui::Rect::from_min_max(
+                                        egui::pos2(0.0, 0.0),
+                                        egui::pos2(1.0, 1.0),
+                                    ),
+                                    egui::Color32::WHITE,
+                                );
+                            }
                             let capture_pts_us = viewer
                                 .remote
                                 .tracks
@@ -7105,7 +7233,13 @@ impl eframe::App for DesktopApp {
 
     /// Gracefully preempts active host sessions, stops the host agent, and sweeps any persisted
     /// IDD leases on normal application exit so virtual displays are not left orphaned.
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self, gl: Option<&eframe::glow::Context>) {
+        #[cfg(target_os = "macos")]
+        if let Some(gl) = gl {
+            self.mac_gl_renderer.lock().destroy(gl);
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = gl;
         crate::host::session::preempt_all_active_sessions();
         let _ = self.agent.take();
         #[cfg(windows)]
@@ -8216,7 +8350,7 @@ fn replay_prebound_takeover_frame(
     {
         return false;
     }
-    let rgba = color_image_rgba(&ready.image);
+    let rgba = color_image_rgba(&ready.materialize_color_image());
     satellites
         .present_rgba(
             display_id,
@@ -9494,6 +9628,35 @@ fn compute_display_rect(
         _ => fit_aspect(outer, width as f32 / height as f32),
     };
     snap_rect_to_physical_pixels(raw, ppp)
+}
+
+/// Paints a macOS zero-copy IOSurface-backed Metal texture via `egui_glow::CallbackFn`.
+///
+/// Any fatal OpenGL error latches fallback on `renderer` so subsequent frames revert cleanly to
+/// standard CPU `ColorImage` texture upload.
+#[cfg(target_os = "macos")]
+fn paint_macos_gpu_frame(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    renderer: &Arc<Mutex<crate::macos_gl_surface::MacGlIoSurfaceRenderer>>,
+    session_id: u64,
+    track_id: u16,
+    frame: Arc<crate::decode::metal_csc::MacIoSurfaceFrame>,
+    nearest: bool,
+) {
+    let renderer = Arc::clone(renderer);
+    let callback = eframe::egui_glow::CallbackFn::new(move |_info, glow_painter| {
+        let mut guard = renderer.lock();
+        if let Err(err) =
+            guard.paint_frame(glow_painter.gl(), session_id, track_id, &frame, nearest)
+        {
+            guard.trigger_fallback(&err);
+        }
+    });
+    painter.add(egui::PaintCallback {
+        rect,
+        callback: Arc::new(callback),
+    });
 }
 
 /// Uses nearest filtering at 1:1 and 2:1, and linear filtering at other scales.
@@ -14927,6 +15090,8 @@ mod tests {
             label: "host".into(),
             route: route.describe(),
             track_textures: BTreeMap::new(),
+            #[cfg(target_os = "macos")]
+            track_gpu_frames: BTreeMap::new(),
             track_bindings: BTreeMap::new(),
             track_sizes: BTreeMap::new(),
             track_rects: BTreeMap::new(),
@@ -15346,7 +15511,14 @@ mod tests {
 
         // The first UI frame drives the real viewer path without the UI ever sampling Prebound.
         let ctx = egui::Context::default();
-        let track_errors = rig.viewer.update_track_frames(0, &ctx, &[7], 1.0);
+        let track_errors = rig.viewer.update_track_frames(
+            0,
+            &ctx,
+            &[7],
+            1.0,
+            #[cfg(target_os = "macos")]
+            false,
+        );
         assert!(track_errors.is_empty());
         assert_eq!(
             rig.viewer.satellites.test_latest_frame(10),
@@ -15417,7 +15589,14 @@ mod tests {
             rig.viewer.satellites.test_take_recent_frame(10),
             Some((requested_generation, 7, bound.generation))
         );
-        let track_errors = rig.viewer.update_track_frames(0, &ctx, &[7], 1.0);
+        let track_errors = rig.viewer.update_track_frames(
+            0,
+            &ctx,
+            &[7],
+            1.0,
+            #[cfg(target_os = "macos")]
+            false,
+        );
         assert!(track_errors.is_empty());
         assert_eq!(
             rig.viewer.satellites.test_latest_frame(10),
@@ -15586,7 +15765,14 @@ mod tests {
 
         // The UI must never upload or replay the discarded pre-bound frame.
         let ctx = egui::Context::default();
-        let track_errors = rig.viewer.update_track_frames(0, &ctx, &[7], 1.0);
+        let track_errors = rig.viewer.update_track_frames(
+            0,
+            &ctx,
+            &[7],
+            1.0,
+            #[cfg(target_os = "macos")]
+            false,
+        );
         assert!(track_errors.is_empty());
         assert!(rig.viewer.track_textures.is_empty());
         assert!(rig.viewer.track_bindings.is_empty());
@@ -15652,7 +15838,14 @@ mod tests {
         assert_ne!(requested_generation, 0);
         assert_ne!(requested_generation, 1);
 
-        let track_errors = rig.viewer.update_track_frames(0, &ctx, &[7], 1.0);
+        let track_errors = rig.viewer.update_track_frames(
+            0,
+            &ctx,
+            &[7],
+            1.0,
+            #[cfg(target_os = "macos")]
+            false,
+        );
         assert!(track_errors.is_empty());
         assert!(rig.viewer.satellite_sink_tracks.contains(&7));
         assert!(rig.viewer.track_textures.get(&7).is_none());
@@ -15680,7 +15873,14 @@ mod tests {
             Some((requested_generation, 7, restarted.generation)),
             "the rebuilt slot sink carries the new-generation frame to the rebound window"
         );
-        let track_errors = rig.viewer.update_track_frames(0, &ctx, &[7], 1.0);
+        let track_errors = rig.viewer.update_track_frames(
+            0,
+            &ctx,
+            &[7],
+            1.0,
+            #[cfg(target_os = "macos")]
+            false,
+        );
         assert!(track_errors.is_empty());
         assert!(rig.viewer.track_textures.contains_key(&7));
         assert_eq!(
@@ -15717,7 +15917,14 @@ mod tests {
         rig.viewer
             .satellites
             .test_record_present(10, requested_generation, 900);
-        let track_errors = rig.viewer.update_track_frames(0, &ctx, &[7], 1.0);
+        let track_errors = rig.viewer.update_track_frames(
+            0,
+            &ctx,
+            &[7],
+            1.0,
+            #[cfg(target_os = "macos")]
+            false,
+        );
         assert!(track_errors.is_empty());
         assert_eq!(
             rig.viewer.remote.recovery.phase(),

@@ -2753,6 +2753,68 @@ pub mod windows_dxgi {
         pending_cursors.retain(|display_id, _| identities.contains_key(display_id));
     }
 
+    /// Enables `ID3D10Multithread::SetMultithreadProtected(TRUE)` on `device` through the stable
+    /// `IUnknown::QueryInterface` vtable slot so multiple NVENC sessions sharing one `ID3D11Device`
+    /// can encode concurrently across threads without extra `windows` crate features.
+    fn enable_d3d11_multithread_protection(device: &ID3D11Device) -> bool {
+        use windows::core::BOOL;
+
+        // IID_ID3D10Multithread = {9B7E4E00-342C-4106-A19F-4F2704F689F0}
+        // (ID3D11Multithread shares the exact same IID and vtable layout.)
+        const IID_ID3D10_MULTITHREAD: GUID =
+            GUID::from_u128(0x9b7e_4e00_342c_4106_a19f_4f2704f689f0);
+
+        #[repr(C)]
+        struct IUnknownRawVtbl {
+            query_interface:
+                unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+            _add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            _release: unsafe extern "system" fn(*mut c_void) -> u32,
+        }
+        #[repr(C)]
+        struct Id3d10MultithreadVtbl {
+            _query_interface:
+                unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> i32,
+            _add_ref: unsafe extern "system" fn(*mut c_void) -> u32,
+            release: unsafe extern "system" fn(*mut c_void) -> u32,
+            _enter: unsafe extern "system" fn(*mut c_void),
+            _leave: unsafe extern "system" fn(*mut c_void),
+            set_multithread_protected: unsafe extern "system" fn(*mut c_void, BOOL) -> BOOL,
+            _get_multithread_protected: unsafe extern "system" fn(*mut c_void) -> BOOL,
+        }
+        #[repr(C)]
+        struct ComRaw {
+            vtbl: *const IUnknownRawVtbl,
+        }
+        #[repr(C)]
+        struct MtComRaw {
+            vtbl: *const Id3d10MultithreadVtbl,
+        }
+
+        let dev_ptr = device.as_raw();
+        if dev_ptr.is_null() {
+            return false;
+        }
+        let mut mt_ptr: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `dev_ptr` is a live COM `ID3D11Device` whose first vtable entry is always
+        // `IUnknown::QueryInterface`.
+        let hr = unsafe {
+            let obj = &*(dev_ptr as *const ComRaw);
+            ((*obj.vtbl).query_interface)(dev_ptr, &IID_ID3D10_MULTITHREAD, &mut mt_ptr)
+        };
+        if hr < 0 || mt_ptr.is_null() {
+            return false;
+        }
+        // SAFETY: `QueryInterface` succeeded with `IID_ID3D10_MULTITHREAD` and returned an owned
+        // interface matching `Id3d10MultithreadVtbl`. Enable protection and release our handle.
+        unsafe {
+            let mt = &*(mt_ptr as *const MtComRaw);
+            let _prev = ((*mt.vtbl).set_multithread_protected)(mt_ptr, BOOL::from(true));
+            let _refs = ((*mt.vtbl).release)(mt_ptr);
+        }
+        true
+    }
+
     /// Real Windows DXGI Output Duplication capture engine: one independent
     /// duplication and persistent VRAM texture per display, so every output can be its own track.
     pub struct DxgiWgcCaptureBackend {
@@ -2889,6 +2951,11 @@ pub mod windows_dxgi {
                 device.ok_or_else(|| CaptureError::InitFailed("null ID3D11Device".into()))?;
             let context = context
                 .ok_or_else(|| CaptureError::InitFailed("null ID3D11DeviceContext".into()))?;
+            let mt_protected = enable_d3d11_multithread_protection(&device);
+            debug!(
+                multithread_protected = mt_protected,
+                "configured D3D11 multithread protection for concurrent NVENC sessions"
+            );
 
             let mut backend = Self {
                 device,

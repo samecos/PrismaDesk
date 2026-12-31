@@ -1570,6 +1570,224 @@ impl HostBackend for WinBackend {
         }
     }
 
+    fn supports_parallel_batch_capture(&self) -> bool {
+        matches!(self.capture, Capture::Dxgi(_)) && self.tracks.len() >= 2
+    }
+
+    fn capture_and_encode_batch(
+        &mut self,
+        requests: &[(u32, u32)],
+    ) -> Vec<(Result<Vec<EncodedFrame>, VideoCaptureError>, Duration)> {
+        let mut unique_ids = BTreeSet::new();
+        let all_unique = requests.iter().all(|&(display_id, _)| unique_ids.insert(display_id));
+        if requests.len() <= 1 || !matches!(self.capture, Capture::Dxgi(_)) || !all_unique {
+            return requests
+                .iter()
+                .map(|&(display_id, timeout_ms)| {
+                    let started = Instant::now();
+                    let res = self.capture_and_encode(display_id, timeout_ms);
+                    (res, started.elapsed())
+                })
+                .collect();
+        }
+
+        let mut results: Vec<Option<(Result<Vec<EncodedFrame>, VideoCaptureError>, Duration)>> =
+            (0..requests.len()).map(|_| None).collect();
+        // Stage 1: acquire all displays quickly; once any display yields a new frame in this tick,
+        // subsequent displays use timeout 0 so idle monitors never stall an active 120/160 Hz screen.
+        let mut encode_jobs: BTreeMap<
+            u32,
+            (
+                usize,
+                prismadesk_host::capture_dxgi_wgc::CapturedFrame,
+                bool,
+                bool,
+                Duration,
+            ),
+        > = BTreeMap::new();
+        let mut any_fresh_frame = false;
+        if let Capture::Dxgi(ref mut dxgi) = self.capture {
+            for (req_idx, &(display_id, req_timeout_ms)) in requests.iter().enumerate() {
+                let cap_started = Instant::now();
+                if !matches!(self.tracks.get(&display_id), Some(Track::Nvenc(_))) {
+                    results[req_idx] = Some((
+                        Err(format!("display {display_id} has no encoder").into()),
+                        cap_started.elapsed(),
+                    ));
+                    continue;
+                }
+                let pending_force = self.keyframe_recovery.pending(display_id);
+                let mut submit_force = self.keyframe_recovery.needs_submission(display_id);
+                let effective_timeout_ms = if any_fresh_frame { 0 } else { req_timeout_ms };
+                let target = CaptureTarget::DesktopDisplay { display_id };
+                let frame = match dxgi
+                    .capture_next_frame(target, effective_timeout_ms)
+                    .map_err(video_capture_error_from_dxgi)
+                {
+                    Ok(Some(frame)) => {
+                        any_fresh_frame = true;
+                        frame
+                    }
+                    Ok(None) => {
+                        if let Some(cur) = dxgi.take_cursor_update(display_id as u64) {
+                            self.latest_cursor.insert(display_id, cur);
+                        }
+                        let replay = if pending_force {
+                            dxgi.last_captured_frame(target)
+                        } else {
+                            None
+                        };
+                        let Some(frame) = replay else {
+                            results[req_idx] = Some((Ok(Vec::new()), cap_started.elapsed()));
+                            continue;
+                        };
+                        submit_force = true;
+                        frame
+                    }
+                    Err(err) => {
+                        results[req_idx] = Some((Err(err), cap_started.elapsed()));
+                        continue;
+                    }
+                };
+                if let Some(cur) = frame.cursor_update.clone() {
+                    self.latest_cursor.insert(display_id, cur);
+                }
+                encode_jobs.insert(
+                    display_id,
+                    (
+                        req_idx,
+                        frame,
+                        pending_force,
+                        submit_force,
+                        cap_started.elapsed(),
+                    ),
+                );
+            }
+        }
+
+        // Stage 2: encode ready frames concurrently across independent NVENC sessions.
+        if !encode_jobs.is_empty() {
+            let device_addr = self.d3d11_device as usize;
+            let mut matched: Vec<(
+                usize,
+                u32,
+                &mut NvencTrack,
+                prismadesk_host::capture_dxgi_wgc::CapturedFrame,
+                bool,
+                bool,
+                Duration,
+            )> = Vec::with_capacity(encode_jobs.len());
+            for (&display_id, track) in self.tracks.iter_mut() {
+                if let (
+                    Track::Nvenc(nvenc),
+                    Some((req_idx, frame, pending_force, submit_force, cap_dur)),
+                ) = (track, encode_jobs.remove(&display_id))
+                {
+                    matched.push((
+                        req_idx,
+                        display_id,
+                        nvenc,
+                        frame,
+                        pending_force,
+                        submit_force,
+                        cap_dur,
+                    ));
+                }
+            }
+            let encoded_steps = if matched.len() >= 2 {
+                std::thread::scope(|scope| {
+                    let mut iter = matched.into_iter();
+                    let (idx0, did0, tr0, fr0, pf0, sf0, cap0) = iter.next().expect("len >= 2");
+                    let handles: Vec<_> = iter
+                        .map(|(req_idx, did, tr, fr, pf, sf, cap)| {
+                            scope.spawn(move || {
+                                let enc_started = Instant::now();
+                                let res = tr.encode_frame(&fr, sf, |cfg| {
+                                    create_best_encoder(cfg, device_addr as *mut c_void)
+                                });
+                                (req_idx, did, tr, pf, sf, cap, enc_started.elapsed(), res)
+                            })
+                        })
+                        .collect();
+                    let enc_started0 = Instant::now();
+                    let res0 = tr0.encode_frame(&fr0, sf0, |cfg| {
+                        create_best_encoder(cfg, device_addr as *mut c_void)
+                    });
+                    let mut out = Vec::with_capacity(handles.len() + 1);
+                    out.push((idx0, did0, tr0, pf0, sf0, cap0, enc_started0.elapsed(), res0));
+                    for h in handles {
+                        if let Ok(item) = h.join() {
+                            out.push(item);
+                        }
+                    }
+                    out
+                })
+            } else {
+                matched
+                    .into_iter()
+                    .map(|(req_idx, did, tr, fr, pf, sf, cap)| {
+                        let enc_started = Instant::now();
+                        let res = tr.encode_frame(&fr, sf, |cfg| {
+                            create_best_encoder(cfg, device_addr as *mut c_void)
+                        });
+                        (req_idx, did, tr, pf, sf, cap, enc_started.elapsed(), res)
+                    })
+                    .collect()
+            };
+
+            let mut deferred_reports = Vec::new();
+            for (req_idx, display_id, track, pending_force, submit_force, cap_dur, enc_dur, step_res) in
+                encoded_steps
+            {
+                let total_elapsed = cap_dur.saturating_add(enc_dur);
+                match step_res {
+                    Ok(step) => {
+                        if step.fallback_applied {
+                            deferred_reports.push((display_id, track.profile(), track.quality_report()));
+                        }
+                        if submit_force {
+                            self.keyframe_recovery.force_submitted(display_id);
+                        }
+                        let candidate = keyframe_recovery::outputs_confirm_keyframe(
+                            step.outputs.iter().map(|out| out.is_keyframe),
+                        );
+                        let host_encode_us = enc_dur.as_micros().max(1) as u32;
+                        let frames: Vec<EncodedFrame> = step
+                            .outputs
+                            .into_iter()
+                            .map(|out| EncodedFrame {
+                                substream_id: out.substream_id,
+                                frame_id: out.frame_id,
+                                is_keyframe: out.is_keyframe,
+                                is_intra_refresh: out.is_intra_refresh,
+                                host_encode_us: out.host_encode_us.max(host_encode_us),
+                                format_tag: out.format_tag,
+                                bitstream: out.bitstream,
+                            })
+                            .collect();
+                        if pending_force && candidate {
+                            self.keyframe_recovery.keyframe_confirmed(display_id);
+                        }
+                        results[req_idx] = Some((Ok(frames), total_elapsed));
+                    }
+                    Err(err) => {
+                        self.keyframe_recovery.encode_failed(display_id);
+                        results[req_idx] = Some((Err(err.into()), total_elapsed));
+                    }
+                }
+            }
+            for (display_id, profile, report) in deferred_reports {
+                self.profiles.insert(display_id, profile);
+                self.record_quality_report(display_id, report);
+            }
+        }
+
+        results
+            .into_iter()
+            .map(|entry| entry.unwrap_or_else(|| (Ok(Vec::new()), Duration::ZERO)))
+            .collect()
+    }
+
     fn take_profile_update(&mut self, display_id: u32) -> Option<TrackProfile> {
         WinBackend::take_profile_update(self, display_id)
     }

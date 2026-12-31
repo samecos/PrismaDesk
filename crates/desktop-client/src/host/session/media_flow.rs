@@ -680,6 +680,30 @@ pub fn track_capture_timeout_ms(track_count: usize, period: Duration) -> u32 {
 /// the no-output streak or the failure budget, but a second hard-cap overrun without an
 /// intervening within-budget poll still quarantines it as `Blocking`.
 pub const TRACK_ENCODE_MARGIN: Duration = Duration::from_millis(16);
+/// Extra margin for high-resolution (>1080p) or native 4:4:4 tracks to absorb GPU P-state wake-ups
+/// (for example RTX 5070 Ti waking from P8 low-power clocks).
+pub const TRACK_ENCODE_MARGIN_HIGH_RES_OR_444: Duration = Duration::from_millis(32);
+/// Extra margin for high-resolution (>1080p) Dual-NV12 tracks encoding two substreams per frame.
+pub const TRACK_ENCODE_MARGIN_HIGH_RES_DUAL_NV12: Duration = Duration::from_millis(48);
+
+/// Returns the per-track encode latency margin matching resolution and chroma pipeline.
+///
+/// Standard 1080p 4:2:0 keeps the original `16 ms` margin; 4K/high-res or native 4:4:4 tracks use
+/// `32 ms`, and high-res Dual-NV12 tracks use `48 ms`.
+pub fn track_encode_margin(
+    width: u32,
+    height: u32,
+    chroma: prismadesk_proto::ChromaFormat,
+) -> Duration {
+    let high_res = u64::from(width).saturating_mul(u64::from(height)) > 1920 * 1080;
+    match (high_res, chroma) {
+        (false, prismadesk_proto::ChromaFormat::Yuv420) => TRACK_ENCODE_MARGIN,
+        (true, prismadesk_proto::ChromaFormat::Yuv444DualNv12) => {
+            TRACK_ENCODE_MARGIN_HIGH_RES_DUAL_NV12
+        }
+        _ => TRACK_ENCODE_MARGIN_HIGH_RES_OR_444,
+    }
+}
 /// Minimum cooldown measured in polling ticks after an overrun.
 pub const SLOW_TRACK_COOLDOWN_TICKS: u32 = 32;
 /// Minimum cooldown elapsed time after an overrun.
@@ -835,10 +859,22 @@ impl TrackScheduler {
                 .is_some_and(|schedule| schedule.quarantined.is_some())
     }
 
-    /// Returns the tracks pollable at `now` and the timeout/budget for each poll.
+    /// Returns the tracks pollable at `now` using default `TRACK_ENCODE_MARGIN` for every track.
     pub fn poll_plan(
         &mut self,
         track_ids: &[u16],
+        now: Instant,
+        period: Duration,
+    ) -> Vec<TrackPollPlan> {
+        self.poll_plan_with_margins(track_ids, &BTreeMap::new(), now, period)
+    }
+
+    /// Returns the tracks pollable at `now` with per-track encode margins (for example wider
+    /// budgets on 4K / 4:4:4 / Dual-NV12 tracks to avoid spurious P8 wake-up cooldowns).
+    pub fn poll_plan_with_margins(
+        &mut self,
+        track_ids: &[u16],
+        margins: &BTreeMap<u16, Duration>,
         now: Instant,
         period: Duration,
     ) -> Vec<TrackPollPlan> {
@@ -860,24 +896,29 @@ impl TrackScheduler {
         // Budget uses the total active track count so cooling one track never changes the wait
         // timeout or latency budget of the remaining tracks.
         let timeout_ms = track_capture_timeout_ms(track_ids.len(), period);
-        let budget =
-            Duration::from_millis(u64::from(timeout_ms)).saturating_add(TRACK_ENCODE_MARGIN);
         let hard_cap = slow_track_hard_cap(period);
         // A track is alone only when it is the sole active track; a cooling track still counts
         // as active, so the divisor stays stable while other tracks are cooling down.
         let single_active_track = track_ids.len() == 1;
         pollable
             .into_iter()
-            .map(|track_id| TrackPollPlan {
-                track_id,
-                timeout_ms,
-                budget,
-                hard_cap,
-                single_active_track,
-                resume_keyframe: self
-                    .schedules
+            .map(|track_id| {
+                let margin = margins
                     .get(&track_id)
-                    .is_some_and(|schedule| schedule.cooldown_until.is_some()),
+                    .copied()
+                    .unwrap_or(TRACK_ENCODE_MARGIN);
+                let budget = Duration::from_millis(u64::from(timeout_ms)).saturating_add(margin);
+                TrackPollPlan {
+                    track_id,
+                    timeout_ms,
+                    budget,
+                    hard_cap,
+                    single_active_track,
+                    resume_keyframe: self
+                        .schedules
+                        .get(&track_id)
+                        .is_some_and(|schedule| schedule.cooldown_until.is_some()),
+                }
             })
             .collect()
     }
@@ -3856,5 +3897,57 @@ mod tests {
         println!(
             "S04 backpressure interleaving simulation: healthy_polls={healthy_polls} healthy_admitted={healthy_admitted} healthy_rejected={healthy_rejected} slow_polls={slow_polls} slow_admitted={slow_admitted} slow_rejected={slow_rejected} slow_resume_keyframes={slow_resume_keyframes} slow_resume_keyframe_frames={slow_resume_keyframe_frames} delay_p95_us={delay_p95_us} delay_max_us={delay_max_us} interval_p95_us={interval_p95_us} interval_max_us={interval_max_us}"
         );
+    }
+
+    #[test]
+    fn adaptive_track_encode_margin_avoids_spurious_4k_p8_cooldown() {
+        use prismadesk_proto::ChromaFormat;
+        assert_eq!(
+            track_encode_margin(1920, 1080, ChromaFormat::Yuv420),
+            Duration::from_millis(16)
+        );
+        assert_eq!(
+            track_encode_margin(3840, 2160, ChromaFormat::Yuv444Native),
+            Duration::from_millis(32)
+        );
+        assert_eq!(
+            track_encode_margin(3840, 2160, ChromaFormat::Yuv444DualNv12),
+            Duration::from_millis(48)
+        );
+
+        let t0 = Instant::now();
+        let period = Duration::from_micros(1_000_000 / 160);
+        let mut scheduler = TrackScheduler::new(60);
+        let mut margins = BTreeMap::new();
+        margins.insert(1, track_encode_margin(3840, 2160, ChromaFormat::Yuv444Native));
+        margins.insert(2, track_encode_margin(3840, 2160, ChromaFormat::Yuv444Native));
+        let plans = scheduler.poll_plan_with_margins(&[1, 2], &margins, t0, period);
+        assert_eq!(plans[0].budget, Duration::from_millis(33));
+
+        // 25 ms P8 wake-up on 4K 4:4:4 multi-monitor must NOT cool the track.
+        let wake = scheduler.record_result(
+            1,
+            t0 + Duration::from_millis(25),
+            period,
+            &plans[0],
+            CaptureResult::Output,
+            Duration::from_millis(25),
+        );
+        assert!(!wake.overrun);
+        assert!(!wake.cooling);
+        assert_eq!(wake.health.state, TrackHealthState::Healthy);
+
+        // 35 ms genuinely exceeds the 33 ms budget and still triggers cooldown.
+        let slow = scheduler.record_result(
+            1,
+            t0 + Duration::from_millis(60),
+            period,
+            &plans[0],
+            CaptureResult::Output,
+            Duration::from_millis(35),
+        );
+        assert!(slow.overrun);
+        assert!(slow.cooling);
+        assert_eq!(slow.health.state, TrackHealthState::Slow);
     }
 }
