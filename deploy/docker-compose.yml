@@ -73,7 +73,10 @@ services:
   #   network_mode: host
   #   env_file:
   #     - ./wake-buddy.env
+  #   volumes:
+  #     - wake-buddy-state:/var/lib/prismadesk
   #   command: ["daemon"]
 
 volumes:
   serverd-state:
+  wake-buddy-state:

@@ -86,19 +86,28 @@ FROM debian:${DEBIAN_RELEASE}-slim AS wake-buddy
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && useradd --system --no-create-home --shell /usr/sbin/nologin prismadesk
+    && useradd --system --no-create-home --shell /usr/sbin/nologin prismadesk \
+    && mkdir -p /var/lib/prismadesk \
+    && chown -R prismadesk:prismadesk /var/lib/prismadesk
 
 COPY --from=builder /src/target/release/prismadesk-wake-buddy /usr/local/bin/prismadesk-wake-buddy
 
 USER prismadesk
+WORKDIR /var/lib/prismadesk
 
 # Daemon arguments come from these variables (see crates/wake-buddy/src/main.rs); override
 # PRISMA_SERVER and PRISMA_BUDDY_ID for the real deployment.
+# Persist the X25519 identity under /var/lib/prismadesk (mount a volume there) so container
+# recreation does not rotate the key and trip serverd's device identity pin.
 ENV PRISMA_SERVER=127.0.0.1:21116 \
     PRISMA_BUDDY_ID=wake-buddy \
     PRISMA_BUDDY_NAME="PrismaDesk Wake-Buddy" \
     PRISMA_HEARTBEAT_SECS=20 \
+    PRISMADESK_IDENTITY_DIR=/var/lib/prismadesk/identity \
+    HOME=/var/lib/prismadesk \
     RUST_LOG=info
+
+VOLUME ["/var/lib/prismadesk"]
 
 ENTRYPOINT ["/usr/local/bin/prismadesk-wake-buddy"]
 CMD ["daemon"]

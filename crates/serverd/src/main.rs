@@ -146,6 +146,21 @@ struct Args {
     offline_capacity: usize,
 }
 
+/// Rejects empty or whitespace-only `cluster_key` values while preserving non-blank key bytes verbatim.
+///
+/// An empty `PRISMA_CLUSTER_KEY=""` would otherwise enable cleartext rejection while framing treats
+/// the empty PSK as unset, leaving the server in a half-keyed state that accepts no clients.
+fn validate_cluster_key(key: Option<String>) -> Result<Option<String>> {
+    if let Some(ref value) = key
+        && value.trim().is_empty()
+    {
+        anyhow::bail!(
+            "PRISMA_CLUSTER_KEY / --cluster-key must not be empty or whitespace-only; set a strong key (e.g. openssl rand -hex 32) or leave PRISMA_CLUSTER_KEY unset explicitly"
+        );
+    }
+    Ok(key)
+}
+
 /// Entry point: parses arguments, initializes logging, starts the daemon and waits for Ctrl+C.
 ///
 /// The `--status-file` writer, when requested, runs in a detached background task owned by the
@@ -184,6 +199,15 @@ async fn main() -> Result<()> {
         .with_target(false)
         .init();
 
+    let cluster_key = validate_cluster_key(args.cluster_key)?;
+    if cluster_key.is_none() {
+        tracing::warn!(
+            "OPEN CLUSTER WARNING: serverd is running as an OPEN cluster with no PRISMA_CLUSTER_KEY.\n\
+             Anyone able to reach TCP 21116 can register devices, use signaling/relay bandwidth, and signaling frames are NOT encrypted.\n\
+             Strongly recommended on any public host: set PRISMA_CLUSTER_KEY (generate one with `openssl rand -hex 32`)."
+        );
+    }
+
     // Clamp the externally supplied timers to avoid zero-second TTL/timeout values; the reap
     // intervals are fixed at 5 s (relay allocations) and 15 s (heartbeats). Offline capacity 0
     // deliberately disables offline retention / identity-key pinning.
@@ -194,7 +218,7 @@ async fn main() -> Result<()> {
         relay_udp_bind: args.relay_udp_bind,
         relay_tcp_bind: args.relay_tcp_bind,
         public_relay_ip: args.public_relay_ip,
-        cluster_key: args.cluster_key,
+        cluster_key,
         relay_session_ttl: Duration::from_secs(args.relay_ttl_secs.max(5)),
         relay_reap_interval: Duration::from_secs(5),
         heartbeat_timeout: Duration::from_secs(args.heartbeat_timeout_secs.max(5)),
@@ -226,4 +250,36 @@ async fn main() -> Result<()> {
     }
 
     daemon.run_until_ctrl_c().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::validate_cluster_key;
+
+    #[test]
+    fn cluster_key_none_is_allowed() {
+        assert_eq!(validate_cluster_key(None).unwrap(), None);
+    }
+
+    #[test]
+    fn cluster_key_non_blank_is_preserved_byte_exact() {
+        assert_eq!(
+            validate_cluster_key(Some("abc123".to_string())).unwrap(),
+            Some("abc123".to_string())
+        );
+        assert_eq!(
+            validate_cluster_key(Some(" k ey ".to_string())).unwrap(),
+            Some(" k ey ".to_string())
+        );
+    }
+
+    #[test]
+    fn cluster_key_empty_or_whitespace_only_is_rejected() {
+        for key in ["", "   ", "\t\n"] {
+            assert!(
+                validate_cluster_key(Some(key.to_string())).is_err(),
+                "blank cluster key {key:?} must be rejected"
+            );
+        }
+    }
 }

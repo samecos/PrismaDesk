@@ -53,7 +53,7 @@ impl From<CliQuality> for EncodeQualityMode {
 #[command(
     name = "prismadesk-host",
     version,
-    about = "PrismaDesk Windows Host zero-copy GPU streaming, Seamless RemoteApp & IDD Virtual Display daemon"
+    about = "PrismaDesk Windows Host NVENC desktop streaming & IDD Virtual Display daemon"
 )]
 struct CliArgs {
     /// Optional JSON configuration file path (CLI flags override file defaults).
@@ -94,9 +94,16 @@ struct CliArgs {
     #[arg(long)]
     cluster_key: Option<String>,
 
-    /// Optional host access password (verified via SHA-256 proof).
+    /// Host access password (verified via SHA-256 proof). A non-empty access password is required
+    /// (via `--password` or `access_password` in `--config-json`) unless there is no password and
+    /// `--no-password` is passed.
     #[arg(long)]
     password: Option<String>,
+
+    /// Explicitly allow passwordless remote access (required when no access password is configured;
+    /// does not clear an already configured password).
+    #[arg(long, default_value_t = false)]
+    no_password: bool,
 
     /// Default encode quality profile (`lossless`, `444`, or `adaptive`); overrides the config
     /// file only when passed.
@@ -200,8 +207,8 @@ impl Drop for HighResTimerGuard {
 ///
 /// # Errors
 ///
-/// Returns an error when `--config-json` cannot be read or parsed as [`HostConfig`], or when
-/// [`HostRuntime::run`] exits with an error.
+/// Returns an error when `--config-json` cannot be read or parsed as [`HostConfig`], when no access
+/// password is configured without `--no-password`, or when [`HostRuntime::run`] exits with an error.
 #[tokio::main]
 async fn main() -> Result<()> {
     #[cfg(windows)]
@@ -252,7 +259,7 @@ async fn main() -> Result<()> {
     let mut config = if let Some(path) = &args.config_json {
         let raw = std::fs::read_to_string(path)
             .with_context(|| format!("failed to read host config file {}", path.display()))?;
-        serde_json::from_str::<HostConfig>(&raw)
+        parse_host_config_json(&raw)
             .with_context(|| format!("invalid JSON in {}", path.display()))?
     } else {
         HostConfig::default()
@@ -275,6 +282,8 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    enforce_password_policy(&config, args.no_password)?;
+
     info!(
         device_id = %config.device_id,
         server = %config.server_addr,
@@ -286,7 +295,30 @@ async fn main() -> Result<()> {
 
     let runtime = HostRuntime::try_new_with_identity_dir(config, args.identity_dir.as_deref())
         .context("load persisted host identity")?;
-    runtime.run().await.context("prismadesk-host runtime exited")?;
+    runtime
+        .run()
+        .await
+        .context("prismadesk-host runtime exited")?;
+    Ok(())
+}
+
+/// Parses a [`HostConfig`] from JSON after stripping an optional leading UTF-8 BOM.
+fn parse_host_config_json(raw: &str) -> serde_json::Result<HostConfig> {
+    let stripped = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    serde_json::from_str(stripped)
+}
+
+/// Refuses to start the host without an access password unless `no_password` is explicitly true.
+///
+/// `--no-password` only relaxes this startup check; it never clears `config.access_password`.
+fn enforce_password_policy(config: &HostConfig, no_password: bool) -> Result<()> {
+    if !no_password && config.effective_access_password().is_none() {
+        anyhow::bail!(
+            "refusing to start host without an access password: pass --password <password> \
+             (or set access_password in --config-json), or pass --no-password explicitly to \
+             allow passwordless access"
+        );
+    }
     Ok(())
 }
 
@@ -418,5 +450,75 @@ mod tests {
             .expect("parse cli");
         apply_cli_overrides(&mut config, &args);
         assert!(config.require_hardware_encoder);
+    }
+
+    #[test]
+    fn parse_host_config_json_accepts_bom_and_plain_json() {
+        let expected = HostConfig {
+            access_password: Some("s3cret".to_owned()),
+            ..HostConfig::default()
+        };
+        let plain = serde_json::to_string(&expected).expect("serialize config");
+        let with_bom = format!("\u{FEFF}{plain}");
+
+        let plain_parsed = parse_host_config_json(&plain).expect("plain JSON parses");
+        assert_eq!(plain_parsed.effective_access_password(), Some("s3cret"));
+        assert_eq!(plain_parsed.device_id, expected.device_id);
+
+        let bom_parsed = parse_host_config_json(&with_bom).expect("BOM JSON parses");
+        assert_eq!(bom_parsed.access_password, expected.access_password);
+        assert_eq!(bom_parsed.device_id, expected.device_id);
+        assert!(serde_json::from_str::<HostConfig>(&with_bom).is_err());
+    }
+
+    #[test]
+    fn password_policy_requires_password_unless_no_password_is_set() {
+        let mut config = HostConfig {
+            access_password: None,
+            ..HostConfig::default()
+        };
+        assert!(enforce_password_policy(&config, false).is_err());
+        assert!(enforce_password_policy(&config, true).is_ok());
+
+        config.access_password = Some(String::new());
+        assert!(enforce_password_policy(&config, false).is_err());
+        assert!(enforce_password_policy(&config, true).is_ok());
+
+        config.access_password = Some("correct horse".to_owned());
+        assert!(enforce_password_policy(&config, false).is_ok());
+    }
+
+    #[test]
+    fn no_password_flag_parses_and_defaults_to_false() {
+        let default_args = CliArgs::try_parse_from(["prismadesk-host"]).expect("parse default cli");
+        assert!(!default_args.no_password);
+
+        let args = CliArgs::try_parse_from(["prismadesk-host", "--no-password"])
+            .expect("parse --no-password");
+        assert!(args.no_password);
+    }
+
+    #[test]
+    fn password_cli_overrides_are_checked_by_password_policy() {
+        let mut config = HostConfig::default();
+        let password_args = CliArgs::try_parse_from(["prismadesk-host", "--password", "foo"])
+            .expect("parse --password foo");
+        apply_cli_overrides(&mut config, &password_args);
+        assert!(enforce_password_policy(&config, password_args.no_password).is_ok());
+
+        let mut empty_config = HostConfig::default();
+        let empty_args = CliArgs::try_parse_from(["prismadesk-host", "--password", ""])
+            .expect("parse empty --password");
+        apply_cli_overrides(&mut empty_config, &empty_args);
+        assert!(enforce_password_policy(&empty_config, empty_args.no_password).is_err());
+        assert!(enforce_password_policy(&empty_config, true).is_ok());
+
+        let mut both_config = HostConfig::default();
+        let both_args =
+            CliArgs::try_parse_from(["prismadesk-host", "--password", "foo", "--no-password"])
+                .expect("parse --password and --no-password");
+        apply_cli_overrides(&mut both_config, &both_args);
+        assert!(enforce_password_policy(&both_config, both_args.no_password).is_ok());
+        assert_eq!(both_config.access_password.as_deref(), Some("foo"));
     }
 }

@@ -167,12 +167,15 @@ pub async fn write_encrypted_signaling_frame<W: AsyncWrite + Unpin>(
 /// required to derive the key. The two leading words are rebuilt and authenticated as AAD, the
 /// detached tag is verified, and the decrypted bytes are bincode-decoded. Otherwise the first
 /// word is treated as a plaintext payload length and the frame is returned with `false`.
+/// When `psk` is `Some` non-empty, a cleartext frame is rejected immediately after reading the
+/// 4-byte first word — no body bytes are read and no payload buffer is allocated.
 ///
 /// # Errors
 ///
-/// Returns `NetError::Crypto` for a missing key, malformed nonce/tag lengths, or failed AEAD
-/// authentication, `NetError::Protocol` for invalid lengths, `NetError::Proto` for decode
-/// failures, and I/O errors from the reader.
+/// Returns `NetError::Crypto` when a cleartext frame is received while a non-empty `psk` is set,
+/// for a missing key, malformed nonce/tag lengths, or failed AEAD authentication, and
+/// `NetError::Protocol` for invalid lengths, `NetError::Proto` for decode failures, and I/O
+/// errors from the reader.
 pub async fn read_maybe_encrypted_signaling_frame_with_flag<R: AsyncRead + Unpin>(
     reader: &mut R,
     psk: Option<&str>,
@@ -214,6 +217,13 @@ pub async fn read_maybe_encrypted_signaling_frame_with_flag<R: AsyncRead + Unpin
         let msg = decode_bincode(&ct_buf)?;
         Ok((msg, true))
     } else {
+        // Reject cleartext on a keyed cluster right at the header, before allocating or reading
+        // an attacker-chosen body.
+        if psk.is_some_and(|k| !k.is_empty()) {
+            return Err(NetError::Crypto(
+                "refusing cleartext signaling frame on a keyed cluster (rejected at header)".into(),
+            ));
+        }
         // Otherwise the first word is the plaintext payload length; validate and decode it.
         let len = first_word as usize;
         if len == 0 || len > MAX_SIGNALING_FRAME_BYTES {
@@ -231,7 +241,8 @@ pub async fn read_maybe_encrypted_signaling_frame_with_flag<R: AsyncRead + Unpin
 
 /// Reads either an encrypted (`ENCRYPTED_SIGNALING_MAGIC`) or plaintext signaling frame.
 ///
-/// When `psk` is configured, a cleartext frame is **rejected**: signaling runs over plain TCP with
+/// When `psk` is configured, a cleartext frame is **rejected** immediately after reading the
+/// 4-byte first word (no body bytes read, no buffer allocated): signaling runs over plain TCP with
 /// no server authentication, so a MITM impersonating `serverd` could otherwise feed forged
 /// `RegisterAck` / `PunchCoordinate` frames (leaking candidates and steering the handshake).
 ///
@@ -268,5 +279,89 @@ pub async fn write_signaling_frame_auto<W: AsyncWrite + Unpin>(
     match psk.filter(|k| !k.is_empty()) {
         Some(key) => write_encrypted_signaling_frame(writer, msg, key).await,
         None => write_signaling_frame(writer, msg).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[tokio::test]
+    async fn keyed_rejects_plaintext_after_four_bytes_without_reading_body() {
+        // Declare a 4 MiB body and never write a single body byte while keeping the writer open:
+        // a keyed reader must fail on the header alone instead of blocking on body bytes.
+        let (mut reader, mut writer) = tokio::io::duplex(1024);
+        writer
+            .write_all(&0x0040_0000u32.to_be_bytes())
+            .await
+            .expect("write header");
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            read_maybe_encrypted_signaling_frame_with_flag(&mut reader, Some("test-psk")),
+        )
+        .await
+        .expect("rejected without waiting for body");
+        assert!(matches!(result, Err(NetError::Crypto(_))));
+        drop(writer);
+
+        // Send a complete small plaintext frame: only the 4-byte header may be consumed.
+        let msg = SignalingMessage::HeartbeatAck {
+            server_time_ms: 1_700_000_000_000,
+        };
+        let payload = encode_bincode(&msg).expect("encode payload");
+        assert!(!payload.is_empty());
+        let mut encoded = Vec::with_capacity(4 + payload.len());
+        encoded.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        encoded.extend_from_slice(&payload);
+
+        let (mut reader, mut writer) = tokio::io::duplex(1024);
+        writer.write_all(&encoded).await.expect("write plaintext");
+        let rejected = read_maybe_encrypted_signaling_frame(&mut reader, Some("test-psk")).await;
+        assert!(matches!(rejected, Err(NetError::Crypto(_))));
+        let mut remaining = vec![0u8; payload.len()];
+        reader
+            .read_exact(&mut remaining)
+            .await
+            .expect("body still unread in stream");
+        assert_eq!(remaining.as_slice(), &payload[..]);
+        drop(writer);
+
+        // Without a PSK the existing zero-length plaintext check still applies.
+        let (mut reader, mut writer) = tokio::io::duplex(16);
+        writer
+            .write_all(&0u32.to_be_bytes())
+            .await
+            .expect("write zero length");
+        let zero_len = read_maybe_encrypted_signaling_frame_with_flag(&mut reader, None).await;
+        assert!(matches!(zero_len, Err(NetError::Protocol(_))));
+    }
+
+    #[tokio::test]
+    async fn encrypted_frame_roundtrips_with_key_and_rejected_without_key() {
+        let psk = "test-psk";
+        let expected = SignalingMessage::HeartbeatAck {
+            server_time_ms: 42_424_242,
+        };
+
+        let (mut reader, mut writer) = tokio::io::duplex(1024);
+        write_encrypted_signaling_frame(&mut writer, &expected, psk)
+            .await
+            .expect("write encrypted");
+        let (got, was_encrypted) =
+            read_maybe_encrypted_signaling_frame_with_flag(&mut reader, Some(psk))
+                .await
+                .expect("read encrypted");
+        assert_eq!(got, expected);
+        assert!(was_encrypted);
+
+        // A peer without the key cannot read the frame and fails cleanly with Crypto.
+        let (mut reader, mut writer) = tokio::io::duplex(1024);
+        write_encrypted_signaling_frame(&mut writer, &expected, psk)
+            .await
+            .expect("write encrypted");
+        let without_key = read_maybe_encrypted_signaling_frame_with_flag(&mut reader, None).await;
+        assert!(matches!(without_key, Err(NetError::Crypto(_))));
     }
 }

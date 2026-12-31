@@ -55,21 +55,25 @@ struct Cli {
 enum Command {
     /// Persistent daemon connected to `prismadesk-serverd`.
     ///
-    /// Connects to `--server` and registers under `--device-id` (must match the Windows
-    /// Host's `buddy_device_id`). Pass the cluster key with `--cluster-key` or
-    /// `PRISMA_CLUSTER_KEY`; rotate an existing identity with `--rotate-identity` and
-    /// `prismadesk-serverd release-pin --device-id <id>`.
+    /// Connects to `--server` and registers under `--device-id` (referenced as
+    /// `buddy_device_id` in a controller's `LanWakeBuddy` wake plan). Pass the cluster key
+    /// with `--cluster-key` or `PRISMA_CLUSTER_KEY`; rotate an existing identity with
+    /// `--rotate-identity` and `prismadesk-serverd release-pin --device-id <id>`.
     Daemon {
         /// `host:port` of the serverd signaling endpoint (`PRISMA_SERVER`).
         #[arg(long, env = "PRISMA_SERVER", default_value = "127.0.0.1:21116")]
         server: String,
 
-        /// Stable device id (`PRISMA_BUDDY_ID`); must match `buddy_device_id` on the Windows Host.
+        /// Stable device id (`PRISMA_BUDDY_ID`) registered on serverd; target of `buddy_device_id`.
         #[arg(long, env = "PRISMA_BUDDY_ID", default_value = "wake-buddy")]
         device_id: String,
 
         /// Human-readable name shown in the client UI.
-        #[arg(long, env = "PRISMA_BUDDY_NAME", default_value = "PrismaDesk Wake-Buddy")]
+        #[arg(
+            long,
+            env = "PRISMA_BUDDY_NAME",
+            default_value = "PrismaDesk Wake-Buddy"
+        )]
         device_name: String,
 
         /// Directory holding the protected persistent wake-buddy identity file (defaults to

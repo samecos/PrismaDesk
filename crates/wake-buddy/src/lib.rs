@@ -29,7 +29,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::net::TcpStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tracing::{debug, info, warn};
 
 use prismadesk_net::{
@@ -61,6 +61,12 @@ const PUSH_QUEUE_DEPTH: usize = 128;
 /// Default heartbeat cadence (well below the server's 90 s staleness timeout).
 pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 
+/// Maximum number of concurrently executing `BuddyExecuteWol` / `BuddyExecuteWebhook` commands.
+///
+/// Commands arriving while this many tasks are already running are dropped with a warning
+/// instead of spawning unbounded tasks.
+pub const MAX_CONCURRENT_COMMANDS: usize = 16;
+
 /// Runtime configuration for a [`WakeBuddy`].
 ///
 /// Defaults target a local serverd on `127.0.0.1:21116` with a 20 s heartbeat, a 2 s to 30 s
@@ -69,7 +75,7 @@ pub const DEFAULT_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(20);
 pub struct BuddyConfig {
     /// `host:port` of the `prismadesk-serverd` signaling endpoint.
     pub server_endpoint: String,
-    /// Stable device id (must match the `buddy_device_id` configured on the Windows Host).
+    /// Device ID registered on `serverd`; referenced by `WakeMethod::LanWakeBuddy`'s `buddy_device_id` in a controller's `WakeHostPlan`.
     pub device_id: String,
     /// Human-readable name shown in the client UI.
     pub device_name: String,
@@ -182,6 +188,8 @@ pub struct WakeBuddy {
     config: BuddyConfig,
     /// Persistent X25519 identity registered with signaling, reused across restarts.
     identity: DeviceIdentity,
+    /// Bounds how many spawned wake / webhook commands may run concurrently.
+    command_permits: std::sync::Arc<Semaphore>,
 }
 
 impl WakeBuddy {
@@ -230,7 +238,11 @@ impl WakeBuddy {
         let dir = Self::resolve_identity_dir(identity_dir);
         let identity = identity_store::load_or_create(&dir, "wake-buddy", &config.device_id)
             .map_err(|err| anyhow!(err.to_string()))?;
-        Ok(Self { config, identity })
+        Ok(Self {
+            config,
+            identity,
+            command_permits: std::sync::Arc::new(Semaphore::new(MAX_CONCURRENT_COMMANDS)),
+        })
     }
 
     /// Explicitly rotates the persisted wake-buddy identity after user confirmation.
@@ -301,9 +313,11 @@ impl WakeBuddy {
                 }
                 _ = tokio::time::sleep(backoff) => {}
             }
-            backoff = (backoff * 2)
-                .max(Duration::from_millis(200))
-                .min(self.config.max_reconnect_delay.max(Duration::from_millis(200)));
+            backoff = (backoff * 2).max(Duration::from_millis(200)).min(
+                self.config
+                    .max_reconnect_delay
+                    .max(Duration::from_millis(200)),
+            );
         }
     }
 
@@ -427,7 +441,8 @@ impl WakeBuddy {
     ///
     /// `BuddyExecuteWol` and `BuddyExecuteWebhook` are handed to spawned tasks so the read loop
     /// keeps sending heartbeats while the Magic Packet, optional boot probe or webhook HTTP
-    /// request runs; other messages are logged and ignored.
+    /// request runs; at most [`MAX_CONCURRENT_COMMANDS`] such tasks run at once, and excess
+    /// commands are dropped with a warning. Other messages are logged and ignored.
     async fn handle_message(
         &self,
         msg: SignalingMessage,
@@ -441,6 +456,13 @@ impl WakeBuddy {
                 broadcast_ip,
                 wol_port,
             } => {
+                let Ok(permit) = self.command_permits.clone().try_acquire_owned() else {
+                    warn!(
+                        request_id,
+                        "wake-buddy command concurrency limit reached; dropping command",
+                    );
+                    return Ok(());
+                };
                 let command = BuddyWolCommand {
                     request_id,
                     target_device_id,
@@ -453,6 +475,7 @@ impl WakeBuddy {
                 let config = self.config.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     execute_wol_command(&config, command, tx).await;
                 });
                 Ok(())
@@ -466,6 +489,13 @@ impl WakeBuddy {
                 entity_or_topic,
                 power_cycle_if_needed,
             } => {
+                let Ok(permit) = self.command_permits.clone().try_acquire_owned() else {
+                    warn!(
+                        request_id,
+                        "wake-buddy command concurrency limit reached; dropping command",
+                    );
+                    return Ok(());
+                };
                 let command = BuddyWebhookCommand {
                     request_id,
                     target_device_id,
@@ -480,6 +510,7 @@ impl WakeBuddy {
                 let config = self.config.clone();
                 let tx = tx.clone();
                 tokio::spawn(async move {
+                    let _permit = permit;
                     execute_webhook_command(&config, command, tx).await;
                 });
                 Ok(())
@@ -535,10 +566,7 @@ pub async fn execute_wol_command(
     let target_ip: IpAddr = match command.broadcast_ip.parse() {
         Ok(ip) => ip,
         Err(err) => {
-            let detail = format!(
-                "invalid broadcast address {}: {err}",
-                command.broadcast_ip
-            );
+            let detail = format!("invalid broadcast address {}: {err}", command.broadcast_ip);
             send_report(
                 &report,
                 command.request_id,
@@ -700,7 +728,8 @@ async fn probe_host_boot(
         // quickly until the overall deadline.
         match tokio::time::timeout(Duration::from_secs(2), TcpStream::connect(probe)).await {
             Ok(Ok(_stream)) => {
-                let detail = format!("host answered TCP probe on {probe} after {attempt} attempt(s)");
+                let detail =
+                    format!("host answered TCP probe on {probe} after {attempt} attempt(s)");
                 send_report(
                     report,
                     command.request_id,
@@ -825,8 +854,10 @@ pub async fn send_wol_magic_packet_from(
 /// The result has no length prefix. Exposed for diagnostics and integration tests that need
 /// to inspect or construct captured frames.
 pub fn encode_signaling_payload(msg: &SignalingMessage) -> Result<Vec<u8>, NetError> {
-    Ok(bincode::serde::encode_to_vec(msg, bincode::config::standard())
-        .map_err(|err| NetError::Protocol(err.to_string()))?)
+    Ok(
+        bincode::serde::encode_to_vec(msg, bincode::config::standard())
+            .map_err(|err| NetError::Protocol(err.to_string()))?,
+    )
 }
 
 /// Decodes a [`SignalingMessage`] from a raw bincode payload (no length prefix).
@@ -1164,6 +1195,93 @@ mod tests {
             .map(|handle| handle.join().expect("join identity thread"))
             .collect();
         assert!(keys.iter().all(|key| *key == keys[0]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn command_concurrency_limit_drops_excess_and_releases_permits() {
+        let dir = temp_identity_dir("cmd-limit");
+        let config = BuddyConfig {
+            device_id: "cmd-limit-buddy".to_string(),
+            ..BuddyConfig::default()
+        };
+        let buddy =
+            WakeBuddy::try_new_with_identity_dir(config, Some(&dir)).expect("create wake-buddy");
+        let (tx, mut rx) = mpsc::channel::<SignalingMessage>(8);
+
+        // Exhaust all permits; commands arriving now must be dropped without spawning tasks.
+        let held = buddy
+            .command_permits
+            .acquire_many(MAX_CONCURRENT_COMMANDS as u32)
+            .await
+            .expect("acquire all permits");
+        assert_eq!(buddy.command_permits.available_permits(), 0);
+
+        for id in 0..4u64 {
+            buddy
+                .handle_message(
+                    SignalingMessage::BuddyExecuteWol {
+                        request_id: 1000 + id,
+                        target_device_id: "host".to_string(),
+                        target_mac: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+                        broadcast_ip: "127.0.0.1".to_string(),
+                        wol_port: 9,
+                    },
+                    &tx,
+                )
+                .await
+                .expect("handle_message");
+        }
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            rx.try_recv().is_err(),
+            "no command may run while all permits are held"
+        );
+        drop(held);
+        assert_eq!(
+            buddy.command_permits.available_permits(),
+            MAX_CONCURRENT_COMMANDS
+        );
+
+        // With permits available the command runs, reports, and releases its permit on exit.
+        buddy
+            .handle_message(
+                SignalingMessage::BuddyExecuteWol {
+                    request_id: 4242,
+                    target_device_id: "host".to_string(),
+                    target_mac: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+                    broadcast_ip: "127.0.0.1".to_string(),
+                    wol_port: 9,
+                },
+                &tx,
+            )
+            .await
+            .expect("handle_message");
+        match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("command report within timeout")
+        {
+            Some(SignalingMessage::WakeProgressReport {
+                request_id, stage, ..
+            }) => {
+                assert_eq!(request_id, 4242);
+                assert_eq!(stage, WakeStage::MagicPacketSent);
+            }
+            other => panic!("expected WakeProgressReport, got {other:?}"),
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while buddy.command_permits.available_permits() != MAX_CONCURRENT_COMMANDS
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            buddy.command_permits.available_permits(),
+            MAX_CONCURRENT_COMMANDS,
+            "permit must be released after the spawned command finishes"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

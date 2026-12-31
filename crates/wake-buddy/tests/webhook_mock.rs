@@ -41,7 +41,19 @@ impl MockHttpServer {
     ///
     /// Panics if the listener cannot bind or its address cannot be read.
     async fn start(status_line: &'static str) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock http");
+        Self::start_with_body(status_line, b"{}").await
+    }
+
+    /// Binds an ephemeral loopback listener that answers every request with `status_line` and an
+    /// arbitrary fixed `body`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the listener cannot bind or its address cannot be read.
+    async fn start_with_body(status_line: &'static str, body: &'static [u8]) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock http");
         let addr = listener.local_addr().expect("addr");
         let (tx, requests) = mpsc::channel::<CapturedRequest>(16);
 
@@ -54,7 +66,6 @@ impl MockHttpServer {
                 tokio::spawn(async move {
                     let raw = read_request(&mut stream).await;
                     let _ = tx.send(raw).await;
-                    let body = b"{}";
                     let response = format!(
                         "{status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -287,4 +298,46 @@ async fn https_endpoints_are_rejected_with_a_clear_error() {
         matches!(err, WebhookError::UnsupportedScheme(ref s) if s == "https"),
         "unexpected error: {err:?}"
     );
+}
+
+/// Verifies that a non-2xx plug response with a sensitive body still surfaces as
+/// `WebhookError::Status { status: 503, .. }`, but its `Display` never includes the response body.
+///
+/// `execute_webhook_command` formats this error into `WakeProgressReport.detail`, which serverd
+/// forwards back to the remote requester; echoing the body would create an SSRF read oracle.
+#[tokio::test]
+async fn non_2xx_error_display_omits_response_body() {
+    const SECRET_BODY: &str = "PLUG_INTERNAL_SECRET_DIAGNOSTICS_7d91c4";
+    let server =
+        MockHttpServer::start_with_body("HTTP/1.1 503 Service Unavailable", SECRET_BODY.as_bytes())
+            .await;
+
+    let err = execute_smart_plug_webhook(
+        WebhookProvider::GenericJsonPost,
+        &server.base_url(),
+        Some("TOKEN"),
+        "plug-1",
+        false,
+        Duration::from_millis(10),
+    )
+    .await
+    .expect_err("503 must fail");
+    let rendered = err.to_string();
+    match err {
+        WebhookError::Status { status, body } => {
+            assert_eq!(status, 503);
+            assert_eq!(
+                body, SECRET_BODY,
+                "body is still available for local inspection"
+            );
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+    assert_eq!(rendered, "remote returned HTTP 503 (body omitted)");
+    assert!(
+        !rendered.contains(SECRET_BODY),
+        "Display must omit remote response body: {rendered}"
+    );
+
+    server.handle.abort();
 }

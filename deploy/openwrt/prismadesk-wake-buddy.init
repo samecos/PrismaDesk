@@ -4,11 +4,16 @@
 # 安装：
 #   scp prismadesk-wake-buddy root@192.168.1.1:/usr/bin/
 #   scp prismadesk-wake-buddy.init root@192.168.1.1:/etc/init.d/prismadesk-wake-buddy
-#   ssh root@192.168.1.1 'chmod +x /etc/init.d/prismadesk-wake-buddy \
+#   ssh root@192.168.1.1 'chmod 0755 /usr/bin/prismadesk-wake-buddy \
+#       && chmod 0755 /etc/init.d/prismadesk-wake-buddy \
 #       && /etc/init.d/prismadesk-wake-buddy enable \
 #       && /etc/init.d/prismadesk-wake-buddy start'
 #
 # 配置：把 deploy/wake-buddy.example.env 的内容按 KEY=VALUE 写入 /etc/prismadesk.env
+# 身份密钥默认持久化在 /etc/prismadesk/identity（闪存，非 tmpfs），重启路由器不会更换 X25519 公钥，
+# 避免触发 serverd 的 30 天设备身份 pin 锁定（device_id already registered by another identity key）。
+# 如需升级固件（sysupgrade）后仍保留配置与身份，请把 /etc/prismadesk.env 和
+# /etc/prismadesk/identity 追加到 /etc/sysupgrade.conf。
 
 # 开机启动顺序 / 关机顺序
 START=95
@@ -22,17 +27,23 @@ ENV_FILE=/etc/prismadesk.env
 start_service() {
     [ -f "$ENV_FILE" ] && . "$ENV_FILE"
 
+    # clap 不会忽略空环境变量（空串会让 Option<u16> / Option<SocketAddr> 解析失败退出），
+    # 因此可选变量仅在非空时才传入；所有 env 必须合并为一次 procd_set_param env 调用。
+    set -- \
+        "PRISMA_SERVER=${PRISMA_SERVER:-203.0.113.10:21116}" \
+        "PRISMA_BUDDY_ID=${PRISMA_BUDDY_ID:-openwrt-buddy}" \
+        "PRISMA_BUDDY_NAME=${PRISMA_BUDDY_NAME:-OpenWrt Router}" \
+        "PRISMA_HEARTBEAT_SECS=${PRISMA_HEARTBEAT_SECS:-20}" \
+        "PRISMADESK_IDENTITY_DIR=${PRISMADESK_IDENTITY_DIR:-/etc/prismadesk/identity}" \
+        "RUST_LOG=${RUST_LOG:-info}"
+
+    if [ -n "${PRISMA_CLUSTER_KEY:-}" ]; then set -- "$@" "PRISMA_CLUSTER_KEY=$PRISMA_CLUSTER_KEY"; fi
+    if [ -n "${PRISMA_PROBE_TARGET:-}" ]; then set -- "$@" "PRISMA_PROBE_TARGET=$PRISMA_PROBE_TARGET"; fi
+    if [ -n "${PRISMA_WOL_SOURCE_PORT:-}" ]; then set -- "$@" "PRISMA_WOL_SOURCE_PORT=$PRISMA_WOL_SOURCE_PORT"; fi
+
     procd_open_instance
     procd_set_param command "$PROG" daemon
-    procd_set_param env \
-        PRISMA_SERVER="${PRISMA_SERVER:-203.0.113.10:21116}" \
-        PRISMA_BUDDY_ID="${PRISMA_BUDDY_ID:-openwrt-buddy}" \
-        PRISMA_BUDDY_NAME="${PRISMA_BUDDY_NAME:-OpenWrt Router}" \
-        PRISMA_CLUSTER_KEY="${PRISMA_CLUSTER_KEY}" \
-        PRISMA_HEARTBEAT_SECS="${PRISMA_HEARTBEAT_SECS:-20}" \
-        PRISMA_PROBE_TARGET="${PRISMA_PROBE_TARGET}" \
-        PRISMA_WOL_SOURCE_PORT="${PRISMA_WOL_SOURCE_PORT}" \
-        RUST_LOG="${RUST_LOG:-info}"
+    procd_set_param env "$@"
     # 断线后自动重连（3600 秒窗口内最多 5 次，间隔 5 秒）
     procd_set_param respawn 3600 5 5
     procd_set_param stdout 1

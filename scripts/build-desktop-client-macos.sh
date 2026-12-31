@@ -12,11 +12,13 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 export PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:${HOME}/.cargo/bin:${PATH}"
+# Keep the linker deployment target aligned with LSMinimumSystemVersion in Info.plist.
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 cd "${ROOT_DIR}"
 
 # Best effort: the target is usually installed already, and a failure here is not fatal.
 rustup target add aarch64-apple-darwin >/dev/null 2>&1 || true
-cargo build --release -p prismadesk-desktop --target aarch64-apple-darwin
+cargo build --locked --release -p prismadesk-desktop --target aarch64-apple-darwin
 
 BIN="${ROOT_DIR}/target/aarch64-apple-darwin/release/prismadesk-desktop"
 # Ad-hoc sign the bare binary before it is copied into the bundle.
@@ -24,8 +26,12 @@ codesign --force --sign - "${BIN}"
 echo "[OK] ${BIN}"
 
 APP_DIR="${ROOT_DIR}/target/aarch64-apple-darwin/release/PrismaDesk.app"
+rm -rf "${APP_DIR}"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources"
 cp "${BIN}" "${APP_DIR}/Contents/MacOS/prismadesk-desktop"
+# Bundle license and README before codesign so they are sealed inside the signature.
+cp "${ROOT_DIR}/LICENSE" "${APP_DIR}/Contents/Resources/LICENSE"
+cp "${ROOT_DIR}/README.md" "${APP_DIR}/Contents/Resources/README.md"
 cat > "${APP_DIR}/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

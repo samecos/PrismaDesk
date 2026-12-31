@@ -596,3 +596,84 @@ async fn last_seen_metadata_is_retained_for_disconnected_hosts() {
 
     daemon.shutdown().await;
 }
+
+/// Verifies `WakeHostRequest` method-count bounds on a loopback open-cluster connection:
+/// 0 or 65 methods are rejected with connection close and no pending-wake entry recorded, while
+/// the boundary of 64 methods is accepted and still produces per-method progress reports.
+///
+/// Non-loopback open-cluster gating itself cannot be reached from a loopback socket and is covered
+/// by unit tests of `wake_request_authorized` in `src/signaling.rs`.
+#[tokio::test]
+async fn wake_host_request_method_count_bounds() {
+    let daemon = ServerDaemon::start(ServerConfig::loopback_ephemeral())
+        .await
+        .expect("start serverd");
+
+    for (case, count) in [("empty", 0usize), ("too-many", 65usize)] {
+        let mut client = TestPeer::connect(daemon.signaling_addr()).await;
+        let device_id = format!("client-{case}");
+        client
+            .register(&device_id, DeviceRole::ControllerClient)
+            .await;
+
+        // Loopback target only: even if validation regressed, no external packets would be sent.
+        let methods: Vec<WakeMethod> = (0..count)
+            .map(|_| WakeMethod::WanDirectWol {
+                ddns_host: "127.0.0.1".to_string(),
+                port: 9,
+                target_mac: HOST_MAC,
+            })
+            .collect();
+        client
+            .send(&SignalingMessage::WakeHostRequest {
+                requester_id: device_id.clone(),
+                target_device_id: "target-host".to_string(),
+                methods,
+            })
+            .await;
+
+        let closed = tokio::time::timeout(IO_TIMEOUT, read_signaling_frame(&mut client.reader))
+            .await
+            .expect("server closes connection within timeout");
+        assert!(
+            closed.is_err(),
+            "{case} methods must be rejected and close the connection, got {closed:?}"
+        );
+        assert_eq!(daemon.registry().pending_wake_count(), 0);
+        drop(client);
+    }
+
+    // Boundary: 64 methods are accepted on loopback and produce 64 failure reports (offline buddy).
+    let mut client = TestPeer::connect(daemon.signaling_addr()).await;
+    client
+        .register("boundary-client", DeviceRole::ControllerClient)
+        .await;
+    let methods: Vec<WakeMethod> = (0..64)
+        .map(|_| WakeMethod::LanWakeBuddy {
+            buddy_device_id: "offline-buddy".to_string(),
+            target_mac: HOST_MAC,
+            broadcast_ip: "192.168.1.255".to_string(),
+            wol_port: 9,
+        })
+        .collect();
+    client
+        .send(&SignalingMessage::WakeHostRequest {
+            requester_id: "boundary-client".to_string(),
+            target_device_id: "target-host".to_string(),
+            methods,
+        })
+        .await;
+
+    for _ in 0..64 {
+        match client.recv().await {
+            SignalingMessage::WakeProgressReport { stage, .. } => {
+                assert_eq!(stage, WakeStage::Failed);
+            }
+            other => panic!("expected WakeProgressReport, got {other:?}"),
+        }
+    }
+    assert_eq!(daemon.registry().pending_wake_count(), 1);
+    assert!(daemon.registry().is_online("boundary-client"));
+
+    daemon.shutdown().await;
+}

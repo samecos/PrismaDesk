@@ -1,0 +1,467 @@
+# PrismaDesk Release pipeline.
+#
+# Triggered by pushing a tag `v*` (tag version must match workspace Cargo.toml `version` and have
+# matching release notes at `docs/releases/<tag>.md`). `workflow_dispatch` builds and uploads
+# Actions artifacts as a dry run without creating or modifying any GitHub Release.
+#
+# Safety rules:
+# - NEVER runs `cargo test --workspace` (live screen/audio/clipboard/input/privacy-curtain tests).
+# - Builds finish and pass archive round-trip + checksum verification BEFORE the draft GitHub
+#   Release is flipped to published, so a failed build never leaves a half-populated public release.
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  preflight:
+    name: Version, release notes & draft release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      notes_file: ${{ steps.meta.outputs.notes_file }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check tag version, macOS bundle version and notes file
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/^version = "([^"]+)".*/\1/')"
+          echo "Workspace version: ${VERSION}"
+          test -n "${VERSION}"
+          echo "version=${VERSION}" >> "${GITHUB_OUTPUT}"
+
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            case "${GITHUB_REF_NAME}" in
+              v*) ;;
+              *) echo "::error::Release tag must start with 'v'"; exit 1 ;;
+            esac
+            TAG_VERSION="${GITHUB_REF_NAME#v}"
+            if [ "${TAG_VERSION}" != "${VERSION}" ]; then
+              echo "::error::Tag ${GITHUB_REF_NAME} does not match workspace version ${VERSION}"
+              exit 1
+            fi
+            NOTES_FILE="docs/releases/${GITHUB_REF_NAME}.md"
+            if [ ! -s "${NOTES_FILE}" ]; then
+              echo "::error::Release notes file ${NOTES_FILE} is missing or empty"
+              exit 1
+            fi
+            MAC_VER="$(awk '/<key>CFBundleShortVersionString<\/key>/{getline; gsub(/.*<string>|<\/string>.*/, ""); print; exit}' scripts/build-desktop-client-macos.sh)"
+            if [ "${MAC_VER}" != "${VERSION}" ]; then
+              echo "::error::macOS CFBundleShortVersionString (${MAC_VER}) != workspace version (${VERSION})"
+              exit 1
+            fi
+            echo "notes_file=${NOTES_FILE}" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Create or update draft GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES_FILE: ${{ steps.meta.outputs.notes_file }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" --json isDraft >/dev/null 2>&1; then
+            DRAFT="$(gh release view "${TAG}" --json isDraft --jq '.isDraft')"
+            if [ "${DRAFT}" != "true" ]; then
+              echo "::error::Release ${TAG} already exists and is published. Refusing to overwrite."
+              exit 1
+            fi
+            gh release edit "${TAG}" --title "PrismaDesk ${TAG}" --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${TAG}" --draft --verify-tag --title "PrismaDesk ${TAG}" --notes-file "${NOTES_FILE}"
+          fi
+          gh release view "${TAG}" --json tagName,isDraft,url
+
+  release-windows:
+    name: Build & package Windows x86_64
+    runs-on: windows-latest
+    timeout-minutes: 120
+    needs: preflight
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check all workspace targets compile
+        run: cargo check --locked --workspace --all-targets
+
+      - name: Verify install script parses under Windows PowerShell 5.1
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts\install-windows-host.ps1').Path, [ref]$tokens, [ref]$errors)
+          if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Host $_.Message }
+              throw "install-windows-host.ps1 failed PowerShell 5.1 parse with $($errors.Count) error(s)"
+          }
+
+      - name: Offline safe tests (client-core, desktop config/role, host offline filters)
+        run: |
+          cargo test --locked -p prismadesk-client-core --lib
+          cargo test --locked -p prismadesk-client-core --test asymmetric_and_relay_roads
+          cargo test --locked -p prismadesk-desktop --bin prismadesk-desktop -- config::tests::
+          cargo test --locked -p prismadesk-desktop --bin prismadesk-desktop -- cli_flags_enforce_controller_only_and_enable_host_cleanly
+          cargo test --locked -p prismadesk-host --bin prismadesk-host
+          cargo test --locked -p prismadesk-host --test e02_quality_negotiation --test e10_codec_negotiation
+          # --test-threads=1 avoids races between unit tests that touch the shared OS clipboard.
+          cargo test --locked -p prismadesk-host --lib -- --test-threads=1 clipboard_win::tests:: control_banner::tests:: display_reconciler::tests:: idd_client::tests:: privacy_curtain::tests:: session_runner::identity_store::tests:: session_runner::tests:: virtual_display::tests:: capture_dxgi_wgc::f05_window_target_tests:: capture_dxgi_wgc::identity_degradation_tests:: e10_
+        shell: bash
+
+      - name: Build release binaries (MSVC x86_64)
+        run: cargo build --locked --release --target x86_64-pc-windows-msvc -p prismadesk-desktop -p prismadesk-host -p prismadesk-client-viewer -p prismadesk-serverd -p prismadesk-wake-buddy
+
+      - name: Smoke check, package zip archives and verify round-trip
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $root = $env:GITHUB_WORKSPACE
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'dryrun' }
+          $targetDir = Join-Path $root 'target\x86_64-pc-windows-msvc\release'
+          $outDir = Join-Path $root 'out'
+          Remove-Item -Recurse -Force $outDir -ErrorAction SilentlyContinue
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          # Never launch GUI executables on CI; clap --help exits before any window/network/clipboard init.
+          foreach ($exeName in @('prismadesk-host.exe', 'prismadesk-viewer.exe', 'prismadesk-serverd.exe', 'prismadesk-wake-buddy.exe')) {
+              $p = Join-Path $targetDir $exeName
+              & $p --help | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "$exeName --help failed with exit code $LASTEXITCODE" }
+          }
+
+          $readme = Join-Path $root 'README.md'
+          $license = Join-Path $root 'LICENSE'
+          $packages = @(
+              @{ Stem = "PrismaDesk-$tag-windows-x86_64"; Items = @(
+                  @('prismadesk-desktop.exe', (Join-Path $targetDir 'prismadesk-desktop.exe')),
+                  @('README.md', $readme),
+                  @('LICENSE', $license)
+              ) },
+              @{ Stem = "PrismaDesk-$tag-host-windows-x86_64"; Items = @(
+                  @('prismadesk-host.exe', (Join-Path $targetDir 'prismadesk-host.exe')),
+                  @('install-windows-host.ps1', (Join-Path $root 'scripts\install-windows-host.ps1')),
+                  @('README.md', $readme),
+                  @('LICENSE', $license)
+              ) },
+              @{ Stem = "PrismaDesk-$tag-serverd-windows-x86_64"; Items = @(
+                  @('prismadesk-serverd.exe', (Join-Path $targetDir 'prismadesk-serverd.exe')),
+                  @('serverd.example.env', (Join-Path $root 'deploy\serverd.example.env')),
+                  @('README.md', $readme),
+                  @('LICENSE', $license)
+              ) },
+              @{ Stem = "PrismaDesk-$tag-wake-buddy-windows-x86_64"; Items = @(
+                  @('prismadesk-wake-buddy.exe', (Join-Path $targetDir 'prismadesk-wake-buddy.exe')),
+                  @('wake-buddy.example.env', (Join-Path $root 'deploy\wake-buddy.example.env')),
+                  @('README.md', $readme),
+                  @('LICENSE', $license)
+              ) }
+          )
+          $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+          $verifyRoot = Join-Path $env:TEMP ("prisma-zip-verify-" + [Guid]::NewGuid().ToString('N'))
+          New-Item -ItemType Directory -Force -Path $verifyRoot | Out-Null
+          try {
+              foreach ($pkg in $packages) {
+                  $zipPath = Join-Path $outDir ($pkg.Stem + '.zip')
+                  # Explicit forward-slash entry names so zip archives also extract cleanly on Unix.
+                  $fs = [System.IO.File]::Open($zipPath, [System.IO.FileMode]::Create)
+                  try {
+                      $archive = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create)
+                      try {
+                          foreach ($item in $pkg.Items) {
+                              if (-not (Test-Path -LiteralPath $item[1] -PathType Leaf)) { throw "Missing input file: $($item[1])" }
+                              $entryName = "$($pkg.Stem)/$($item[0])"
+                              [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $item[1], $entryName, [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
+                          }
+                      } finally { $archive.Dispose() }
+                  } finally { $fs.Dispose() }
+
+                  $verifyDir = Join-Path $verifyRoot $pkg.Stem
+                  Expand-Archive -LiteralPath $zipPath -DestinationPath $verifyDir -Force
+                  foreach ($item in $pkg.Items) {
+                      $extracted = Join-Path (Join-Path $verifyDir $pkg.Stem) $item[0]
+                      if (-not (Test-Path -LiteralPath $extracted -PathType Leaf)) { throw "Zip entry missing after extraction: $($item[0])" }
+                      if ((Get-Item -LiteralPath $extracted).Length -le 0) { throw "Zero-byte entry in zip: $($item[0])" }
+                  }
+
+                  $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+                  $zipName = Split-Path $zipPath -Leaf
+                  [System.IO.File]::WriteAllText("$zipPath.sha256", "$hash  $zipName`n", $utf8NoBom)
+              }
+          } finally {
+              Remove-Item -Recurse -Force $verifyRoot -ErrorAction SilentlyContinue
+          }
+          Get-ChildItem $outDir | Format-Table Name, Length
+
+      - name: Upload packages to draft Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "${GITHUB_REF_NAME}" out/*.zip out/*.zip.sha256 --clobber
+
+      - name: Upload dry-run Actions artifacts
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: windows-x86_64-packages
+          path: |
+            out/*.zip
+          if-no-files-found: error
+
+  release-linux:
+    name: Build & package Linux x86_64 static musl
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    needs: preflight
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install musl toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Offline safe tests (proto, net, serverd, wake-buddy, docs)
+        run: |
+          cargo test --locked -p prismadesk-proto -p prismadesk-net --lib
+          cargo test --locked -p prismadesk-net --test fec_packetize_compat
+          cargo test --locked -p prismadesk-serverd --lib --bin prismadesk-serverd --test signaling_flow --test relay_forward --test stun_probe --test wake_flow --test docs_consistency
+          cargo test --locked -p prismadesk-wake-buddy
+
+      - name: Build static musl release binaries
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl -p prismadesk-serverd -p prismadesk-wake-buddy
+
+      - name: Package tarballs, verify static linking and extraction round-trip
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="dryrun"; fi
+          REL_DIR="target/x86_64-unknown-linux-musl/release"
+          for b in prismadesk-serverd prismadesk-wake-buddy; do
+            chmod 0755 "${REL_DIR}/${b}"
+            file "${REL_DIR}/${b}"
+            file "${REL_DIR}/${b}" | grep -Eq 'statically linked|static-pie linked' || {
+              echo "::error::${b} is not statically linked"
+              exit 1
+            }
+            "${REL_DIR}/${b}" --help >/dev/null
+          done
+
+          mkdir -p out stage-linux
+          S_STEM="PrismaDesk-${TAG}-serverd-linux-x86_64-musl"
+          W_STEM="PrismaDesk-${TAG}-wake-buddy-linux-x86_64-musl"
+
+          S_DIR="stage-linux/${S_STEM}"
+          mkdir -p "${S_DIR}"
+          cp "${REL_DIR}/prismadesk-serverd" "${S_DIR}/"
+          cp deploy/serverd.example.env "${S_DIR}/serverd.example.env"
+          cp README.md LICENSE "${S_DIR}/"
+          chmod 0755 "${S_DIR}/prismadesk-serverd"
+          chmod 0644 "${S_DIR}/serverd.example.env" "${S_DIR}/README.md" "${S_DIR}/LICENSE"
+          tar -czf "out/${S_STEM}.tar.gz" -C stage-linux "${S_STEM}"
+
+          W_DIR="stage-linux/${W_STEM}"
+          mkdir -p "${W_DIR}"
+          cp "${REL_DIR}/prismadesk-wake-buddy" "${W_DIR}/"
+          cp deploy/wake-buddy.example.env "${W_DIR}/wake-buddy.example.env"
+          cp deploy/systemd/prismadesk-wake-buddy.service "${W_DIR}/prismadesk-wake-buddy.service"
+          cp deploy/openwrt/prismadesk-wake-buddy.init "${W_DIR}/prismadesk-wake-buddy.init"
+          cp README.md LICENSE "${W_DIR}/"
+          chmod 0755 "${W_DIR}/prismadesk-wake-buddy" "${W_DIR}/prismadesk-wake-buddy.init"
+          chmod 0644 "${W_DIR}/wake-buddy.example.env" "${W_DIR}/prismadesk-wake-buddy.service" "${W_DIR}/README.md" "${W_DIR}/LICENSE"
+          tar -czf "out/${W_STEM}.tar.gz" -C stage-linux "${W_STEM}"
+
+          # Round-trip extract, confirm executable bits survived and binaries actually run.
+          VERIFY="$(mktemp -d)"
+          tar -xzf "out/${S_STEM}.tar.gz" -C "${VERIFY}"
+          tar -xzf "out/${W_STEM}.tar.gz" -C "${VERIFY}"
+          test -x "${VERIFY}/${S_STEM}/prismadesk-serverd"
+          test -x "${VERIFY}/${W_STEM}/prismadesk-wake-buddy"
+          "${VERIFY}/${S_STEM}/prismadesk-serverd" --version
+          "${VERIFY}/${W_STEM}/prismadesk-wake-buddy" --version
+          rm -rf "${VERIFY}"
+
+          (cd out && sha256sum "${S_STEM}.tar.gz" > "${S_STEM}.tar.gz.sha256" && sha256sum -c "${S_STEM}.tar.gz.sha256")
+          (cd out && sha256sum "${W_STEM}.tar.gz" > "${W_STEM}.tar.gz.sha256" && sha256sum -c "${W_STEM}.tar.gz.sha256")
+          ls -lh out
+
+      - name: Upload packages to draft Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "${GITHUB_REF_NAME}" out/*.tar.gz out/*.tar.gz.sha256 --clobber
+
+      - name: Upload dry-run Actions artifacts
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: linux-x86_64-musl-packages
+          path: |
+            out/*.tar.gz
+          if-no-files-found: error
+
+  release-macos:
+    name: Build & package macOS Apple Silicon app
+    runs-on: macos-15
+    timeout-minutes: 120
+    needs: preflight
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check macOS desktop client compiles
+        run: cargo check --locked -p prismadesk-desktop --bin prismadesk-desktop
+
+      - name: Build, bundle and ad-hoc sign PrismaDesk.app
+        run: ./scripts/build-desktop-client-macos.sh
+
+      - name: Package PrismaDesk.app zip and verify signature, arch and round-trip
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="dryrun"; fi
+          REL_DIR="target/aarch64-apple-darwin/release"
+          APP="${REL_DIR}/PrismaDesk.app"
+          codesign --verify --deep --strict "${APP}"
+          lipo -info "${APP}/Contents/MacOS/prismadesk-desktop" | grep -q "arm64"
+          MINOS="$(vtool -show-build "${APP}/Contents/MacOS/prismadesk-desktop" | awk '/minos/{print $2; exit}')"
+          echo "Linked minimum macOS version: ${MINOS}"
+          if [ "${MINOS}" != "13.0" ] && [ "${MINOS}" != "13" ]; then
+            echo "::error::Expected minimum macOS 13.0, got '${MINOS}'"
+            exit 1
+          fi
+
+          mkdir -p out
+          STEM="PrismaDesk-${TAG}-macos-aarch64"
+          (cd "${REL_DIR}" && ditto -c -k --sequesterRsrc --keepParent PrismaDesk.app "${GITHUB_WORKSPACE}/out/${STEM}.zip")
+
+          VERIFY="$(mktemp -d)"
+          ditto -x -k "out/${STEM}.zip" "${VERIFY}"
+          test -x "${VERIFY}/PrismaDesk.app/Contents/MacOS/prismadesk-desktop"
+          test -f "${VERIFY}/PrismaDesk.app/Contents/Resources/LICENSE"
+          test -f "${VERIFY}/PrismaDesk.app/Contents/Resources/README.md"
+          codesign --verify --deep --strict "${VERIFY}/PrismaDesk.app"
+          rm -rf "${VERIFY}"
+
+          (cd out && shasum -a 256 "${STEM}.zip" > "${STEM}.zip.sha256" && shasum -a 256 -c "${STEM}.zip.sha256")
+          ls -lh out
+
+      - name: Upload package to draft Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "${GITHUB_REF_NAME}" out/*.zip out/*.zip.sha256 --clobber
+
+      - name: Upload dry-run Actions artifact
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-aarch64-package
+          path: |
+            out/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Verify all assets and publish Release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    needs:
+      - release-windows
+      - release-linux
+      - release-macos
+    if: startsWith(github.ref, 'refs/tags/')
+    steps:
+      - name: Download draft assets and verify every SHA-256
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dl
+          gh release download "${TAG}" --dir dl
+
+          ARCHIVES=(
+            "PrismaDesk-${TAG}-windows-x86_64.zip"
+            "PrismaDesk-${TAG}-host-windows-x86_64.zip"
+            "PrismaDesk-${TAG}-serverd-windows-x86_64.zip"
+            "PrismaDesk-${TAG}-serverd-linux-x86_64-musl.tar.gz"
+            "PrismaDesk-${TAG}-wake-buddy-windows-x86_64.zip"
+            "PrismaDesk-${TAG}-wake-buddy-linux-x86_64-musl.tar.gz"
+            "PrismaDesk-${TAG}-macos-aarch64.zip"
+          )
+
+          : > dl/SHA256SUMS.txt
+          for a in "${ARCHIVES[@]}"; do
+            test -s "dl/${a}" || { echo "::error::Missing asset ${a}"; exit 1; }
+            test -s "dl/${a}.sha256" || { echo "::error::Missing checksum asset ${a}.sha256"; exit 1; }
+            expected="$(awk '{print tolower($1)}' "dl/${a}.sha256")"
+            actual="$(sha256sum "dl/${a}" | awk '{print $1}')"
+            if [ "${expected}" != "${actual}" ]; then
+              echo "::error::Checksum mismatch for ${a}: expected ${expected}, got ${actual}"
+              exit 1
+            fi
+            echo "${actual}  ${a}" >> dl/SHA256SUMS.txt
+          done
+          (cd dl && sha256sum -c SHA256SUMS.txt)
+          gh release upload "${TAG}" dl/SHA256SUMS.txt --clobber
+
+      - name: Publish release and read back published state
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          gh release edit "${TAG}" --draft=false --latest
+          IS_DRAFT="$(gh release view "${TAG}" --json isDraft --jq '.isDraft')"
+          test "${IS_DRAFT}" = "false"
+          ASSET_COUNT="$(gh release view "${TAG}" --json assets --jq '.assets | length')"
+          NONEMPTY="$(gh release view "${TAG}" --json assets --jq '[.assets[] | select(.size > 0)] | length')"
+          echo "Published ${TAG}: assets=${ASSET_COUNT}, non_empty=${NONEMPTY}"
+          test "${ASSET_COUNT}" -ge 15
+          test "${ASSET_COUNT}" = "${NONEMPTY}"
+          gh release view "${TAG}" --json url,tagName,isDraft,assets --jq '{url, tagName, isDraft, assets: [.assets[] | {name, size}]}'

@@ -1,19 +1,31 @@
 [Unit]
 Description=PrismaDesk Wake-Buddy (LAN Wake-on-LAN + Smart-Plug orchestrator)
-Documentation=https://example.invalid/prismadesk
+Documentation=https://github.com/samecos/PrismaDesk
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
+# 动态分配运行用户（不要同时设置 User=）；StateDirectory 自动创建
+# /var/lib/prismadesk-wake-buddy 并授权给该动态用户，在 ProtectSystem=strict 下仍可写。
+DynamicUser=yes
+StateDirectory=prismadesk-wake-buddy
+# 持久化 X25519 身份密钥目录（位于 StateDirectory 内，重启后可复用，避免 serverd 身份 pin 锁定）。
+Environment=PRISMADESK_IDENTITY_DIR=/var/lib/prismadesk-wake-buddy/identity
 # 按实际部署路径修改（OpenWrt 上通常是 /usr/bin/prismadesk-wake-buddy）
 # daemon 子命令的地址、设备号等参数由环境变量提供（PRISMA_SERVER、PRISMA_BUDDY_ID 等，
 # 见 crates/wake-buddy/src/main.rs），默认连 127.0.0.1:21116。
 ExecStart=/usr/local/bin/prismadesk-wake-buddy daemon
-# `-` 前缀：环境文件不存在时照常启动。
+# `-` 前缀：环境文件不存在时照常启动。systemd 先处理 Environment= 再处理 EnvironmentFile=，
+# 因此环境文件里的同名变量会覆盖上面的默认值。
+# 注意：若在环境文件里把 PRISMADESK_IDENTITY_DIR 覆盖到 StateDirectory 之外的路径，还必须通过
+# 单元 drop-in 增加 ReadWritePaths=<该目录>，否则 ProtectSystem=strict 下该目录不可写。
 EnvironmentFile=-/etc/prismadesk/wake-buddy.env
 Restart=always
 RestartSec=5
+# 仅当把 PRISMA_WOL_SOURCE_PORT 设置为 9 等特权端口（<1024）时才需要绑定特权源端口的能力；
+# 默认源端口为系统分配的临时端口（非特权），无需开启此行。
+# AmbientCapabilities=CAP_NET_BIND_SERVICE
 # 内存占用 < 5MB，无需额外限制；保留最小化的安全加固
 NoNewPrivileges=true
 PrivateTmp=true

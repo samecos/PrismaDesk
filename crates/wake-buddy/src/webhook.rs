@@ -23,6 +23,9 @@ use prismadesk_proto::WebhookProvider;
 /// Default per-request timeout used by [`execute_smart_plug_webhook`].
 pub const DEFAULT_HTTP_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Maximum accepted HTTP response size (headers + body) in bytes.
+pub const MAX_HTTP_RESPONSE_BYTES: usize = 64 * 1024;
+
 /// Errors returned while parsing URLs, sending webhook requests or checking responses.
 #[derive(Debug, thiserror::Error)]
 pub enum WebhookError {
@@ -44,11 +47,26 @@ pub enum WebhookError {
     #[error("malformed HTTP response: {0}")]
     MalformedResponse(String),
     /// The server answered with a non-2xx status.
-    #[error("remote returned HTTP {status}: {body}")]
-    Status { status: u16, body: String },
+    ///
+    /// `body` is retained for local inspection only and deliberately omitted from `Display`:
+    /// `execute_webhook_command` formats this error into `WakeProgressReport.detail`, which
+    /// serverd forwards to remote requesters. Omitting the body prevents that path from acting
+    /// as an SSRF response-body read oracle.
+    #[error("remote returned HTTP {status} (body omitted)")]
+    Status {
+        status: u16,
+        /// Remote response body, kept for local inspection and never echoed in `Display`.
+        body: String,
+    },
     /// JSON serialization or deserialization failed.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
+    /// A header value or URL contains ASCII control characters (CR/LF injection guard).
+    #[error("invalid request metadata: ASCII control characters are not allowed")]
+    InvalidControlCharacters,
+    /// The HTTP response exceeded the maximum allowed header+body size.
+    #[error("HTTP response exceeded maximum size limit of {0} bytes")]
+    ResponseTooLarge(usize),
 }
 
 /// A parsed `http://host[:port]/path` URL.
@@ -100,10 +118,20 @@ impl ParsedUrl {
 ///
 /// # Errors
 ///
-/// Returns [`WebhookError::UnsupportedScheme`] for any other scheme and
-/// [`WebhookError::InvalidUrl`] when the authority, port or brackets are malformed.
+/// Returns [`WebhookError::UnsupportedScheme`] for any other scheme,
+/// [`WebhookError::InvalidControlCharacters`] if any ASCII control character is present,
+/// and [`WebhookError::InvalidUrl`] when embedded whitespace exists or the authority, port
+/// or brackets are malformed.
 pub fn parse_http_url(url: &str) -> Result<ParsedUrl, WebhookError> {
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(WebhookError::InvalidControlCharacters);
+    }
     let trimmed = url.trim();
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err(WebhookError::InvalidUrl(
+            "URL must not contain embedded whitespace".to_string(),
+        ));
+    }
     let (scheme, rest) = match trimmed.split_once("://") {
         Some((scheme, rest)) => (scheme.to_ascii_lowercase(), rest),
         None => return Err(WebhookError::InvalidUrl(url.to_string())),
@@ -207,15 +235,23 @@ pub struct WebhookCall {
 ///
 /// # Errors
 ///
-/// Returns a URL error, an I/O error from the socket, [`WebhookError::Timeout`] when any
-/// individual connect/write/read step exceeds `timeout`, or
-/// [`WebhookError::MalformedResponse`] when the response cannot be parsed.
+/// Returns [`WebhookError::InvalidControlCharacters`] when `url` or `bearer_token` contains
+/// ASCII control characters (checked before any connection is opened), a URL error, an I/O
+/// error from the socket, [`WebhookError::Timeout`] when any individual connect/write/read
+/// step exceeds `timeout`, [`WebhookError::ResponseTooLarge`] when the response exceeds
+/// [`MAX_HTTP_RESPONSE_BYTES`], or [`WebhookError::MalformedResponse`] when the response
+/// cannot be parsed.
 pub async fn http_post_json(
     url: &str,
     bearer_token: Option<&str>,
     json_body: &str,
     timeout: Duration,
 ) -> Result<HttpResponse, WebhookError> {
+    if let Some(token) = bearer_token {
+        if token.bytes().any(|b| b < 0x20 || b == 0x7f) {
+            return Err(WebhookError::InvalidControlCharacters);
+        }
+    }
     let parsed = parse_http_url(url)?;
 
     // Assemble the whole request in memory; `Content-Length` counts the UTF-8 body bytes.
@@ -268,6 +304,9 @@ async fn read_http_response(
         if read == 0 {
             break;
         }
+        if raw.len() + read > MAX_HTTP_RESPONSE_BYTES {
+            return Err(WebhookError::ResponseTooLarge(MAX_HTTP_RESPONSE_BYTES));
+        }
         raw.extend_from_slice(&chunk[..read]);
 
         // Once the headers are complete, stop as soon as `Content-Length` bytes of body have
@@ -279,6 +318,9 @@ async fn read_http_response(
                 .find_map(|line| line.strip_prefix("content-length:"))
                 .and_then(|v| v.trim().parse::<usize>().ok())
             {
+                if len > MAX_HTTP_RESPONSE_BYTES {
+                    return Err(WebhookError::ResponseTooLarge(MAX_HTTP_RESPONSE_BYTES));
+                }
                 if raw.len() >= header_end + 4 + len {
                     break;
                 }
@@ -319,7 +361,7 @@ fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, WebhookError> {
     let status: u16 = parts
         .next()
         .and_then(|s| s.parse().ok())
-        .ok_or_else(|| WebhookError::MalformedResponse(status_line.to_string()))?;
+        .ok_or_else(|| WebhookError::MalformedResponse("invalid HTTP status code".into()))?;
     let reason = parts.next().unwrap_or("").to_string();
 
     Ok(HttpResponse {
@@ -604,5 +646,160 @@ mod tests {
         assert_eq!(resp.status, 200);
         assert_eq!(resp.reason, "OK");
         assert_eq!(resp.body, "{}");
+    }
+
+    #[test]
+    fn url_parser_rejects_control_characters_and_embedded_whitespace() {
+        assert!(matches!(
+            parse_http_url("http://127.0.0.1:8080/a\r\nX-Injected: 1"),
+            Err(WebhookError::InvalidControlCharacters)
+        ));
+        assert!(matches!(
+            parse_http_url("http://evil\r\nhost/"),
+            Err(WebhookError::InvalidControlCharacters)
+        ));
+        assert!(matches!(
+            parse_http_url("http://127.0.0.1:8080/\x7fpath"),
+            Err(WebhookError::InvalidControlCharacters)
+        ));
+        assert!(matches!(
+            parse_http_url("http://evil host/"),
+            Err(WebhookError::InvalidUrl(_))
+        ));
+        assert!(matches!(
+            parse_http_url("http://127.0.0.1:8080/a b"),
+            Err(WebhookError::InvalidUrl(_))
+        ));
+        // Leading/trailing ordinary spaces are still trimmed as before.
+        let u = parse_http_url("  http://192.168.1.10:8080/api  ").expect("outer spaces trimmed");
+        assert_eq!(u.path, "/api");
+    }
+
+    #[tokio::test]
+    async fn bearer_token_rejects_control_characters_before_connecting() {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            http_post_json(
+                "http://127.0.0.1:1/",
+                Some("token\r\nX-Evil: 1"),
+                "{}",
+                Duration::from_millis(50),
+            ),
+        )
+        .await
+        .expect("token validation must return without network I/O");
+        assert!(
+            matches!(result, Err(WebhookError::InvalidControlCharacters)),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[test]
+    fn malformed_status_code_error_does_not_echo_untrusted_line() {
+        let err = parse_http_response(b"HTTP/1.1 SECRET_STATUS\r\n\r\n")
+            .expect_err("non-numeric status must be rejected");
+        assert!(matches!(err, WebhookError::MalformedResponse(_)));
+        let rendered = err.to_string();
+        assert!(
+            !rendered.contains("SECRET_STATUS"),
+            "leaked status line: {rendered}"
+        );
+    }
+
+    #[test]
+    fn status_error_display_omits_response_body() {
+        let rendered = WebhookError::Status {
+            status: 401,
+            body: "CONFIDENTIAL_INTERNAL_BODY".to_string(),
+        }
+        .to_string();
+        assert_eq!(rendered, "remote returned HTTP 401 (body omitted)");
+        assert!(!rendered.contains("CONFIDENTIAL_INTERNAL_BODY"));
+    }
+
+    #[tokio::test]
+    async fn http_response_body_stream_cannot_exceed_size_cap() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf).await;
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n")
+                .await
+                .expect("write headers");
+            let block = vec![b'x'; 8192];
+            for _ in 0..12 {
+                if stream.write_all(&block).await.is_err() {
+                    break;
+                }
+            }
+            let _ = stream.flush().await;
+            // Keep the socket open so the client must abort on the byte cap, not EOF.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            http_post_json(
+                &format!("http://{addr}/overflow"),
+                None,
+                "{}",
+                Duration::from_secs(2),
+            ),
+        )
+        .await
+        .expect("oversized stream must fail before the outer deadline");
+        assert!(
+            matches!(result, Err(WebhookError::ResponseTooLarge(n)) if n == MAX_HTTP_RESPONSE_BYTES),
+            "unexpected result: {result:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn http_response_content_length_over_cap_is_rejected_immediately() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let addr = listener.local_addr().expect("local addr");
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept");
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf).await;
+            let advertised = MAX_HTTP_RESPONSE_BYTES + 1;
+            stream
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {advertised}\r\nConnection: close\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await
+                .expect("write headers");
+            let _ = stream.flush().await;
+            // Never send the advertised body and never close within the test window.
+            tokio::time::sleep(Duration::from_millis(800)).await;
+        });
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            http_post_json(
+                &format!("http://{addr}/too-long"),
+                None,
+                "{}",
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("Content-Length over cap must be rejected before per-read timeout");
+        assert!(
+            matches!(result, Err(WebhookError::ResponseTooLarge(n)) if n == MAX_HTTP_RESPONSE_BYTES),
+            "unexpected result: {result:?}"
+        );
+        server.abort();
     }
 }

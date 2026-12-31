@@ -999,16 +999,31 @@ fn preserve_corrupt_config_into(
 /// (`password`, `identity_secret`, `server.cluster_key`) are encrypted with machine-scoped DPAPI
 /// and written as `dpapi:v1:<hex>` tokens; the in-memory `cfg` is not modified. Non-sensitive
 /// fields stay plaintext, empty secrets stay empty, and non-Windows targets keep plaintext JSON.
+/// On Unix targets (including macOS) the parent directory is restricted to `0700` and the config
+/// file to `0600` so other local users cannot read plaintext secrets.
 /// Returns `Err` with a message naming the failing path on I/O errors, the failing field and
 /// DPAPI error on encryption failures (never the secret value), or the serializer error text on
 /// serialization failures.
 pub fn save(cfg: &AppConfig, path: &std::path::Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))
+                .map_err(|e| format!("chmod 0700 {}: {e}", parent.display()))?;
+        }
     }
     let disk = config_for_disk(cfg)?;
     let json = serde_json::to_string_pretty(&disk).map_err(|e| e.to_string())?;
-    std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))
+    std::fs::write(path, json).map_err(|e| format!("write {}: {e}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| format!("chmod 0600 {}: {e}", path.display()))?;
+    }
+    Ok(())
 }
 
 /// Prefix marking a Windows DPAPI-protected secret value in `client.json`.

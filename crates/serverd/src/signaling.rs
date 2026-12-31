@@ -83,6 +83,9 @@ const PUSH_TIMEOUT: Duration = Duration::from_secs(5);
 /// [`PeerRegistry::prune_stale`].
 pub const PENDING_WAKE_TTL: Duration = Duration::from_secs(120);
 
+/// Hard cap on active pending cold-boot wake entries kept in memory.
+const MAX_PENDING_WAKES: usize = 4096;
+
 /// Default idle/read timeout applied to every signaling connection frame read.
 ///
 /// Clients send `Heartbeat` every 15–20 s, so 90 s tolerates several missed beats while
@@ -878,10 +881,14 @@ impl PeerRegistry {
     ///
     /// Before inserting, prunes entries older than [`PENDING_WAKE_TTL`] (only when the map is
     /// non-empty) so abandoned requests do not accumulate. An existing entry with the same
-    /// `request_id` is replaced.
+    /// `request_id` is replaced. New entries beyond `MAX_PENDING_WAKES` active entries are dropped.
     pub fn add_pending_wake(&self, wake: PendingWake) {
         if !self.pending_wakes.is_empty() {
             let _ = self.prune_expired_wakes(PENDING_WAKE_TTL);
+        }
+        if self.pending_wakes.len() >= MAX_PENDING_WAKES {
+            warn!("pending wake table at capacity; dropping new wake tracking entry");
+            return;
         }
         self.pending_wakes.insert(wake.request_id, wake);
     }
@@ -1308,6 +1315,21 @@ fn configure_signaling_keepalive(stream: &TcpStream) -> std::io::Result<()> {
     SockRef::from(stream).set_tcp_keepalive(&keepalive)
 }
 
+/// Returns `true` when a `WakeHostRequest` may be executed for `source_ip`.
+///
+/// Loopback peers (local operator tools and loopback-only tests) are always allowed. Any
+/// non-loopback source must arrive over AEAD-encrypted signaling on a cluster with a non-blank
+/// `PRISMA_CLUSTER_KEY`, so an anonymous internet peer on an open cluster cannot trigger wake
+/// dispatches, LAN webhook calls or WAN-direct WoL packets from `serverd`.
+fn wake_request_authorized(
+    was_encrypted: bool,
+    cluster_key: Option<&str>,
+    source_ip: IpAddr,
+) -> bool {
+    let keyed_encrypted = was_encrypted && cluster_key.is_some_and(|k| !k.trim().is_empty());
+    keyed_encrypted || source_ip.is_loopback()
+}
+
 /// Handles one client-originated signaling message and updates connection/registry state.
 ///
 /// Registration binds the connection to a single `device_id`; subsequent messages must refer to
@@ -1619,6 +1641,24 @@ async fn handle_message(
                     "requester_id {requester_id} does not match registered {registered}"
                 )));
             }
+            if !wake_request_authorized(was_encrypted, registry.cluster_key(), state.peer_addr.ip())
+            {
+                return Err(SignalingError::Protocol(
+                    "WakeHostRequest over non-loopback connections requires encrypted signaling with PRISMA_CLUSTER_KEY configured on serverd".into(),
+                ));
+            }
+            if methods.is_empty() || methods.len() > 64 {
+                return Err(SignalingError::Protocol(
+                    "WakeHostRequest methods must contain 1..=64 entries".into(),
+                ));
+            }
+            if !state.peer_addr.ip().is_loopback()
+                && registry.pending_wake_count() >= MAX_PENDING_WAKES
+            {
+                return Err(SignalingError::Protocol(
+                    "too many pending wake requests; retry after existing wakes complete".into(),
+                ));
+            }
 
             // Odd request id so it is never zero; recorded before dispatch so progress reports
             // produced during this handler can already be routed back.
@@ -1707,7 +1747,7 @@ async fn handle_message(
                         target_mac,
                     } => {
                         // WAN-direct WoL: the server itself resolves the DDNS host and sends a
-                        // single Magic Packet to the first resolved address.
+                        // Magic Packet to up to the first 4 validated resolved addresses.
                         let mac = format_mac_address(&target_mac);
                         match resolve_and_blast_wol(&ddns_host, port, &target_mac).await {
                             Ok(addr) => {
@@ -2013,8 +2053,8 @@ fn is_public_ipv6(ip: Ipv6Addr) -> bool {
 /// multicast, special-purpose, IPv4-translatable, etc.) the entire request is rejected before
 /// any UDP packet is sent, preventing the wake path from being abused as a UDP SSRF primitive
 /// and refusing hosts that mix public and private DNS records. When all addresses are public
-/// the Magic Packet is sent to each validated resolved `SocketAddr` in resolution order (no
-/// second DNS lookup), and the first validated address is returned.
+/// the Magic Packet is sent to up to the first 4 validated resolved `SocketAddr`s in resolution
+/// order (no second DNS lookup), and the first validated address is returned.
 ///
 /// # Errors
 ///
@@ -2037,7 +2077,7 @@ pub async fn resolve_and_blast_wol(
     };
     let targets = validate_public_wol_targets(&format!("{ddns_host}:{port}"), resolved)?;
     let first = targets[0];
-    for addr in &targets {
+    for addr in targets.iter().take(4) {
         send_wol_magic_packet(target_mac, *addr).await?;
     }
     Ok(first)
@@ -2583,5 +2623,70 @@ mod tests {
             registry.try_register(imposter).unwrap_err(),
             "device_id already registered by another identity key"
         );
+    }
+
+    #[test]
+    fn wake_request_authorized_enforces_keyed_encryption_off_loopback() {
+        let loopback_v4: IpAddr = "127.0.0.1".parse().expect("loopback v4");
+        let loopback_v6: IpAddr = "::1".parse().expect("loopback v6");
+        let public_ip: IpAddr = "203.0.113.5".parse().expect("public test ip");
+
+        assert!(wake_request_authorized(false, None, loopback_v4));
+        assert!(wake_request_authorized(false, Some(""), loopback_v6));
+        assert!(wake_request_authorized(true, Some("s3cret"), loopback_v4));
+        assert!(!wake_request_authorized(false, None, public_ip));
+        assert!(!wake_request_authorized(false, Some("s3cret"), public_ip));
+        assert!(wake_request_authorized(true, Some("s3cret"), public_ip));
+        assert!(!wake_request_authorized(true, Some(""), public_ip));
+        assert!(!wake_request_authorized(true, Some("   "), public_ip));
+        assert!(!wake_request_authorized(true, None, public_ip));
+    }
+
+    #[test]
+    fn pending_wake_table_enforces_capacity_bound() {
+        let registry = PeerRegistry::new(None);
+        for i in 0..MAX_PENDING_WAKES as u64 {
+            registry.pending_wakes.insert(
+                i,
+                PendingWake {
+                    request_id: i,
+                    requester_id: "requester".into(),
+                    target_device_id: "target".into(),
+                    created_at: Instant::now(),
+                },
+            );
+        }
+        assert_eq!(registry.pending_wake_count(), MAX_PENDING_WAKES);
+
+        // Taking an entry first (as non-terminal progress reports do) can still re-insert it.
+        let taken = registry.take_pending_wake(0).expect("existing wake");
+        registry.add_pending_wake(taken);
+        assert_eq!(registry.pending_wake_count(), MAX_PENDING_WAKES);
+
+        // A brand-new entry at full capacity is dropped rather than growing the table.
+        let overflow = MAX_PENDING_WAKES as u64 + 1;
+        registry.add_pending_wake(PendingWake {
+            request_id: overflow,
+            requester_id: "requester".into(),
+            target_device_id: "target".into(),
+            created_at: Instant::now(),
+        });
+        assert_eq!(registry.pending_wake_count(), MAX_PENDING_WAKES);
+        assert!(registry.take_pending_wake(overflow).is_none());
+
+        // Expired entries are pruned before applying the cap, freeing room for fresh wakes.
+        for mut entry in registry.pending_wakes.iter_mut() {
+            if *entry.key() % 2 == 0 {
+                entry.created_at = Instant::now() - Duration::from_secs(300);
+            }
+        }
+        registry.add_pending_wake(PendingWake {
+            request_id: overflow,
+            requester_id: "requester".into(),
+            target_device_id: "target".into(),
+            created_at: Instant::now(),
+        });
+        assert!(registry.pending_wake_count() < MAX_PENDING_WAKES);
+        assert!(registry.take_pending_wake(overflow).is_some());
     }
 }
