@@ -48,6 +48,11 @@ impl PointerTracker {
     pub fn last_position(&self) -> Option<Pos2> {
         self.last_pos
     }
+
+    /// Updates the tracked pointer position directly (used during cross-viewport drags).
+    pub(crate) fn set_last_position(&mut self, pos: Option<Pos2>) {
+        self.last_pos = pos;
+    }
 }
 
 /// One active touch or stylus contact emitted to the remote host.
@@ -596,7 +601,7 @@ pub fn paste_chord_events() -> [InputEvent; 4] {
 /// Maps an `egui` pointer button to the protocol mouse button.
 ///
 /// `Extra1` maps to Back and `Extra2` to Forward.
-fn mouse_button(button: PointerButton) -> MouseButton {
+pub(crate) fn mouse_button(button: PointerButton) -> MouseButton {
     match button {
         PointerButton::Primary => MouseButton::Left,
         PointerButton::Secondary => MouseButton::Right,

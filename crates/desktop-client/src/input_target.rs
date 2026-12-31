@@ -85,6 +85,21 @@ pub enum ReleaseTargets {
     All,
 }
 
+/// Returns `true` when focus moved within the same session while at least one mouse button is
+/// held down, so cross-screen drags between the main window and satellite windows are not
+/// aborted by a synthetic mouse-up.
+pub fn should_preserve_intra_session_drag(
+    old_route: InputRoute,
+    new_route: InputRoute,
+    held_button_count: usize,
+) -> bool {
+    held_button_count > 0
+        && matches!(
+            (old_route, new_route),
+            (InputRoute::Single(old_id), InputRoute::Single(new_id)) if old_id == new_id
+        )
+}
+
 /// Returns the sessions to release after a selection or focus transition.
 ///
 /// The old target always receives a release batch when focus moves away, even if the new window
@@ -1032,5 +1047,36 @@ mod tests {
             state.resolve_satellite_input_ready(c, 20, &key_down, true, true),
             InputRoute::Broadcast
         );
+    }
+
+    #[test]
+    fn preserve_intra_session_drag_only_when_button_held_on_same_single_session() {
+        let a = SessionId(1);
+        let b = SessionId(2);
+        assert!(should_preserve_intra_session_drag(
+            InputRoute::Single(a),
+            InputRoute::Single(a),
+            1
+        ));
+        assert!(!should_preserve_intra_session_drag(
+            InputRoute::Single(a),
+            InputRoute::Single(a),
+            0
+        ));
+        assert!(!should_preserve_intra_session_drag(
+            InputRoute::Single(a),
+            InputRoute::Single(b),
+            1
+        ));
+        assert!(!should_preserve_intra_session_drag(
+            InputRoute::Single(a),
+            InputRoute::Paused,
+            1
+        ));
+        assert!(!should_preserve_intra_session_drag(
+            InputRoute::Single(a),
+            InputRoute::Broadcast,
+            1
+        ));
     }
 }

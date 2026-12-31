@@ -1461,9 +1461,11 @@ pub fn run(
                         // timestamp are not proven, so only those stay unknown (0).
                         (chunk.track_id, 0, 0)
                     };
+                let vt_us = started.elapsed().as_micros() as u32;
                 let img = decoded.image;
                 let pf_code = CVPixelBufferGetPixelFormatType(&img);
                 if let Some(conv) = metal.as_mut() {
+                    let csc_started = Instant::now();
                     let conv_res =
                         if let Some(mut recycled) = slot.checkout_image(chunk.width, chunk.height) {
                             conv.convert_single_into_color32_slice(
@@ -1490,8 +1492,21 @@ pub fn run(
                                 )
                             })
                         };
+                    let csc_us = csc_started.elapsed().as_micros() as u32;
                     match conv_res {
                         Ok(color_image) => {
+                            let total_us = started.elapsed().as_micros() as u32;
+                            debug!(
+                                track_id = chunk.track_id,
+                                frame_id = chunk.frame_id,
+                                width = chunk.width,
+                                height = chunk.height,
+                                pf = fourcc_label(pf_code),
+                                vt_us,
+                                csc_us,
+                                total_us,
+                                "VideoToolbox frame timing"
+                            );
                             slot.set_decoder_info(
                                 format!(
                                     "VideoToolbox {} + Metal ({:?}/{:?})",
@@ -1502,7 +1517,7 @@ pub fn run(
                                 pri_dec.hardware,
                                 fourcc_label(pf_code),
                             );
-                            slot.record_decode_us(started.elapsed().as_micros() as u32);
+                            slot.record_decode_us(total_us);
                             slot.publish_color_image_with_meta(
                                 publish_track,
                                 publish_frame,

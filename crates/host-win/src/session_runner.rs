@@ -7133,30 +7133,50 @@ async fn admit_track_configuration(
     Err(last_error.unwrap_or_else(|| "reliable track configuration admission failed".into()))
 }
 
-fn video_burst_pace(
-    total_shards: usize,
-    batch_bytes: usize,
-    total_bitrate_kbps: u32,
-) -> Option<Duration> {
-    if total_bitrate_kbps > 0 && total_bitrate_kbps <= 60_000 {
-        if total_shards <= 8 {
-            return None;
-        }
-        let pacing_bps = (u64::from(total_bitrate_kbps) * 1_850).clamp(16_000_000, 90_000_000);
-        let gap_us = (batch_bytes as u64)
-            .saturating_mul(8)
-            .saturating_mul(1_000_000)
-            / pacing_bps;
-        return Some(Duration::from_micros(gap_us.clamp(200, 4_000)));
+const MIN_PACING_SLEEP_WAN: Duration = Duration::from_micros(1_500);
+const MIN_PACING_SLEEP_LAN: Duration = Duration::from_millis(2);
+const MAX_PACING_SLEEP: Duration = Duration::from_millis(4);
+const LAN_PACING_FLOOR_BPS: u64 = 600_000_000;
+
+/// Byte-debt video burst pacer that avoids sub-millisecond `sleep_until` calls which get inflated
+/// by OS/Tokio 1-2 ms timer wheel granularity into 30-40 ms frame-send stalls.
+#[derive(Debug, Default)]
+struct VideoBurstPacer {
+    pacing_until: Option<Instant>,
+}
+
+impl VideoBurstPacer {
+    fn on_burst_sent(
+        &mut self,
+        now: Instant,
+        total_shards: usize,
+        batch_bytes: usize,
+        total_bitrate_kbps: u32,
+    ) -> Option<Instant> {
+        let (pacing_bps, min_sleep) = if total_bitrate_kbps > 0 && total_bitrate_kbps <= 60_000 {
+            if total_shards <= 8 {
+                return None;
+            }
+            (
+                (u64::from(total_bitrate_kbps) * 1_850).clamp(16_000_000, 90_000_000),
+                MIN_PACING_SLEEP_WAN,
+            )
+        } else {
+            if total_shards <= 16 {
+                return None;
+            }
+            (
+                (u64::from(total_bitrate_kbps).saturating_mul(2_500)).max(LAN_PACING_FLOOR_BPS),
+                MIN_PACING_SLEEP_LAN,
+            )
+        };
+        let burst_ns = (batch_bytes as u128).saturating_mul(8_000_000_000) / u128::from(pacing_bps);
+        let burst_dur = Duration::from_nanos(burst_ns.min(u64::MAX as u128) as u64);
+        let base = self.pacing_until.filter(|&t| t > now).unwrap_or(now);
+        let next_until = (base + burst_dur).min(now + MAX_PACING_SLEEP);
+        self.pacing_until = Some(next_until);
+        (next_until.saturating_duration_since(now) >= min_sleep).then_some(next_until)
     }
-    if total_shards <= 16 {
-        return None;
-    }
-    let bursts = total_shards.div_ceil(8).max(1) as u32;
-    Some(
-        (Duration::from_millis(4) / bursts)
-            .clamp(Duration::from_micros(100), Duration::from_micros(500)),
-    )
 }
 
 fn coalesce_host_input_events(
@@ -7238,6 +7258,7 @@ fn spawn_egress_task(
         let mut next_track_id = 0_u16;
         let mut last_send_error: Option<String> = None;
         let mut next_video_burst_at: Option<Instant> = None;
+        let mut video_pacer = VideoBurstPacer::default();
         // A track becomes eligible only after its actual configuration entered reliable transport.
         let mut ready_tracks = BTreeSet::new();
         loop {
@@ -7473,14 +7494,15 @@ fn spawn_egress_task(
                         }
                         frame.offset = end;
                         done = !valid || frame.offset >= frame.batch.len();
-                        if !done
-                            && let Some(gap) = video_burst_pace(
+                        if !done {
+                            next_video_burst_at = video_pacer.on_burst_sent(
+                                Instant::now(),
                                 frame.batch.len(),
                                 sent_bytes,
                                 media.effective_total_bitrate_kbps(),
-                            )
-                        {
-                            next_video_burst_at = Some(Instant::now() + gap);
+                            );
+                        } else {
+                            next_video_burst_at = None;
                         }
                     }
                     if done {
@@ -24859,8 +24881,37 @@ mod tests {
                 ..base
             }
         ));
-        assert_eq!(video_burst_pace(8, 8 * 1_100, 16_000), None);
-        let gap = video_burst_pace(12, 8 * 1_100, 16_000).expect("large frame paced");
-        assert!(gap >= Duration::from_micros(200) && gap <= Duration::from_millis(4));
+        let t0 = Instant::now();
+        let mut pacer = VideoBurstPacer::default();
+        assert_eq!(pacer.on_burst_sent(t0, 8, 8 * 1_100, 16_000), None);
+        assert_eq!(pacer.on_burst_sent(t0, 10, 8 * 1_282, 0), None);
+        assert_eq!(pacer.on_burst_sent(t0, 10, 8 * 1_282, 120_000), None);
+
+        let mut lan_pacer = VideoBurstPacer::default();
+        let mut sim_now = t0;
+        let mut sleeps = 0u32;
+        for _ in 0..29 {
+            if let Some(wake) = lan_pacer.on_burst_sent(sim_now, 230, 8 * 1_140, 0) {
+                let gap = wake.saturating_duration_since(sim_now);
+                assert!(gap >= MIN_PACING_SLEEP_LAN && gap <= MAX_PACING_SLEEP);
+                sleeps += 1;
+                sim_now = wake;
+            }
+        }
+        assert!(sleeps <= 2, "expected <= 2 LAN coalesced sleeps, got {sleeps}");
+        assert!(sim_now.saturating_duration_since(t0) < Duration::from_millis(6));
+
+        let mut wan_pacer = VideoBurstPacer::default();
+        let mut wan_now = t0;
+        let mut wan_sleeps = 0u32;
+        for _ in 0..12 {
+            if let Some(wake) = wan_pacer.on_burst_sent(wan_now, 96, 8 * 1_100, 15_539) {
+                let gap = wake.saturating_duration_since(wan_now);
+                assert!(gap >= MIN_PACING_SLEEP_WAN && gap <= MAX_PACING_SLEEP);
+                wan_sleeps += 1;
+                wan_now = wake;
+            }
+        }
+        assert!(wan_sleeps >= 1);
     }
 }

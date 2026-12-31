@@ -67,7 +67,7 @@ use crate::hotkey_grab::{GrabbedEvent, OperatorHotkeyAction, SystemChordGrabber}
 use crate::input::{self, HeldInputTracker, PointerTracker};
 use crate::input_target::{
     FocusOwner, InputRoute, InputTargetState, ReleaseTargets, SessionId, is_release_event,
-    release_targets,
+    release_targets, should_preserve_intra_session_drag,
 };
 #[cfg(any(not(windows), test))]
 use crate::satellite_win::plan_satellite_monitors;
@@ -996,6 +996,12 @@ struct Viewer {
     /// Per-display pointer-down state for cross-platform viewport satellite windows so drags
     /// keep forwarding moves and releases even after leaving `image_rect` or crossing the bar.
     satellite_pointer_down: BTreeSet<u32>,
+    /// Last known global inner-rect origin of the main window for cross-viewport drag mapping.
+    main_viewport_inner_origin: Option<egui::Pos2>,
+    /// Last known global inner-rect origins of viewport-backed satellite windows keyed by display.
+    satellite_viewport_origins: BTreeMap<u32, egui::Pos2>,
+    /// Global screen-space image rectangles across the main window and satellite windows.
+    global_surface_rects: BTreeMap<u32, GlobalSurfaceRect>,
     /// Focused-satellite `(display_id, window_generation)` that last satisfied the input
     /// readiness gate. Any change (rebind, decoder reset, gate closing) proactively releases
     /// held inputs so a pressed key or button cannot stick on the host.
@@ -1050,6 +1056,8 @@ impl Viewer {
         self.satellite_pin_bars.clear();
         self.satellite_pin_bar_rects.clear();
         self.satellite_image_rects.clear();
+        self.satellite_viewport_origins.clear();
+        self.global_surface_rects.retain(|_, s| s.is_main_window);
     }
 
     /// Advances decoded-frame upload, compatible-takeover replay and track bindings for one
@@ -3398,6 +3406,13 @@ impl DesktopApp {
             ReleaseTargets::None => {}
             ReleaseTargets::One(id) => {
                 if let Some(viewer) = self.sessions.iter_mut().find(|v| v.session_id == id) {
+                    if should_preserve_intra_session_drag(
+                        old_route,
+                        new_route,
+                        viewer.held_inputs.held_button_count(),
+                    ) {
+                        return;
+                    }
                     release_viewer_input(viewer, true);
                 }
             }
@@ -3917,6 +3932,9 @@ impl DesktopApp {
                         satellite_input_watermarks: BTreeMap::new(),
                         satellite_input_gate: None,
                         satellite_pointer_down: BTreeSet::new(),
+                        main_viewport_inner_origin: None,
+                        satellite_viewport_origins: BTreeMap::new(),
+                        global_surface_rects: BTreeMap::new(),
                         satellite_sync_backoff: SatelliteSyncBackoff::default(),
                         satellite_sink_tracks: BTreeSet::new(),
                         last_cursor_key_sent: None,
@@ -4922,6 +4940,8 @@ impl DesktopApp {
                     viewer
                         .satellite_image_rects
                         .retain(|_, (did, _, _)| *did != display_id);
+                    viewer.satellite_viewport_origins.remove(&display_id);
+                    viewer.global_surface_rects.remove(&display_id);
                     viewer.satellite_closed_displays.insert(display_id);
                     if viewer.satellites.active_display_ids().is_empty()
                         && viewer.root_projected_display.is_none()
@@ -5363,6 +5383,27 @@ impl DesktopApp {
                 viewer
                     .track_rects
                     .insert(tile.track_id, (tile.display_id, tile.image_rect));
+            }
+        }
+        let main_origin = ui.ctx().input(|i| {
+            let vp = i.viewport();
+            vp.inner_rect.or(vp.outer_rect).map(|r| r.min)
+        });
+        viewer.main_viewport_inner_origin = main_origin;
+        viewer.global_surface_rects.retain(|_, s| !s.is_main_window);
+        if let Some(origin) = main_origin {
+            let offset = origin.to_vec2();
+            for &(display_id, rect) in viewer.track_rects.values() {
+                if rect.width() > 0.0 && rect.height() > 0.0 {
+                    viewer.global_surface_rects.insert(
+                        display_id,
+                        GlobalSurfaceRect {
+                            display_id,
+                            global_image_rect: rect.translate(offset),
+                            is_main_window: true,
+                        },
+                    );
+                }
             }
         }
         let cursor = viewer.remote.cursor.snapshot();
@@ -5835,12 +5876,13 @@ impl DesktopApp {
                         );
                         return;
                     }
+                    let any_pointer_down_early = ui.input(|i| i.pointer.any_down());
                     let focused = ui.input(|i| i.viewport().focused.unwrap_or(false));
                     let prev_focused = viewer
                         .satellite_focus_seen
                         .insert(win.display_id, focused);
                     if prev_focused != Some(focused) {
-                        if !focused {
+                        if !focused && !any_pointer_down_early {
                             viewer.satellite_pointer_down.remove(&win.display_id);
                         }
                         viewer.satellites.emit_viewport_focus(
@@ -5891,6 +5933,25 @@ impl DesktopApp {
                             rect.min + egui::vec2(vx / vp_ppp, vy / vp_ppp),
                             egui::vec2(vw / vp_ppp, vh / vp_ppp),
                         );
+                        let sat_origin = ui.input(|i| {
+                            let vp = i.viewport();
+                            vp.inner_rect.or(vp.outer_rect).map(|r| r.min)
+                        });
+                        if let Some(origin) = sat_origin {
+                            viewer
+                                .satellite_viewport_origins
+                                .insert(win.display_id, origin);
+                            if image_rect.width() > 0.0 && image_rect.height() > 0.0 {
+                                viewer.global_surface_rects.insert(
+                                    win.display_id,
+                                    GlobalSurfaceRect {
+                                        display_id: win.display_id,
+                                        global_image_rect: image_rect.translate(origin.to_vec2()),
+                                        is_main_window: false,
+                                    },
+                                );
+                            }
+                        }
 
                         if binding_ready
                             && let Some(texture) = viewer.track_textures.get(&win.track_id)
@@ -6250,7 +6311,8 @@ impl DesktopApp {
                     let raw_events = ui.input(|i| i.events.clone());
                     let any_pointer_down = ui.input(|i| i.pointer.any_down());
                     let mut pointer_down = viewer.satellite_pointer_down.contains(&win.display_id);
-                    let mut clamp_drag = pointer_down || dragged;
+                    let mut clamp_drag =
+                        pointer_down || dragged || viewer.held_inputs.held_button_count() > 0;
                     let effective_focused_satellite =
                         focus_secondary_claim.or(current_focused_satellite);
                     let mut filtered: Vec<egui::Event> = Vec::with_capacity(raw_events.len());
@@ -6371,14 +6433,20 @@ impl DesktopApp {
                     }
                     if !filtered.is_empty() && image_rect.width() > 0.0 && image_rect.height() > 0.0
                     {
+                        let sat_origin = viewer
+                            .satellite_viewport_origins
+                            .get(&win.display_id)
+                            .copied();
                         let pointer_tracker = viewer
                             .satellite_pointers
                             .entry(win.display_id)
                             .or_default();
-                        let translated = input::translate_with_clamp(
+                        let translated = translate_satellite_viewport_events(
                             &filtered,
                             image_rect,
-                            u64::from(win.display_id),
+                            win.display_id,
+                            sat_origin,
+                            &viewer.global_surface_rects,
                             pointer_tracker,
                             clamp_drag,
                         );
@@ -6819,6 +6887,8 @@ impl eframe::App for DesktopApp {
             let mut pointer = std::mem::take(&mut active.pointer);
             let mut active_surface = active.surface_id;
             let mut drag_buttons_down = active.held_inputs.held_button_count();
+            let main_origin = active.main_viewport_inner_origin;
+            let global_surfaces = &active.global_surface_rects;
 
             raw_input.events.retain(|event| match event {
                 egui::Event::PointerMoved(pos) => {
@@ -6839,6 +6909,23 @@ impl eframe::App for DesktopApp {
                         pointer_events.extend(translated);
                         false
                     } else if dragging
+                        && let Some(origin) = main_origin
+                        && let Some((target_surface, norm_x, norm_y)) =
+                            resolve_cross_viewport_drag_point(
+                                origin + pos.to_vec2(),
+                                active_surface as u32,
+                                global_surfaces,
+                            )
+                    {
+                        active_surface = target_surface;
+                        pointer.set_last_position(Some(*pos));
+                        pointer_events.push(InputEvent::MouseMoveAbsolute {
+                            surface_id: target_surface,
+                            norm_x,
+                            norm_y,
+                        });
+                        false
+                    } else if dragging
                         && let Some((_tid, surface_id, tile_rect)) = track_rects
                             .iter()
                             .find(|(_, (sid, _))| u64::from(*sid) == active_surface)
@@ -6857,7 +6944,12 @@ impl eframe::App for DesktopApp {
                         true
                     }
                 }
-                egui::Event::PointerButton { pos, pressed, .. } => {
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } => {
                     let dragging = drag_buttons_down > 0;
                     let is_release = !*pressed;
                     if !(dragging && is_release)
@@ -6881,6 +6973,30 @@ impl eframe::App for DesktopApp {
                             dragging && is_release,
                         );
                         pointer_events.extend(translated);
+                        false
+                    } else if dragging
+                        && is_release
+                        && let Some(origin) = main_origin
+                        && let Some((target_surface, norm_x, norm_y)) =
+                            resolve_cross_viewport_drag_point(
+                                origin + pos.to_vec2(),
+                                active_surface as u32,
+                                global_surfaces,
+                            )
+                    {
+                        drag_buttons_down = drag_buttons_down.saturating_sub(1);
+                        active_surface = target_surface;
+                        pointer.set_last_position(Some(*pos));
+                        pointer_events.push(InputEvent::MouseMoveAbsolute {
+                            surface_id: target_surface,
+                            norm_x,
+                            norm_y,
+                        });
+                        pointer_events.push(InputEvent::MouseButton {
+                            surface_id: target_surface,
+                            button: input::mouse_button(*button),
+                            pressed: false,
+                        });
                         false
                     } else if dragging
                         && is_release
@@ -9063,6 +9179,140 @@ pub fn compute_wall_layout(
 /// `surface_id` is the display id widened to `u64`; `norm_x` and `norm_y` are clamped to
 /// `0.0..=1.0` and default to 0 for zero-sized rects. Returns `None` when no tile contains
 /// `pos`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct GlobalSurfaceRect {
+    display_id: u32,
+    global_image_rect: egui::Rect,
+    is_main_window: bool,
+}
+
+/// Resolves a global screen-space pointer position during an active drag across main and
+/// satellite windows: prefers the surface containing `global_pos`, and otherwise clamps to the
+/// nearest valid surface rectangle (breaking ties in favor of `origin_display_id`).
+fn resolve_cross_viewport_drag_point(
+    global_pos: egui::Pos2,
+    origin_display_id: u32,
+    surfaces: &BTreeMap<u32, GlobalSurfaceRect>,
+) -> Option<(u64, f32, f32)> {
+    let normalize_rect = |rect: egui::Rect, pos: egui::Pos2| -> (f32, f32) {
+        let size = rect.size();
+        let nx = if size.x > 0.0 {
+            ((pos.x - rect.min.x) / size.x).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let ny = if size.y > 0.0 {
+            ((pos.y - rect.min.y) / size.y).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        (nx, ny)
+    };
+
+    for s in surfaces.values() {
+        let r = s.global_image_rect;
+        if r.width() > 0.0 && r.height() > 0.0 && r.contains(global_pos) {
+            let (nx, ny) = normalize_rect(r, global_pos);
+            return Some((u64::from(s.display_id), nx, ny));
+        }
+    }
+
+    let mut best: Option<(f32, bool, &GlobalSurfaceRect)> = None;
+    for s in surfaces.values() {
+        let r = s.global_image_rect;
+        if r.width() <= 0.0 || r.height() <= 0.0 {
+            continue;
+        }
+        let cx = global_pos.x.clamp(r.min.x, r.max.x);
+        let cy = global_pos.y.clamp(r.min.y, r.max.y);
+        let dx = global_pos.x - cx;
+        let dy = global_pos.y - cy;
+        let dist_sq = dx * dx + dy * dy;
+        let is_origin = s.display_id == origin_display_id;
+        let replace = match best {
+            None => true,
+            Some((best_d, best_origin, _)) => {
+                dist_sq < best_d || (dist_sq == best_d && is_origin && !best_origin)
+            }
+        };
+        if replace {
+            best = Some((dist_sq, is_origin, s));
+        }
+    }
+    let (_, _, target) = best?;
+    let (nx, ny) = normalize_rect(target.global_image_rect, global_pos);
+    Some((u64::from(target.display_id), nx, ny))
+}
+
+/// Translates viewport satellite input events, seamlessly remapping out-of-bounds drag moves and
+/// button releases onto sibling main/satellite surfaces via global window coordinates.
+fn translate_satellite_viewport_events(
+    events: &[egui::Event],
+    image_rect: egui::Rect,
+    origin_display_id: u32,
+    sat_origin: Option<egui::Pos2>,
+    global_surfaces: &BTreeMap<u32, GlobalSurfaceRect>,
+    pointer_tracker: &mut PointerTracker,
+    clamp_drag: bool,
+) -> Vec<InputEvent> {
+    let mut out = Vec::with_capacity(events.len());
+    for ev in events {
+        if clamp_drag && let Some(origin) = sat_origin {
+            match ev {
+                egui::Event::PointerMoved(pos) if !image_rect.contains(*pos) => {
+                    if let Some((target_sid, norm_x, norm_y)) = resolve_cross_viewport_drag_point(
+                        origin + pos.to_vec2(),
+                        origin_display_id,
+                        global_surfaces,
+                    ) {
+                        pointer_tracker.set_last_position(Some(*pos));
+                        out.push(InputEvent::MouseMoveAbsolute {
+                            surface_id: target_sid,
+                            norm_x,
+                            norm_y,
+                        });
+                        continue;
+                    }
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed: false,
+                    ..
+                } if !image_rect.contains(*pos) => {
+                    if let Some((target_sid, norm_x, norm_y)) = resolve_cross_viewport_drag_point(
+                        origin + pos.to_vec2(),
+                        origin_display_id,
+                        global_surfaces,
+                    ) {
+                        pointer_tracker.set_last_position(Some(*pos));
+                        out.push(InputEvent::MouseMoveAbsolute {
+                            surface_id: target_sid,
+                            norm_x,
+                            norm_y,
+                        });
+                        out.push(InputEvent::MouseButton {
+                            surface_id: target_sid,
+                            button: input::mouse_button(*button),
+                            pressed: false,
+                        });
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        out.extend(input::translate_with_clamp(
+            std::slice::from_ref(ev),
+            image_rect,
+            u64::from(origin_display_id),
+            pointer_tracker,
+            clamp_drag,
+        ));
+    }
+    out
+}
+
 pub fn map_pointer_to_tile(
     track_rects: &BTreeMap<u16, (u32, egui::Rect)>,
     pos: egui::Pos2,
@@ -14705,6 +14955,9 @@ mod tests {
             satellite_input_watermarks: BTreeMap::new(),
             satellite_input_gate: None,
             satellite_pointer_down: BTreeSet::new(),
+            main_viewport_inner_origin: None,
+            satellite_viewport_origins: BTreeMap::new(),
+            global_surface_rects: BTreeMap::new(),
             satellite_sync_backoff: SatelliteSyncBackoff::default(),
             satellite_sink_tracks: BTreeSet::new(),
             last_cursor_key_sent: None,
@@ -16269,5 +16522,119 @@ mod tests {
             "dragging a remote window to the top edge must not trigger the pin bar hot zone"
         );
         assert!(!pin_hot_zone_active(false, screen, None));
+    }
+
+    #[test]
+    fn cross_viewport_drag_maps_main_to_satellite_siblings_and_negative_coords() {
+        let mut surfaces = BTreeMap::new();
+        // Physical screen (-2432, -2160) 3840x2160, primary (0, 0) 3024x1964, secondary (1408, -2160) 3840x2160.
+        surfaces.insert(
+            0,
+            GlobalSurfaceRect {
+                display_id: 0,
+                global_image_rect: egui::Rect::from_min_size(
+                    egui::pos2(-2432.0, -2160.0),
+                    egui::vec2(3840.0, 2160.0),
+                ),
+                is_main_window: true,
+            },
+        );
+        surfaces.insert(
+            111,
+            GlobalSurfaceRect {
+                display_id: 111,
+                global_image_rect: egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(3024.0, 1964.0),
+                ),
+                is_main_window: false,
+            },
+        );
+        surfaces.insert(
+            112,
+            GlobalSurfaceRect {
+                display_id: 112,
+                global_image_rect: egui::Rect::from_min_size(
+                    egui::pos2(1408.0, -2160.0),
+                    egui::vec2(3840.0, 2160.0),
+                ),
+                is_main_window: false,
+            },
+        );
+
+        // Main (0) -> satellite (112)
+        let (sid, nx, ny) =
+            resolve_cross_viewport_drag_point(egui::pos2(1908.0, -1080.0), 0, &surfaces).unwrap();
+        assert_eq!(sid, 112);
+        assert!((nx - (500.0 / 3840.0)).abs() < 1e-4);
+        assert!((ny - 0.5).abs() < 1e-4);
+
+        // Satellite (112) -> satellite (111)
+        let (sid, nx, ny) =
+            resolve_cross_viewport_drag_point(egui::pos2(1512.0, 982.0), 112, &surfaces).unwrap();
+        assert_eq!(sid, 111);
+        assert!((nx - 0.5).abs() < 1e-4);
+        assert!((ny - 0.5).abs() < 1e-4);
+
+        // Satellite (111) -> main (0) in negative coordinate space
+        let (sid, nx, ny) =
+            resolve_cross_viewport_drag_point(egui::pos2(-512.0, -1080.0), 111, &surfaces).unwrap();
+        assert_eq!(sid, 0);
+        assert!((nx - 0.5).abs() < 1e-4);
+        assert!((ny - 0.5).abs() < 1e-4);
+
+        // Gap snap picks the closest surface (and breaks ties toward origin).
+        let (sid, _, _) =
+            resolve_cross_viewport_drag_point(egui::pos2(3030.0, 500.0), 0, &surfaces).unwrap();
+        assert_eq!(sid, 111);
+
+        // Translating an out-of-bounds drag move & button release on satellite 112 retargets 111.
+        let mut tracker = PointerTracker::default();
+        let events = vec![
+            egui::Event::PointerMoved(egui::pos2(104.0, 3142.0)),
+            egui::Event::PointerButton {
+                pos: egui::pos2(104.0, 3142.0),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            },
+        ];
+        let local_rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(3840.0, 2160.0));
+        let translated = translate_satellite_viewport_events(
+            &events,
+            local_rect,
+            112,
+            Some(egui::pos2(1408.0, -2160.0)),
+            &surfaces,
+            &mut tracker,
+            true,
+        );
+        assert_eq!(translated.len(), 3);
+        assert!(matches!(
+            translated[0],
+            InputEvent::MouseMoveAbsolute { surface_id: 111, .. }
+        ));
+        assert!(matches!(
+            translated[2],
+            InputEvent::MouseButton {
+                surface_id: 111,
+                button: prismadesk_proto::MouseButton::Left,
+                pressed: false,
+            }
+        ));
+
+        // Focus transition within the same session while a mouse button is held preserves drag.
+        let s1 = SessionId(42);
+        let s2 = SessionId(99);
+        assert!(should_preserve_intra_session_drag(
+            InputRoute::Single(s1),
+            InputRoute::Single(s1),
+            1
+        ));
+        assert!(!should_preserve_intra_session_drag(
+            InputRoute::Single(s1),
+            InputRoute::Single(s2),
+            1
+        ));
     }
 }

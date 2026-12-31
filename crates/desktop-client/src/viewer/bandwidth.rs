@@ -37,6 +37,11 @@ const ABR_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// Interval after which `base_rtt_ms` slowly adapts toward sustained higher RTT (e.g. route shift)
 /// so a permanent +35 ms routing change never pins ABR to the floor forever.
 const BASE_RTT_DECAY_INTERVAL: Duration = Duration::from_secs(30);
+/// Hysteresis thresholds for promoting a private-IP path (such as an unknown `10.x` corporate VPN)
+/// to WAN mode after sustained high RTT, and demoting it back to LAN once RTT recovers.
+const LAN_PROMOTE_WAN_RTT_MS: f64 = 35.0;
+const LAN_DEMOTE_WAN_RTT_MS: f64 = 20.0;
+const LAN_WAN_HYSTERESIS_TICKS: u32 = 3;
 
 /// Returns the wire-to-net-video overhead multiplier for `is_wan`.
 pub(crate) fn overhead_factor(is_wan: bool) -> f64 {
@@ -70,8 +75,37 @@ pub(crate) fn wire_band_mbps(wire_budget_kbps: u32) -> (f32, f32) {
     (target * 0.5, target * 1.5)
 }
 
+/// Returns `true` when `ip` is a private, loopback, or link-local LAN address and NOT a known
+/// overlay/tunnel range (such as Tailscale CGNAT `100.64.0.0/10` or `fd7a:115c:a1e0::/48`).
+fn is_private_lan_ip(ip: std::net::IpAddr) -> bool {
+    if prismadesk_proto::is_overlay_or_tunnel_ip(ip) {
+        return false;
+    }
+    match ip {
+        std::net::IpAddr::V4(v4) => v4.is_private() || v4.is_loopback() || v4.is_link_local(),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_lan_ip(std::net::IpAddr::V4(v4));
+            }
+            v6.is_loopback() || v6.is_unicast_link_local() || v6.is_unique_local()
+        }
+    }
+}
+
+/// Resolves the remote peer IP, preferring the active transport endpoint reported by `stats`.
+fn session_remote_ip(route: &Route, stats: &SessionStats) -> Option<std::net::IpAddr> {
+    if let Ok(addr) = stats.remote_endpoint.parse::<SocketAddr>() {
+        return Some(addr.ip());
+    }
+    if let Route::Lan { addr, .. } = route {
+        return Some(addr.ip());
+    }
+    None
+}
+
 /// Returns `true` when the active session traverses Tailscale/overlay, hole-punch, relay, or a
-/// WAN-latency link (`rtt_ms >= 12.0`).
+/// non-private WAN-latency link (`rtt_ms >= 12.0`). Direct private-LAN sessions are never
+/// downgraded solely due to initial handshake RTT or a transient Wi-Fi spike.
 pub(crate) fn is_wan_or_tunnel_session(route: &Route, stats: &SessionStats) -> bool {
     if let Route::Lan { addr, .. } = route
         && prismadesk_proto::is_overlay_or_tunnel_ip(addr.ip())
@@ -96,6 +130,9 @@ pub(crate) fn is_wan_or_tunnel_session(route: &Route, stats: &SessionStats) -> b
         )
     ) {
         return true;
+    }
+    if session_remote_ip(route, stats).is_some_and(is_private_lan_ip) {
+        return false;
     }
     stats.rtt_ms >= 12.0
 }
@@ -197,6 +234,9 @@ pub(crate) struct WanAbrController {
     last_sent_at: Option<Instant>,
     last_sent_spec: Option<StreamControlSpec>,
     last_is_wan: bool,
+    lan_high_rtt_ticks: u32,
+    lan_low_rtt_ticks: u32,
+    lan_promoted_wan: bool,
 }
 
 impl Default for WanAbrController {
@@ -214,6 +254,9 @@ impl Default for WanAbrController {
             last_sent_at: None,
             last_sent_spec: None,
             last_is_wan: false,
+            lan_high_rtt_ticks: 0,
+            lan_low_rtt_ticks: 0,
+            lan_promoted_wan: false,
         }
     }
 }
@@ -264,8 +307,8 @@ impl WanAbrController {
         now: Instant,
         force: bool,
     ) -> Option<StreamControlSpec> {
-        let is_wan = is_wan_or_tunnel_session(route, stats);
-        self.last_is_wan = is_wan;
+        let base_is_wan = is_wan_or_tunnel_session(route, stats);
+        let is_wan;
 
         if !force {
             if self
@@ -276,19 +319,63 @@ impl WanAbrController {
             }
             self.last_poll_at = Some(now);
 
-            if resolve_wire_budget_kbps(cfg, is_wan).is_some() {
+            let rtt = stats.rtt_ms;
+            let smoothed = if rtt > 0.0 {
+                let s = self
+                    .smoothed_rtt_ms
+                    .map_or(rtt, |prev| prev * 0.65 + rtt * 0.35);
+                self.smoothed_rtt_ms = Some(s);
+                Some(s)
+            } else {
+                None
+            };
+
+            let prev_promoted = self.lan_promoted_wan;
+            if !base_is_wan {
+                if let Some(s) = smoothed {
+                    if s >= LAN_PROMOTE_WAN_RTT_MS {
+                        self.lan_high_rtt_ticks = self.lan_high_rtt_ticks.saturating_add(1);
+                        self.lan_low_rtt_ticks = 0;
+                        if self.lan_high_rtt_ticks >= LAN_WAN_HYSTERESIS_TICKS {
+                            self.lan_promoted_wan = true;
+                        }
+                    } else if self.lan_promoted_wan && s < LAN_DEMOTE_WAN_RTT_MS {
+                        self.lan_low_rtt_ticks = self.lan_low_rtt_ticks.saturating_add(1);
+                        self.lan_high_rtt_ticks = 0;
+                        if self.lan_low_rtt_ticks >= LAN_WAN_HYSTERESIS_TICKS {
+                            self.lan_promoted_wan = false;
+                        }
+                    } else {
+                        self.lan_high_rtt_ticks = 0;
+                        self.lan_low_rtt_ticks = 0;
+                    }
+                }
+            } else {
+                self.lan_high_rtt_ticks = 0;
+                self.lan_low_rtt_ticks = 0;
+                self.lan_promoted_wan = false;
+            }
+
+            is_wan = base_is_wan || self.lan_promoted_wan;
+            self.last_is_wan = is_wan;
+
+            if !prev_promoted && self.lan_promoted_wan {
+                // Re-anchor ABR baseline when a sustained high-RTT private-IP path promotes to WAN.
+                self.abr_scale = 1.0;
+                self.base_rtt_ms = smoothed;
+                self.last_base_decay_at = Some(now);
+                self.congested_ticks = 0;
+                self.stable_ticks = 0;
+                self.last_nacks = stats.nacks_sent;
+                self.last_rfi = stats.rfi_sent;
+            } else if resolve_wire_budget_kbps(cfg, is_wan).is_some() {
                 let delta_nacks = stats.nacks_sent.saturating_sub(self.last_nacks);
                 let delta_rfi = stats.rfi_sent.saturating_sub(self.last_rfi);
                 self.last_nacks = stats.nacks_sent;
                 self.last_rfi = stats.rfi_sent;
 
                 let severe_loss = delta_rfi >= 2 || delta_nacks >= 16;
-                let rtt = stats.rtt_ms;
-                if rtt > 0.0 {
-                    let smoothed = self
-                        .smoothed_rtt_ms
-                        .map_or(rtt, |prev| prev * 0.65 + rtt * 0.35);
-                    self.smoothed_rtt_ms = Some(smoothed);
+                if let Some(smoothed) = smoothed {
                     let mut base = self.base_rtt_ms.map_or(rtt, |b| b.min(rtt));
                     if self.last_base_decay_at.is_some_and(|at| {
                         now.saturating_duration_since(at) >= BASE_RTT_DECAY_INTERVAL
@@ -338,8 +425,8 @@ impl WanAbrController {
                 self.last_rfi = stats.rfi_sent;
             }
         } else {
-            // Reset ABR ceiling on explicit operator profile/audio changes so the new cap takes
-            // effect immediately rather than staying pinned to an earlier congested scale.
+            // Reset ABR ceiling and private-LAN hysteresis on explicit operator/connect refresh so
+            // cold handshake RTT never downgrades a physical LAN link.
             self.abr_scale = 1.0;
             self.congested_ticks = 0;
             self.stable_ticks = 0;
@@ -349,6 +436,11 @@ impl WanAbrController {
             self.last_nacks = stats.nacks_sent;
             self.last_rfi = stats.rfi_sent;
             self.last_poll_at = Some(now);
+            self.lan_high_rtt_ticks = 0;
+            self.lan_low_rtt_ticks = 0;
+            self.lan_promoted_wan = false;
+            is_wan = base_is_wan;
+            self.last_is_wan = is_wan;
         }
 
         let next = compute_stream_control_spec(cfg, is_wan, audio_enabled, self.abr_scale);
@@ -415,14 +507,34 @@ mod tests {
         }
     }
 
+    fn public_direct_route() -> Route {
+        Route::Lan {
+            addr: "203.0.113.50:21121".parse().unwrap(),
+            host_device_id: "wan-host".into(),
+            host_pubkey_x25519: None,
+        }
+    }
+
     #[test]
     fn tailscale_and_wan_detection_and_20m_plus_minus_50_percent_budget_math() {
         let mut stats = SessionStats::default();
         assert!(is_wan_or_tunnel_session(&tailscale_route(), &stats));
         assert!(!is_wan_or_tunnel_session(&lan_route(), &stats));
 
+        // Direct private LAN (including IPv4-mapped IPv6) stays LAN even with high handshake RTT.
         stats.rtt_ms = 18.0;
-        assert!(is_wan_or_tunnel_session(&lan_route(), &stats));
+        assert!(!is_wan_or_tunnel_session(&lan_route(), &stats));
+        let mut mapped_lan_stats = SessionStats {
+            remote_endpoint: "[::ffff:192.168.2.42]:21129".into(),
+            rtt_ms: 358.0,
+            ..SessionStats::default()
+        };
+        assert!(!is_wan_or_tunnel_session(&lan_route(), &mapped_lan_stats));
+        mapped_lan_stats.is_relayed = true;
+        assert!(is_wan_or_tunnel_session(&lan_route(), &mapped_lan_stats));
+
+        // Public direct IP still classifies as WAN immediately once RTT >= 12 ms.
+        assert!(is_wan_or_tunnel_session(&public_direct_route(), &stats));
 
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.bandwidth_profile, BandwidthProfile::Auto);
@@ -536,5 +648,68 @@ mod tests {
             recovered.max_total_bitrate_kbps, initial.max_total_bitrate_kbps,
             "expected ABR recovery all the way back to the 20 Mbps target"
         );
+    }
+
+    #[test]
+    fn private_lan_ignores_cold_handshake_rtt_and_only_promotes_on_sustained_vpn_latency() {
+        let cfg = AppConfig::default();
+        let route = Route::Lan {
+            addr: "192.168.2.42:21129".parse().unwrap(),
+            host_device_id: "pc-host".into(),
+            host_pubkey_x25519: None,
+        };
+        let mut stats = SessionStats {
+            remote_endpoint: "[::ffff:192.168.2.42]:21129".into(),
+            active_tier: Some(TransportTier::LanDirect),
+            rtt_ms: 358.0,
+            ..SessionStats::default()
+        };
+        let mut abr = WanAbrController::default();
+        let t0 = Instant::now();
+
+        // Cold connect with 358 ms handshake RTT must keep unconstrained 4:4:4 160 fps LAN mode.
+        let initial = abr.evaluate(&cfg, &route, &stats, true, t0, true).unwrap();
+        assert_eq!(initial.max_total_bitrate_kbps, 0);
+        assert_eq!(initial.target_fps, 160);
+        assert!(!initial.prefer_yuv420);
+        assert!(!abr.status_snapshot(&cfg, true).is_wan);
+
+        // First two sustained 45 ms samples must not flip yet.
+        stats.rtt_ms = 45.0;
+        assert!(
+            abr.evaluate(&cfg, &route, &stats, true, t0 + Duration::from_secs(1), false)
+                .is_none()
+        );
+        assert!(
+            abr.evaluate(&cfg, &route, &stats, true, t0 + Duration::from_secs(2), false)
+                .is_none()
+        );
+        assert!(!abr.status_snapshot(&cfg, true).is_wan);
+
+        // Third consecutive sustained high-RTT sample promotes to WAN (e.g. unknown 10.x VPN).
+        let promoted = abr
+            .evaluate(&cfg, &route, &stats, true, t0 + Duration::from_secs(3), false)
+            .expect("sustained 45 ms on private IP should promote to WAN");
+        assert!(abr.status_snapshot(&cfg, true).is_wan);
+        assert!(promoted.prefer_yuv420);
+        assert_eq!(promoted.max_total_bitrate_kbps, 15_539);
+        assert_eq!(promoted.target_fps, 120);
+
+        // Returning to healthy LAN latency demotes smoothly back to unconstrained LAN.
+        stats.rtt_ms = 1.0;
+        let mut demoted = None;
+        for step in 4..=12 {
+            if let Some(spec) =
+                abr.evaluate(&cfg, &route, &stats, true, t0 + Duration::from_secs(step), false)
+            {
+                demoted = Some(spec);
+                break;
+            }
+        }
+        let demoted = demoted.expect("sustained low RTT should demote back to LAN");
+        assert!(!abr.status_snapshot(&cfg, true).is_wan);
+        assert_eq!(demoted.max_total_bitrate_kbps, 0);
+        assert_eq!(demoted.target_fps, 160);
+        assert!(!demoted.prefer_yuv420);
     }
 }

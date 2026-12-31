@@ -36,13 +36,78 @@
 
 #![allow(dead_code)]
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender};
 
 use prismadesk_proto::{DisplayDescriptor, DisplayMappingReport, InputEvent};
 
 use crate::decode::{RgbaFrameSink, RgbaFrameView};
+
+/// Virtual-desktop screen rectangle published by a native satellite window for cross-screen drags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SatelliteScreenRect {
+    pub surface_id: u64,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+/// Resolves a virtual-desktop screen coordinate during an active native satellite drag, preferring
+/// the sibling window containing `(screen_x, screen_y)` and otherwise clamping to the nearest one.
+pub(crate) fn resolve_native_satellite_drag_target(
+    screen_x: i32,
+    screen_y: i32,
+    origin_surface_id: u64,
+    siblings: &BTreeMap<u32, SatelliteScreenRect>,
+) -> Option<(u64, f32, f32)> {
+    let normalize = |r: &SatelliteScreenRect| -> (f32, f32) {
+        let w = (r.right - r.left).max(1) as f64;
+        let h = (r.bottom - r.top).max(1) as f64;
+        let nx = ((screen_x - r.left) as f64 / w).clamp(0.0, 1.0) as f32;
+        let ny = ((screen_y - r.top) as f64 / h).clamp(0.0, 1.0) as f32;
+        (nx, ny)
+    };
+
+    for r in siblings.values() {
+        if r.right > r.left
+            && r.bottom > r.top
+            && screen_x >= r.left
+            && screen_x < r.right
+            && screen_y >= r.top
+            && screen_y < r.bottom
+        {
+            let (nx, ny) = normalize(r);
+            return Some((r.surface_id, nx, ny));
+        }
+    }
+
+    let mut best: Option<(i64, bool, &SatelliteScreenRect)> = None;
+    for r in siblings.values() {
+        if r.right <= r.left || r.bottom <= r.top {
+            continue;
+        }
+        let cx = screen_x.clamp(r.left, r.right) as i64;
+        let cy = screen_y.clamp(r.top, r.bottom) as i64;
+        let dx = screen_x as i64 - cx;
+        let dy = screen_y as i64 - cy;
+        let dist_sq = dx * dx + dy * dy;
+        let is_origin = r.surface_id == origin_surface_id;
+        let replace = match best {
+            None => true,
+            Some((best_d, best_origin, _)) => {
+                dist_sq < best_d || (dist_sq == best_d && is_origin && !best_origin)
+            }
+        };
+        if replace {
+            best = Some((dist_sq, is_origin, r));
+        }
+    }
+    let (_, _, target) = best?;
+    let (nx, ny) = normalize(target);
+    Some((target.surface_id, nx, ny))
+}
 
 /// Specification for one remote display satellite window.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -631,10 +696,10 @@ mod imp {
         WM_CANCELMODE, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND,
         WM_IME_CHAR, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION,
         WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
-        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_RBUTTONDOWN,
-        WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_POPUP,
-        WS_VISIBLE,
+        WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SIZE, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_APPWINDOW,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
     };
     use windows::core::BOOL;
     use windows::core::{Interface, PCSTR, PCWSTR};
@@ -1333,6 +1398,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             borderless_fullscreen: bool,
             show_window: bool,
             input_tx: SatelliteEventSender,
+            screen_rects: Arc<Mutex<BTreeMap<u32, SatelliteScreenRect>>>,
         ) -> Result<Self, String> {
             let display_id = spec.display_id;
             let track_id = spec.track_id;
@@ -1348,6 +1414,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
 
             let mb_bg = Arc::clone(&mailbox);
             let stop_bg = Arc::clone(&stop);
+            let rects_bg = Arc::clone(&screen_rects);
             let join = std::thread::Builder::new()
                 .name(format!("prisma-sat-{display_id}"))
                 .spawn(move || {
@@ -1360,6 +1427,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                         mb_bg,
                         stop_bg,
                         ready_tx,
+                        rects_bg,
                     );
                 })
                 .map_err(|e| format!("failed to spawn satellite window thread: {e}"))?;
@@ -1675,6 +1743,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         buttons_mask: u8,
         /// Visibility, selected handle and 64-entry FIFO shape cache for hardware cursors.
         cursor_state: super::SatelliteCursorState<OwnedCursor>,
+        /// Shared map of live sibling satellite viewport rects in virtual-screen coordinates.
+        screen_rects: Arc<Mutex<BTreeMap<u32, SatelliteScreenRect>>>,
     }
 
     impl WndProcState {
@@ -1705,6 +1775,38 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             };
             self.viewport =
                 compute_aspect_viewport(self.client_w.max(1), self.client_h.max(1), fw, fh);
+        }
+
+        /// Publishes this window's video viewport in virtual-desktop screen pixels.
+        fn publish_screen_rect(&self, hwnd: HWND) {
+            let (vx, vy, vw, vh) = self.viewport;
+            if vw <= 0.0 || vh <= 0.0 {
+                return;
+            }
+            let mut tl = POINT {
+                x: vx.round() as i32,
+                y: vy.round() as i32,
+            };
+            let mut br = POINT {
+                x: (vx + vw).round() as i32,
+                y: (vy + vh).round() as i32,
+            };
+            // SAFETY: `hwnd` is live on this thread and both `POINT` pointers are valid stack refs.
+            let ok = unsafe {
+                ClientToScreen(hwnd, &mut tl).as_bool() && ClientToScreen(hwnd, &mut br).as_bool()
+            };
+            if ok && br.x > tl.x && br.y > tl.y {
+                self.screen_rects.lock().insert(
+                    self.display_id,
+                    SatelliteScreenRect {
+                        surface_id: self.surface_id,
+                        left: tl.x,
+                        top: tl.y,
+                        right: br.x,
+                        bottom: br.y,
+                    },
+                );
+            }
         }
     }
 
@@ -2157,6 +2259,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             mailbox.present_done.notify_all();
         }
         drop(presenter);
+        wnd_state.screen_rects.lock().remove(&wnd_state.display_id);
         wnd_state.cursor_state.clear();
         // SAFETY: this thread owns `hwnd`; clearing `GWLP_USERDATA` prevents messages generated
         // during `DestroyWindow` from reaching the soon-to-be-dropped `WndProcState`.
@@ -2183,6 +2286,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         mailbox: Arc<SharedFrameMailbox>,
         stop: Arc<AtomicBool>,
         ready_tx: mpsc::SyncSender<Result<isize, String>>,
+        screen_rects: Arc<Mutex<BTreeMap<u32, SatelliteScreenRect>>>,
     ) {
         // SAFETY: `SetThreadDpiAwarenessContext` only changes the calling thread's DPI awareness
         // and returns the previous context, which is discarded.
@@ -2290,6 +2394,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             },
             buttons_mask: 0,
             cursor_state: super::SatelliteCursorState::new(default_arrow),
+            screen_rects,
         });
 
         let title_w = to_utf16_nul(&spec.window_title());
@@ -2333,6 +2438,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             wnd_state.client_w = cw;
             wnd_state.client_h = ch;
             wnd_state.recompute_viewport();
+            wnd_state.publish_screen_rect(hwnd);
         }
 
         let mut presenter =
@@ -2490,6 +2596,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     wnd_state.frame_w = frame.width;
                     wnd_state.frame_h = frame.height;
                     wnd_state.recompute_viewport();
+                    wnd_state.publish_screen_rect(hwnd);
                 }
                 match presenter.upload_and_present(frame.width, frame.height, &frame.rgba) {
                     Ok(direct_1to1) => {
@@ -2808,8 +2915,13 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                     st.client_w = cw;
                     st.client_h = ch;
                     st.recompute_viewport();
+                    st.publish_screen_rect(hwnd);
                     st.resized_dirty = true;
                 }
+                LRESULT(0)
+            }
+            WM_MOVE => {
+                st.publish_screen_rect(hwnd);
                 LRESULT(0)
             }
             // `WM_DPICHANGED` (0x02E0): apply the OS-suggested physical window rect when dragged
@@ -2929,7 +3041,36 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
             WM_MOUSEMOVE => {
                 let (x, y) = unpack_point(lparam);
                 st.ime_caret_client = POINT { x, y };
-                if let Some((norm_x, norm_y)) =
+                let (vx, vy, vw, vh) = st.viewport;
+                let in_viewport = (x as f32) >= vx
+                    && (x as f32) <= vx + vw
+                    && (y as f32) >= vy
+                    && (y as f32) <= vy + vh;
+                let mut resolved = None;
+                if st.buttons_mask != 0 && !in_viewport {
+                    let mut screen_pt = POINT { x, y };
+                    if ClientToScreen(hwnd, &mut screen_pt).as_bool() {
+                        let siblings = st.screen_rects.lock();
+                        resolved = resolve_native_satellite_drag_target(
+                            screen_pt.x,
+                            screen_pt.y,
+                            st.surface_id,
+                            &siblings,
+                        );
+                    }
+                }
+                if let Some((target_sid, norm_x, norm_y)) = resolved {
+                    st.input_tx.emit(SatelliteInputEvent::Input {
+                        surface_id: st.surface_id,
+                        generation: st.generation(),
+                        lifecycle: st.lifecycle(),
+                        event: InputEvent::MouseMoveAbsolute {
+                            surface_id: target_sid,
+                            norm_x,
+                            norm_y,
+                        },
+                    });
+                } else if let Some((norm_x, norm_y)) =
                     normalize_viewport_point(x, y, st.viewport, st.buttons_mask != 0)
                 {
                     st.input_tx.emit(SatelliteInputEvent::Input {
@@ -2983,24 +3124,59 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 }
                 let (x, y) = unpack_point(lparam);
                 st.ime_caret_client = POINT { x, y };
-                if let Some((norm_x, norm_y)) = normalize_viewport_point(x, y, st.viewport, true) {
+                let (vx, vy, vw, vh) = st.viewport;
+                let in_viewport = (x as f32) >= vx
+                    && (x as f32) <= vx + vw
+                    && (y as f32) >= vy
+                    && (y as f32) <= vy + vh;
+                let mut resolved_target = None;
+                if !pressed && !in_viewport {
+                    let mut screen_pt = POINT { x, y };
+                    if ClientToScreen(hwnd, &mut screen_pt).as_bool() {
+                        let siblings = st.screen_rects.lock();
+                        resolved_target = resolve_native_satellite_drag_target(
+                            screen_pt.x,
+                            screen_pt.y,
+                            st.surface_id,
+                            &siblings,
+                        );
+                    }
+                }
+                let button_surface_id = if let Some((target_sid, norm_x, norm_y)) = resolved_target {
                     st.input_tx.emit(SatelliteInputEvent::Input {
                         surface_id: st.surface_id,
                         generation: st.generation(),
                         lifecycle: st.lifecycle(),
                         event: InputEvent::MouseMoveAbsolute {
-                            surface_id: st.surface_id,
+                            surface_id: target_sid,
                             norm_x,
                             norm_y,
                         },
                     });
-                }
+                    target_sid
+                } else {
+                    if let Some((norm_x, norm_y)) =
+                        normalize_viewport_point(x, y, st.viewport, true)
+                    {
+                        st.input_tx.emit(SatelliteInputEvent::Input {
+                            surface_id: st.surface_id,
+                            generation: st.generation(),
+                            lifecycle: st.lifecycle(),
+                            event: InputEvent::MouseMoveAbsolute {
+                                surface_id: st.surface_id,
+                                norm_x,
+                                norm_y,
+                            },
+                        });
+                    }
+                    st.surface_id
+                };
                 st.input_tx.emit(SatelliteInputEvent::Input {
                     surface_id: st.surface_id,
                     generation: st.generation(),
                     lifecycle: st.lifecycle(),
                     event: InputEvent::MouseButton {
-                        surface_id: st.surface_id,
+                        surface_id: button_surface_id,
                         button,
                         pressed,
                     },
@@ -3240,6 +3416,8 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
         /// need a fresh keyframe from the host, tagged with `(track_id, display_id,
         /// track_generation)` so a later rollback only requests frames for the surviving binding.
         keyframe_requests: Vec<(u16, u32, u64)>,
+        /// Virtual-desktop screen rectangles of live native satellite viewports.
+        screen_rects: Arc<Mutex<BTreeMap<u32, SatelliteScreenRect>>>,
     }
 
     struct SyncAdapter<'a, F> {
@@ -3299,6 +3477,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 show_windows: true,
                 replay_frames: HashMap::new(),
                 keyframe_requests: Vec::new(),
+                screen_rects: Arc::new(Mutex::new(BTreeMap::new())),
             }
         }
 
@@ -3726,6 +3905,7 @@ float4 PS_BlitRgba(VsOut i) : SV_Target {
                 borderless_fullscreen,
                 self.show_windows,
                 self.input_tx.clone(),
+                Arc::clone(&self.screen_rects),
             ) {
                 Ok(worker) => Arc::new(worker),
                 Err(err) => {
@@ -7441,5 +7621,61 @@ mod tests {
                 MouseButton::Forward,
             ]
         );
+    }
+
+    #[test]
+    fn native_satellite_drag_target_resolves_across_negative_three_screen_layout() {
+        let mut siblings = BTreeMap::new();
+        siblings.insert(
+            0,
+            SatelliteScreenRect {
+                surface_id: 0,
+                left: -2432,
+                top: -2160,
+                right: 1408,
+                bottom: 0,
+            },
+        );
+        siblings.insert(
+            111,
+            SatelliteScreenRect {
+                surface_id: 111,
+                left: 0,
+                top: 0,
+                right: 3024,
+                bottom: 1964,
+            },
+        );
+        siblings.insert(
+            112,
+            SatelliteScreenRect {
+                surface_id: 112,
+                left: 1408,
+                top: -2160,
+                right: 5248,
+                bottom: 0,
+            },
+        );
+
+        let (sid, nx, ny) =
+            resolve_native_satellite_drag_target(3328, -1080, 0, &siblings).unwrap();
+        assert_eq!(sid, 112);
+        assert!((nx - 0.5).abs() < 1e-4);
+        assert!((ny - 0.5).abs() < 1e-4);
+
+        let (sid, nx, ny) =
+            resolve_native_satellite_drag_target(-512, -1080, 112, &siblings).unwrap();
+        assert_eq!(sid, 0);
+        assert!((nx - 0.5).abs() < 1e-4);
+        assert!((ny - 0.5).abs() < 1e-4);
+
+        let (sid, _, _) = resolve_native_satellite_drag_target(1500, 500, 0, &siblings).unwrap();
+        assert_eq!(sid, 111);
+
+        // Outside all screens snaps to the nearest screen edge and clamps coordinates.
+        let (sid, nx, ny) = resolve_native_satellite_drag_target(5400, -1080, 0, &siblings).unwrap();
+        assert_eq!(sid, 112);
+        assert_eq!(nx, 1.0);
+        assert!((ny - 0.5).abs() < 1e-4);
     }
 }
