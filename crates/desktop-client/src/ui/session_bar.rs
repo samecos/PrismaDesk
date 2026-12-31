@@ -6,25 +6,395 @@
 //! - `SessionPopover::Display`：屏幕墙/单屏切换、适应/1:1、多屏纯净投送与呈现模式、匹配本机屏幕。
 //! - `SessionPopover::Actions`：系统组合键、剪贴板策略与拉推、释放键鼠捕获。
 
+use std::collections::BTreeMap;
+use std::hash::Hash;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use egui::{Align2, Color32, CornerRadius, Margin, RichText, Stroke, Vec2};
-use prismadesk_proto::{ClipboardFormatKind, ClipboardPolicy, ControlMessage, HostPowerCommand};
+use prismadesk_client_core::session::SessionStats;
+use prismadesk_proto::{
+    ClipboardFormatKind, ClipboardPolicy, ControlMessage, EncodeQualityMode, HostPowerCommand,
+    VideoTrackConfig,
+};
 
 use super::display_switch::{self, DisplaySelection};
-use super::viewer::bandwidth::{estimate_wire_mbps, mbps_to_mbytes_per_sec};
+use super::viewer::bandwidth::{
+    BandwidthStatusSnapshot, estimate_wire_mbps, mbps_to_mbytes_per_sec,
+};
 use super::viewer::connection_recovery::{ConnectionPhase, failure_advice};
-use super::viewer::track_metrics::redacted_report;
+use super::viewer::track_metrics::{TrackMetricsSnapshot, redacted_report};
 use super::{
-    DesktopApp, MonitorLayoutMode, Page, RecoveryPanelAction, ScaleMode, SystemChord,
-    apply_display_selection, can_cancel_auto_retry, clipboard_policy_combo, display_mode_label,
-    format_route_tier_badge, format_track_metrics_line, humanize_disconnect_reason, quality, theme,
+    DesktopApp, MonitorLayoutMode, Page, PrivacyModePhase, RecoveryPanelAction, ScaleMode,
+    SystemChord, Viewer, apply_display_selection, can_cancel_auto_retry, clipboard_policy_combo,
+    collect_viewer_tile_specs, display_mode_label, format_route_tier_badge,
+    format_track_metrics_line, humanize_disconnect_reason, pin_bar_top_offset, quality, theme,
 };
 use crate::config::{
-    BandwidthProfile, MAX_REMOTE_BANDWIDTH_CAP_MBPS, MIN_REMOTE_BANDWIDTH_CAP_MBPS,
+    AppConfig, BandwidthProfile, MAX_REMOTE_BANDWIDTH_CAP_MBPS, MIN_REMOTE_BANDWIDTH_CAP_MBPS,
     ProjectionDisplayMode,
 };
+
+/// 单屏顶部悬浮栏实时信息快照（主屏与全部副屏共用同一套口径与配色）。
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct DisplayRealtimeTelemetry {
+    pub screen_label: String,
+    pub fps: f32,
+    pub rtt_ms: f64,
+    pub quality_short: &'static str,
+    pub quality_degraded: bool,
+    pub quality_summary: String,
+    pub degradation_note: Option<String>,
+    pub bandwidth_short: String,
+    pub is_wan: bool,
+    pub wire_budget_kbps: Option<u32>,
+    pub video_bitrate_mbps: f32,
+    pub est_wire_mbps: f32,
+}
+
+impl DisplayRealtimeTelemetry {
+    pub(super) fn signal_color(&self) -> Color32 {
+        if self.rtt_ms < 25.0 {
+            theme::STATUS_ONLINE
+        } else if self.rtt_ms < 75.0 {
+            theme::STATUS_WARN
+        } else {
+            theme::STATUS_ERR
+        }
+    }
+
+    pub(super) fn metrics_text(&self) -> String {
+        format!(
+            "● {:.0} fps · {:.0}ms · {}{}",
+            self.fps,
+            self.rtt_ms,
+            self.quality_short,
+            if self.quality_degraded { " ⚠" } else { "" }
+        )
+    }
+
+    pub(super) fn hover_tooltip(&self, include_click_hint: bool) -> String {
+        let mut lines = Vec::new();
+        if !self.screen_label.is_empty() {
+            lines.push(format!("当前画面：{}", self.screen_label));
+        }
+        lines.push(format!(
+            "实时帧率：{:.0} fps · RTT：{:.0} ms",
+            self.fps, self.rtt_ms
+        ));
+        lines.push(format!("实际编码：{}", self.quality_summary));
+        lines.push(format!(
+            "净视频：{:.1} Mbps ({:.2} MB/s) · 估算总上行：{:.1} Mbps ({:.2} MB/s)",
+            self.video_bitrate_mbps,
+            mbps_to_mbytes_per_sec(self.video_bitrate_mbps),
+            self.est_wire_mbps,
+            mbps_to_mbytes_per_sec(self.est_wire_mbps),
+        ));
+        if let Some(note) = &self.degradation_note {
+            lines.push(format!("⚠ {note}"));
+        }
+        if include_click_hint {
+            lines.push("点击查看加密链路、画质降级说明、解码与逐轨指标".to_string());
+        }
+        lines.join("\n")
+    }
+
+    pub(super) fn bandwidth_tooltip(&self, interactive: bool) -> String {
+        let link = if self.is_wan {
+            "广域网 / Tailscale 隧道"
+        } else {
+            "物理局域网直连"
+        };
+        let budget = match self.wire_budget_kbps {
+            Some(kbps) => format!(
+                "{} Mbps（允许 ±50% 弹性波动）",
+                (kbps as f32 / 1000.0).round() as u32
+            ),
+            None => "不限流原画".to_string(),
+        };
+        let mut lines = vec![
+            format!("链路：{link} · 目标：{budget}"),
+            format!(
+                "净视频实收：{:.1} Mbps ({:.2} MB/s) · 估算总上行：{:.1} Mbps ({:.2} MB/s)",
+                self.video_bitrate_mbps,
+                mbps_to_mbytes_per_sec(self.video_bitrate_mbps),
+                self.est_wire_mbps,
+                mbps_to_mbytes_per_sec(self.est_wire_mbps),
+            ),
+        ];
+        if interactive {
+            lines.push("点击实时调节目标带宽、4:2:0/4:4:4 真彩与最高 360 fps 刷新率".to_string());
+        }
+        lines.join("\n")
+    }
+}
+
+/// 统一顶部悬浮实时信息栏外框样式（主屏与副屏完全一致）。
+pub(super) fn session_bar_frame(broadcast_input: bool) -> egui::Frame {
+    let border_color = if broadcast_input {
+        Color32::from_rgb(255, 190, 64)
+    } else {
+        Color32::from_rgba_unmultiplied(88, 190, 255, 125)
+    };
+    egui::Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(18, 22, 30, 234))
+        .stroke(Stroke::new(
+            if broadcast_input { 1.5 } else { 1.0 },
+            border_color,
+        ))
+        .corner_radius(CornerRadius::same(18))
+        .inner_margin(Margin::symmetric(10, 6))
+}
+
+/// 从单轨指标中提取面向用户的有效实时帧率，避免多轨累加的 `stats.fps` 污染单屏显示。
+pub(super) fn effective_track_fps(metrics: &TrackMetricsSnapshot) -> f32 {
+    if metrics.submitted.total > 0 {
+        metrics.submitted.fps
+    } else if metrics.has_present_receipt {
+        metrics.presented.fps
+    } else {
+        metrics.received.fps
+    }
+}
+
+/// 格式化单屏标签（例如 `屏 #1 (3840×2160)`），自动过滤 `(1, 1)` 等占位分辨率。
+pub(super) fn format_display_screen_label(
+    ordinal: Option<usize>,
+    display_id: u32,
+    resolution: Option<(u32, u32)>,
+) -> String {
+    let num = ordinal.unwrap_or(display_id as usize);
+    match resolution.filter(|&(w, h)| w > 1 && h > 1) {
+        Some((w, h)) => format!("屏 #{num} ({w}×{h})"),
+        None => format!("屏 #{num}"),
+    }
+}
+
+/// 格式化顶部栏带宽胶囊短标签。
+pub(super) fn format_bandwidth_tag(
+    profile: BandwidthProfile,
+    wire_budget_kbps: Option<u32>,
+) -> String {
+    match wire_budget_kbps {
+        Some(kbps) => {
+            let mbps = (kbps as f32 / 1000.0).round() as u32;
+            let prefix = if profile == BandwidthProfile::Auto {
+                "自动"
+            } else {
+                ""
+            };
+            format!("{prefix}{mbps}M")
+        }
+        None => "原画".to_string(),
+    }
+}
+
+/// 主屏与副屏统一的隐私遮罩短标签（完整覆盖 6 种回报状态）。
+pub(super) fn short_privacy_label(phase: PrivacyModePhase) -> &'static str {
+    match phase {
+        PrivacyModePhase::Off => "🕶",
+        PrivacyModePhase::Pending => "🕶 待确认",
+        PrivacyModePhase::Partial => "🕶 部分",
+        PrivacyModePhase::Active => "🕶 已遮罩",
+        PrivacyModePhase::Failed => "🕶 失败",
+        PrivacyModePhase::Unconfirmed => "🕶 未确认",
+    }
+}
+
+/// 为指定显示器/轨道构造统一实时信息快照。
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_display_telemetry_for_track(
+    display_id: u32,
+    resolution_hint: Option<(u32, u32)>,
+    ordered_display_ids: &[u32],
+    topology_sizes: &BTreeMap<u32, (u32, u32)>,
+    track_metrics: Option<&TrackMetricsSnapshot>,
+    track_config: Option<VideoTrackConfig>,
+    fallback_track_configs: &[VideoTrackConfig],
+    requested_quality: EncodeQualityMode,
+    stats: &SessionStats,
+    bw_status: &BandwidthStatusSnapshot,
+    bandwidth_profile: BandwidthProfile,
+    audio_enabled: bool,
+    is_single_track_session: bool,
+) -> DisplayRealtimeTelemetry {
+    let ordinal = ordered_display_ids
+        .iter()
+        .position(|&id| id == display_id)
+        .map(|i| i + 1);
+    let resolved_res = resolution_hint
+        .filter(|&(w, h)| w > 1 && h > 1)
+        .or_else(|| topology_sizes.get(&display_id).copied())
+        .filter(|&(w, h)| w > 1 && h > 1);
+    let screen_label = format_display_screen_label(ordinal, display_id, resolved_res);
+    let fps = track_metrics.map(effective_track_fps).unwrap_or_else(|| {
+        if is_single_track_session {
+            stats.fps
+        } else {
+            0.0
+        }
+    });
+    let configs_vec: Vec<VideoTrackConfig>;
+    let configs_slice: &[VideoTrackConfig] = match track_config {
+        Some(cfg) => {
+            configs_vec = vec![cfg];
+            &configs_vec
+        }
+        None => fallback_track_configs,
+    };
+    let qd = quality::format_track_quality_display(Some(requested_quality), configs_slice);
+    let quality_short = short_quality_label(&qd.summary);
+    let quality_degraded = qd.degradation_note.is_some();
+    let bandwidth_short = format_bandwidth_tag(bandwidth_profile, bw_status.wire_budget_kbps);
+    let est_wire_mbps = estimate_wire_mbps(stats.bitrate_mbps, audio_enabled, bw_status.is_wan);
+
+    DisplayRealtimeTelemetry {
+        screen_label,
+        fps,
+        rtt_ms: stats.rtt_ms,
+        quality_short,
+        quality_degraded,
+        quality_summary: qd.summary,
+        degradation_note: qd.degradation_note,
+        bandwidth_short,
+        is_wan: bw_status.is_wan,
+        wire_budget_kbps: bw_status.wire_budget_kbps,
+        video_bitrate_mbps: stats.bitrate_mbps,
+        est_wire_mbps,
+    }
+}
+
+/// 构造主屏顶部实时信息快照；单屏或投送主屏时直接委托 `build_display_telemetry_for_track`。
+pub(super) fn build_main_window_telemetry(
+    viewer: &Viewer,
+    cfg: &AppConfig,
+) -> DisplayRealtimeTelemetry {
+    let stats = viewer.remote.session.stats();
+    let bw_status = viewer.remote.bandwidth_status(cfg, viewer.audio_enabled);
+    let requested_quality = cfg.quality_mode();
+    let bandwidth_profile = cfg.bandwidth_profile;
+    let topology = viewer.remote.session.topology();
+    let (ordered_display_ids, topology_sizes): (Vec<u32>, BTreeMap<u32, (u32, u32)>) =
+        match topology.as_ref() {
+            Some(topo) => {
+                let preferred_ids = viewer.remote.preferred_display_ids(topo);
+                let ordered = display_switch::ordered_preferred_displays(topo, &preferred_ids);
+                let ids = ordered.iter().map(|d| d.display_id).collect();
+                let sizes = topo
+                    .displays
+                    .iter()
+                    .map(|d| (d.display_id, (d.width, d.height)))
+                    .collect();
+                (ids, sizes)
+            }
+            None => (Vec::new(), BTreeMap::new()),
+        };
+    let active_track_ids = viewer.remote.session.active_track_ids();
+    let fallback_track_configs: Vec<VideoTrackConfig> = active_track_ids
+        .iter()
+        .filter_map(|&tid| viewer.remote.session.track_config(tid))
+        .collect();
+    let is_single_track_session = active_track_ids.len() <= 1;
+    let tile_specs = collect_viewer_tile_specs(viewer);
+
+    if tile_specs.len() == 1 {
+        let tile = &tile_specs[0];
+        let track_metrics = viewer.remote.tracks.track_metrics(tile.track_id);
+        let track_config = viewer.remote.session.track_config(tile.track_id);
+        return build_display_telemetry_for_track(
+            tile.display_id,
+            Some((tile.width, tile.height)),
+            &ordered_display_ids,
+            &topology_sizes,
+            track_metrics.as_ref(),
+            track_config,
+            &fallback_track_configs,
+            requested_quality,
+            &stats,
+            &bw_status,
+            bandwidth_profile,
+            viewer.audio_enabled,
+            is_single_track_session,
+        );
+    }
+
+    if tile_specs.len() > 1 {
+        let mut max_fps: Option<f32> = None;
+        let mut wall_configs = Vec::new();
+        for tile in &tile_specs {
+            if let Some(m) = viewer.remote.tracks.track_metrics(tile.track_id) {
+                let fps = effective_track_fps(&m);
+                max_fps = Some(max_fps.map_or(fps, |cur| cur.max(fps)));
+            }
+            if let Some(tc) = viewer.remote.session.track_config(tile.track_id) {
+                wall_configs.push(tc);
+            }
+        }
+        let configs_slice = if wall_configs.is_empty() {
+            &fallback_track_configs
+        } else {
+            &wall_configs
+        };
+        let qd = quality::format_track_quality_display(Some(requested_quality), configs_slice);
+        let quality_short = short_quality_label(&qd.summary);
+        let bandwidth_short = format_bandwidth_tag(bandwidth_profile, bw_status.wire_budget_kbps);
+        let est_wire_mbps =
+            estimate_wire_mbps(stats.bitrate_mbps, viewer.audio_enabled, bw_status.is_wan);
+        return DisplayRealtimeTelemetry {
+            screen_label: format!("屏幕墙 ({}屏)", tile_specs.len()),
+            fps: max_fps.unwrap_or(stats.fps),
+            rtt_ms: stats.rtt_ms,
+            quality_short,
+            quality_degraded: qd.degradation_note.is_some(),
+            quality_summary: qd.summary,
+            degradation_note: qd.degradation_note,
+            bandwidth_short,
+            is_wan: bw_status.is_wan,
+            wire_budget_kbps: bw_status.wire_budget_kbps,
+            video_bitrate_mbps: stats.bitrate_mbps,
+            est_wire_mbps,
+        };
+    }
+
+    // 首帧到达前：若主屏已指定投送目标，则先展示其屏号与拓扑分辨率。
+    if let Some((root_did, _)) = viewer.root_projected_display {
+        return build_display_telemetry_for_track(
+            root_did,
+            None,
+            &ordered_display_ids,
+            &topology_sizes,
+            None,
+            None,
+            &fallback_track_configs,
+            requested_quality,
+            &stats,
+            &bw_status,
+            bandwidth_profile,
+            viewer.audio_enabled,
+            is_single_track_session,
+        );
+    }
+
+    let qd =
+        quality::format_track_quality_display(Some(requested_quality), &fallback_track_configs);
+    let bandwidth_short = format_bandwidth_tag(bandwidth_profile, bw_status.wire_budget_kbps);
+    let est_wire_mbps =
+        estimate_wire_mbps(stats.bitrate_mbps, viewer.audio_enabled, bw_status.is_wan);
+    DisplayRealtimeTelemetry {
+        screen_label: String::new(),
+        fps: stats.fps,
+        rtt_ms: stats.rtt_ms,
+        quality_short: short_quality_label(&qd.summary),
+        quality_degraded: qd.degradation_note.is_some(),
+        quality_summary: qd.summary,
+        degradation_note: qd.degradation_note,
+        bandwidth_short,
+        is_wan: bw_status.is_wan,
+        wire_budget_kbps: bw_status.wire_budget_kbps,
+        video_bitrate_mbps: stats.bitrate_mbps,
+        est_wire_mbps,
+    }
+}
 
 /// 连接栏下展开的按需浮层类型。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,62 +428,25 @@ impl DesktopApp {
             self.windowed_pin_bar.is_pinned()
         };
 
-        let (
-            label,
-            rtt_ms,
-            quality_short,
-            quality_degraded,
-            audio_enabled,
-            privacy_active,
-            privacy_label,
-            privacy_summary,
-            bandwidth_short,
-        ) = {
+        let (label, telemetry, audio_enabled, privacy_active, privacy_label, privacy_summary) = {
             let viewer = &self.sessions[active_idx];
-            let stats = viewer.remote.session.stats();
-            let track_configs: Vec<_> = viewer
-                .remote
-                .session
-                .active_track_ids()
-                .into_iter()
-                .filter_map(|track_id| viewer.remote.session.track_config(track_id))
-                .collect();
-            let qd = quality::format_track_quality_display(
-                Some(self.cfg.quality_mode()),
-                &track_configs,
-            );
-            let short = short_quality_label(&qd.summary);
-            let bw = viewer.remote.bandwidth_status(&self.cfg, viewer.audio_enabled);
-            let bw_tag = match bw.wire_budget_kbps {
-                Some(kbps) => {
-                    let mbps = (kbps as f32 / 1000.0).round() as u32;
-                    let prefix = if self.cfg.bandwidth_profile == BandwidthProfile::Auto {
-                        "自动"
-                    } else {
-                        ""
-                    };
-                    format!("{prefix}{mbps}M")
-                }
-                None => "原画".to_string(),
-            };
+            let telemetry = build_main_window_telemetry(viewer, &self.cfg);
             (
                 viewer.label.clone(),
-                stats.rtt_ms,
-                short,
-                qd.degradation_note.is_some(),
+                telemetry,
                 viewer.audio_enabled,
                 viewer.privacy_mode_active,
                 viewer.privacy.toolbar_label(),
                 viewer.privacy.component_summary(),
-                bw_tag,
             )
         };
-
-        let border_color = if broadcast_input {
-            Color32::from_rgb(255, 190, 64)
-        } else {
-            Color32::from_rgba_unmultiplied(88, 190, 255, 125)
-        };
+        let short_privacy = short_privacy_label(self.sessions[active_idx].privacy.phase());
+        let top_offset = pin_bar_top_offset(
+            cfg!(target_os = "macos"),
+            self.fullscreen
+                || self.root_projection_borderless_applied
+                || ctx.input(|i| i.viewport().fullscreen == Some(true)),
+        );
 
         let mut go_center = false;
         let mut toggle_popover: Option<SessionPopover> = None;
@@ -125,178 +458,160 @@ impl DesktopApp {
 
         let bar_area = egui::Area::new(egui::Id::unique("unified_session_bar"))
             .order(egui::Order::Foreground)
-            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, 8.0))
+            .anchor(egui::Align2::CENTER_TOP, Vec2::new(0.0, top_offset))
             .movable(false)
             .interactable(true)
             .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(18, 22, 30, 234))
-                    .stroke(Stroke::new(
-                        if broadcast_input { 1.5 } else { 1.0 },
-                        border_color,
-                    ))
-                    .corner_radius(CornerRadius::same(18))
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 4.0;
+                session_bar_frame(broadcast_input).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
 
-                            if ui
-                                .button("⌂ 连接中心")
-                                .on_hover_text("返回设备连接中心（后台保持会话不断开）")
-                                .clicked()
-                            {
-                                go_center = true;
-                            }
+                        if ui
+                            .button("⌂ 连接中心")
+                            .on_hover_text("返回设备连接中心（后台保持会话不断开）")
+                            .clicked()
+                        {
+                            go_center = true;
+                        }
 
-                            let sess_text = if session_count > 1 {
-                                format!("🖥 {label} ({}/{session_count}) ▾", active_idx + 1)
-                            } else {
-                                format!("🖥 {label} ▾")
-                            };
-                            if ui
-                                .selectable_label(
-                                    current_popover == Some(SessionPopover::Sessions),
-                                    RichText::new(sess_text).strong(),
-                                )
-                                .on_hover_text("切换活动会话、连接更多设备或开关多机同步广播")
-                                .clicked()
-                            {
-                                toggle_popover = Some(SessionPopover::Sessions);
-                            }
+                        let sess_text = if session_count > 1 {
+                            format!("🖥 {label} ({}/{session_count}) ▾", active_idx + 1)
+                        } else {
+                            format!("🖥 {label} ▾")
+                        };
+                        if ui
+                            .selectable_label(
+                                current_popover == Some(SessionPopover::Sessions),
+                                RichText::new(sess_text).strong(),
+                            )
+                            .on_hover_text("切换活动会话、连接更多设备或开关多机同步广播")
+                            .clicked()
+                        {
+                            toggle_popover = Some(SessionPopover::Sessions);
+                        }
 
-                            if broadcast_input {
-                                ui.colored_label(
-                                    Color32::from_rgb(255, 195, 65),
-                                    RichText::new("⚡ 广播中").strong().size(12.0),
-                                )
-                                .on_hover_text("当前键盘与剪贴板输入正在同步广播到所有已连接主机");
-                            }
+                        if broadcast_input {
+                            ui.colored_label(
+                                Color32::from_rgb(255, 195, 65),
+                                RichText::new("⚡ 广播中").strong().size(12.0),
+                            )
+                            .on_hover_text("当前键盘与剪贴板输入正在同步广播到所有已连接主机");
+                        }
 
-                            let signal_color = if rtt_ms < 25.0 {
-                                theme::STATUS_ONLINE
-                            } else if rtt_ms < 75.0 {
-                                theme::STATUS_WARN
-                            } else {
-                                theme::STATUS_ERR
-                            };
-                            let info_text = format!(
-                                "● {rtt_ms:.0}ms · {quality_short}{}",
-                                if quality_degraded { " ⚠" } else { "" }
+                        if !telemetry.screen_label.is_empty() {
+                            ui.label(
+                                RichText::new(&telemetry.screen_label)
+                                    .color(theme::TEXT_SECONDARY)
+                                    .size(12.0),
                             );
-                            if ui
-                                .selectable_label(
-                                    current_popover == Some(SessionPopover::ConnectionInfo),
-                                    RichText::new(info_text).color(signal_color).size(12.0),
-                                )
-                                .on_hover_text("查看加密链路、画质降级说明、解码与逐轨指标")
-                                .clicked()
-                            {
-                                toggle_popover = Some(SessionPopover::ConnectionInfo);
-                            }
+                        }
 
-                            ui.separator();
+                        if ui
+                            .selectable_label(
+                                current_popover == Some(SessionPopover::ConnectionInfo),
+                                RichText::new(telemetry.metrics_text())
+                                    .color(telemetry.signal_color())
+                                    .size(12.0),
+                            )
+                            .on_hover_text(telemetry.hover_tooltip(true))
+                            .clicked()
+                        {
+                            toggle_popover = Some(SessionPopover::ConnectionInfo);
+                        }
 
-                            if ui
-                                .selectable_label(
-                                    current_popover == Some(SessionPopover::Bandwidth),
-                                    format!("📶 {bandwidth_short} ▾"),
-                                )
-                                .on_hover_text(
-                                    "实时调节目标带宽（20 Mbps ±50% 弹性码控）、4:2:0/4:4:4 真彩与最高 360 fps 刷新率",
-                                )
-                                .clicked()
-                            {
-                                toggle_popover = Some(SessionPopover::Bandwidth);
-                            }
+                        ui.separator();
 
-                            if ui
-                                .selectable_label(
-                                    current_popover == Some(SessionPopover::Display),
-                                    "显示 ▾",
-                                )
-                                .on_hover_text(
-                                    "切换屏幕墙/单屏、缩放比例、多屏纯净投送与分辨率匹配",
-                                )
-                                .clicked()
-                            {
-                                toggle_popover = Some(SessionPopover::Display);
-                            }
+                        if ui
+                            .selectable_label(
+                                current_popover == Some(SessionPopover::Bandwidth),
+                                format!("📶 {} ▾", telemetry.bandwidth_short),
+                            )
+                            .on_hover_text(telemetry.bandwidth_tooltip(true))
+                            .clicked()
+                        {
+                            toggle_popover = Some(SessionPopover::Bandwidth);
+                        }
 
-                            let audio_icon = if audio_enabled { "🔊" } else { "🔇" };
-                            if ui
-                                .selectable_label(audio_enabled, audio_icon)
-                                .on_hover_text("切换远端音频静音（Ctrl+Alt+Shift+M）")
-                                .clicked()
-                            {
-                                toggle_audio = true;
-                            }
+                        if ui
+                            .selectable_label(
+                                current_popover == Some(SessionPopover::Display),
+                                "显示 ▾",
+                            )
+                            .on_hover_text("切换屏幕墙/单屏、缩放比例、多屏纯净投送与分辨率匹配")
+                            .clicked()
+                        {
+                            toggle_popover = Some(SessionPopover::Display);
+                        }
 
-                            let short_privacy = if privacy_active {
-                                "🕶 已遮罩"
+                        let audio_icon = if audio_enabled { "🔊" } else { "🔇" };
+                        if ui
+                            .selectable_label(audio_enabled, audio_icon)
+                            .on_hover_text("切换远端音频静音（Ctrl+Alt+Shift+M）")
+                            .clicked()
+                        {
+                            toggle_audio = true;
+                        }
+
+                        if ui
+                            .selectable_label(privacy_active, short_privacy)
+                            .on_hover_text(format!(
+                                "{privacy_label}：{privacy_summary}（Ctrl+Alt+Shift+P）"
+                            ))
+                            .clicked()
+                        {
+                            toggle_privacy = true;
+                        }
+
+                        if ui
+                            .selectable_label(
+                                current_popover == Some(SessionPopover::Actions),
+                                "操作 ▾",
+                            )
+                            .on_hover_text("系统组合键、剪贴板安全策略与键鼠释放")
+                            .clicked()
+                        {
+                            toggle_popover = Some(SessionPopover::Actions);
+                        }
+
+                        ui.separator();
+
+                        let pin_text = if pinned { "📌" } else { "📍" };
+                        if ui
+                            .selectable_label(pinned, pin_text)
+                            .on_hover_text(if pinned {
+                                "已固定连接栏；点击取消固定并自动隐藏（移至顶部中央唤出）"
                             } else {
-                                "🕶"
-                            };
-                            if ui
-                                .selectable_label(privacy_active, short_privacy)
-                                .on_hover_text(format!(
-                                    "{privacy_label}：{privacy_summary}（Ctrl+Alt+Shift+P）"
-                                ))
-                                .clicked()
-                            {
-                                toggle_privacy = true;
-                            }
+                                "固定连接栏，使其始终保持显示"
+                            })
+                            .clicked()
+                        {
+                            toggle_pin = true;
+                        }
 
-                            if ui
-                                .selectable_label(
-                                    current_popover == Some(SessionPopover::Actions),
-                                    "操作 ▾",
-                                )
-                                .on_hover_text("系统组合键、剪贴板安全策略与键鼠释放")
-                                .clicked()
-                            {
-                                toggle_popover = Some(SessionPopover::Actions);
-                            }
+                        let fs_text = if root_proj {
+                            "🗗 退出投送"
+                        } else if self.fullscreen {
+                            "🗗 退出全屏"
+                        } else {
+                            "⛶ 全屏"
+                        };
+                        if ui
+                            .button(fs_text)
+                            .on_hover_text("快捷键 Ctrl+Alt+Shift+F（裸 F11 继续发往远端）")
+                            .clicked()
+                        {
+                            toggle_fs_or_proj = true;
+                        }
 
-                            ui.separator();
-
-                            let pin_text = if pinned { "📌" } else { "📍" };
-                            if ui
-                                .selectable_label(pinned, pin_text)
-                                .on_hover_text(if pinned {
-                                    "已固定连接栏；点击取消固定并自动隐藏（移至顶部中央唤出）"
-                                } else {
-                                    "固定连接栏，使其始终保持显示"
-                                })
-                                .clicked()
-                            {
-                                toggle_pin = true;
-                            }
-
-                            let fs_text = if root_proj {
-                                "🗗 退出投送"
-                            } else if self.fullscreen {
-                                "🗗 退出全屏"
-                            } else {
-                                "⛶ 全屏"
-                            };
-                            if ui
-                                .button(fs_text)
-                                .on_hover_text("快捷键 Ctrl+Alt+Shift+F（裸 F11 继续发往远端）")
-                                .clicked()
-                            {
-                                toggle_fs_or_proj = true;
-                            }
-
-                            if ui
-                                .button(RichText::new("✕").color(theme::STATUS_ERR))
-                                .on_hover_text("断开当前会话")
-                                .clicked()
-                            {
-                                disconnect_active = true;
-                            }
-                        });
+                        if ui
+                            .button(RichText::new("✕").color(theme::STATUS_ERR))
+                            .on_hover_text("断开当前会话")
+                            .clicked()
+                        {
+                            disconnect_active = true;
+                        }
                     });
+                });
             });
 
         let bar_rect = bar_area.response.rect;
@@ -1130,15 +1445,19 @@ impl DesktopApp {
 }
 
 /// 当连接栏自动收起时，在顶部中央绘制一条极细微光提示条，引导用户悬停唤出。
-pub(super) fn draw_top_hot_zone_hint(ctx: &egui::Context) {
-    let screen = ctx.content_rect();
+/// 略离屏幕顶边（`top + 6.0`），避免引导鼠标直接撞顶触发 macOS 系统菜单栏。
+pub(super) fn draw_top_hot_zone_hint(
+    ctx: &egui::Context,
+    screen: egui::Rect,
+    id_salt: impl Hash + std::fmt::Debug,
+) {
     let hint_rect = egui::Rect::from_center_size(
-        egui::Pos2::new(screen.center().x, screen.top() + 3.0),
-        Vec2::new((screen.width() * 0.14).clamp(96.0, 180.0), 3.0),
+        egui::Pos2::new(screen.center().x, screen.top() + 6.0),
+        Vec2::new((screen.width() * 0.20).clamp(120.0, 240.0), 3.5),
     );
     ctx.layer_painter(egui::LayerId::new(
         egui::Order::Foreground,
-        egui::Id::unique("pin-bar-hint-strip"),
+        egui::Id::unique(("pin-bar-hint-strip", id_salt)),
     ))
     .rect_filled(
         hint_rect,
@@ -1158,5 +1477,303 @@ fn short_quality_label(summary: &str) -> &'static str {
         "4:2:0"
     } else {
         "协商中"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::viewer::track_metrics::StageSnapshot;
+    use prismadesk_proto::{ChromaFormat, ColorBitDepth, VideoCodec};
+
+    fn sample_stats(fps: f32, rtt_ms: f64, bitrate_mbps: f32) -> SessionStats {
+        SessionStats {
+            fps,
+            rtt_ms,
+            bitrate_mbps,
+            ..SessionStats::default()
+        }
+    }
+
+    fn sample_bw(is_wan: bool, wire_budget_kbps: Option<u32>) -> BandwidthStatusSnapshot {
+        BandwidthStatusSnapshot {
+            is_wan,
+            wire_budget_kbps,
+            wire_min_mbps: None,
+            wire_max_mbps: None,
+            abr_scale: 1.0,
+            effective_video_kbps: 20_000,
+            peak_video_kbps: 30_000,
+            target_fps: 60,
+            prefer_yuv420: false,
+        }
+    }
+
+    fn sample_track_config(
+        track_id: u16,
+        chroma: ChromaFormat,
+        quality_mode: EncodeQualityMode,
+    ) -> VideoTrackConfig {
+        VideoTrackConfig {
+            track_id,
+            target_id: u64::from(track_id),
+            codec: VideoCodec::Hevc,
+            chroma,
+            bit_depth: ColorBitDepth::Bit8Sdr,
+            quality_mode,
+            width: 3840,
+            height: 2160,
+            target_fps: 120,
+            max_bitrate_kbps: 40_000,
+            intra_refresh: true,
+        }
+    }
+
+    fn sample_metrics(
+        received_fps: f32,
+        submitted_total: u64,
+        submitted_fps: f32,
+        has_present_receipt: bool,
+        presented_fps: f32,
+    ) -> TrackMetricsSnapshot {
+        TrackMetricsSnapshot {
+            received: StageSnapshot {
+                fps: received_fps,
+                total: received_fps as u64,
+                age_ms: Some(4),
+            },
+            submitted: StageSnapshot {
+                fps: submitted_fps,
+                total: submitted_total,
+                age_ms: (submitted_total > 0).then_some(4),
+            },
+            presented: StageSnapshot {
+                fps: presented_fps,
+                total: if has_present_receipt { 10 } else { 0 },
+                age_ms: has_present_receipt.then_some(4),
+            },
+            has_present_receipt,
+            ..TrackMetricsSnapshot::default()
+        }
+    }
+
+    #[test]
+    fn unified_realtime_telemetry_matches_between_main_and_satellite_and_includes_fps() {
+        let ordered = vec![0u32, 111, 112];
+        let sizes = BTreeMap::from([(0, (3840, 2160)), (111, (2560, 1440)), (112, (1920, 1080))]);
+        let cfg = sample_track_config(
+            1,
+            ChromaFormat::Yuv444Native,
+            EncodeQualityMode::HardwareLossless,
+        );
+        let fallback = vec![cfg.clone()];
+        let stats = sample_stats(180.0, 12.0, 18.4);
+        let bw = sample_bw(true, Some(20_000));
+        let metrics = sample_metrics(60.0, 120, 59.8, false, 0.0);
+
+        let main = build_display_telemetry_for_track(
+            0,
+            Some((3840, 2160)),
+            &ordered,
+            &sizes,
+            Some(&metrics),
+            Some(cfg.clone()),
+            &fallback,
+            EncodeQualityMode::HardwareLossless,
+            &stats,
+            &bw,
+            BandwidthProfile::Auto,
+            true,
+            false,
+        );
+        let sat = build_display_telemetry_for_track(
+            0,
+            Some((3840, 2160)),
+            &ordered,
+            &sizes,
+            Some(&metrics),
+            Some(cfg),
+            &fallback,
+            EncodeQualityMode::HardwareLossless,
+            &stats,
+            &bw,
+            BandwidthProfile::Auto,
+            true,
+            false,
+        );
+
+        assert_eq!(main, sat);
+        assert_eq!(main.screen_label, "屏 #1 (3840×2160)");
+        assert_eq!(main.metrics_text(), "● 60 fps · 12ms · 真无损");
+        assert!(main.metrics_text().contains("fps"));
+        assert_eq!(main.bandwidth_short, "自动20M");
+        assert_eq!(main.signal_color(), theme::STATUS_ONLINE);
+    }
+
+    #[test]
+    fn effective_track_fps_keeps_per_display_rates_isolated() {
+        let track_a = sample_metrics(120.0, 240, 120.0, false, 0.0);
+        let track_b = sample_metrics(0.0, 0, 0.0, false, 0.0);
+        let presented_only = sample_metrics(90.0, 0, 0.0, true, 60.0);
+        let received_only = sample_metrics(48.0, 0, 0.0, false, 0.0);
+
+        assert_eq!(effective_track_fps(&track_a), 120.0);
+        assert_eq!(effective_track_fps(&track_b), 0.0);
+        assert_eq!(effective_track_fps(&presented_only), 60.0);
+        assert_eq!(effective_track_fps(&received_only), 48.0);
+
+        let ordered = vec![10u32, 20];
+        let sizes = BTreeMap::from([(10, (1920, 1080)), (20, (1920, 1080))]);
+        let stats = sample_stats(120.0, 10.0, 12.0);
+        let bw = sample_bw(false, None);
+        let tel_b = build_display_telemetry_for_track(
+            20,
+            Some((1920, 1080)),
+            &ordered,
+            &sizes,
+            Some(&track_b),
+            None,
+            &[],
+            EncodeQualityMode::VisualLossless444,
+            &stats,
+            &bw,
+            BandwidthProfile::LanUnlimited,
+            false,
+            false,
+        );
+        assert_eq!(tel_b.fps, 0.0);
+        assert_eq!(tel_b.metrics_text(), "● 0 fps · 10ms · 协商中");
+        assert_eq!(tel_b.bandwidth_short, "原画");
+    }
+
+    #[test]
+    fn display_screen_label_maps_topology_ordinal_and_resolution_fallbacks() {
+        let ordered = vec![0u32, 111, 112];
+        let sizes = BTreeMap::from([(0, (3840, 2160)), (111, (2560, 1440))]);
+        let stats = sample_stats(60.0, 15.0, 10.0);
+        let bw = sample_bw(false, None);
+
+        let first = build_display_telemetry_for_track(
+            0,
+            Some((1, 1)),
+            &ordered,
+            &sizes,
+            None,
+            None,
+            &[],
+            EncodeQualityMode::AdaptiveWan,
+            &stats,
+            &bw,
+            BandwidthProfile::LanUnlimited,
+            true,
+            false,
+        );
+        let second = build_display_telemetry_for_track(
+            111,
+            Some((2560, 1440)),
+            &ordered,
+            &sizes,
+            None,
+            None,
+            &[],
+            EncodeQualityMode::AdaptiveWan,
+            &stats,
+            &bw,
+            BandwidthProfile::LanUnlimited,
+            true,
+            false,
+        );
+        let third = build_display_telemetry_for_track(
+            112,
+            Some((1, 1)),
+            &ordered,
+            &sizes,
+            None,
+            None,
+            &[],
+            EncodeQualityMode::AdaptiveWan,
+            &stats,
+            &bw,
+            BandwidthProfile::LanUnlimited,
+            true,
+            false,
+        );
+
+        assert_eq!(first.screen_label, "屏 #1 (3840×2160)");
+        assert_eq!(second.screen_label, "屏 #2 (2560×1440)");
+        assert_eq!(third.screen_label, "屏 #3");
+        assert_eq!(format_display_screen_label(None, 99, None), "屏 #99");
+    }
+
+    #[test]
+    fn signal_color_and_degradation_and_privacy_labels_stay_consistent() {
+        let ordered = vec![1u32];
+        let sizes = BTreeMap::from([(1, (1920, 1080))]);
+        let bw = sample_bw(true, Some(35_000));
+        let degraded_cfg =
+            sample_track_config(1, ChromaFormat::Yuv420, EncodeQualityMode::AdaptiveWan);
+
+        let green = build_display_telemetry_for_track(
+            1,
+            Some((1920, 1080)),
+            &ordered,
+            &sizes,
+            None,
+            Some(degraded_cfg.clone()),
+            &[],
+            EncodeQualityMode::HardwareLossless,
+            &sample_stats(60.0, 24.9, 8.0),
+            &bw,
+            BandwidthProfile::Hd35M,
+            true,
+            true,
+        );
+        let yellow = build_display_telemetry_for_track(
+            1,
+            Some((1920, 1080)),
+            &ordered,
+            &sizes,
+            None,
+            Some(degraded_cfg.clone()),
+            &[],
+            EncodeQualityMode::HardwareLossless,
+            &sample_stats(60.0, 25.0, 8.0),
+            &bw,
+            BandwidthProfile::Hd35M,
+            true,
+            true,
+        );
+        let red = build_display_telemetry_for_track(
+            1,
+            Some((1920, 1080)),
+            &ordered,
+            &sizes,
+            None,
+            Some(degraded_cfg),
+            &[],
+            EncodeQualityMode::HardwareLossless,
+            &sample_stats(60.0, 75.0, 8.0),
+            &bw,
+            BandwidthProfile::Hd35M,
+            true,
+            true,
+        );
+
+        assert_eq!(green.signal_color(), theme::STATUS_ONLINE);
+        assert_eq!(yellow.signal_color(), theme::STATUS_WARN);
+        assert_eq!(red.signal_color(), theme::STATUS_ERR);
+        assert!(green.quality_degraded);
+        assert_eq!(green.metrics_text(), "● 60 fps · 25ms · 4:2:0 ⚠");
+        assert_eq!(green.bandwidth_short, "35M");
+
+        assert_eq!(short_privacy_label(PrivacyModePhase::Off), "🕶");
+        assert_eq!(short_privacy_label(PrivacyModePhase::Pending), "🕶 待确认");
+        assert_eq!(short_privacy_label(PrivacyModePhase::Partial), "🕶 部分");
+        assert_eq!(short_privacy_label(PrivacyModePhase::Active), "🕶 已遮罩");
+        assert_eq!(short_privacy_label(PrivacyModePhase::Failed), "🕶 失败");
+        assert_eq!(
+            short_privacy_label(PrivacyModePhase::Unconfirmed),
+            "🕶 未确认"
+        );
     }
 }

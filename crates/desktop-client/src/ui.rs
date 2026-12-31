@@ -262,12 +262,20 @@ enum Page {
     Remote,
 }
 
-/// Vertical thickness (logical points) of the top-center hot zone that reveals the immersive
-/// pin bar while fullscreen.
-const PIN_BAR_HOT_ZONE_HEIGHT: f32 = 6.0;
+/// Vertical thickness (logical points) of the top-center hot zone that reveals the floating
+/// connection bar. Kept generous enough so moving near the top edge reveals the bar without
+/// slamming into the very top pixel and waking the macOS system menu bar, and overlaps the
+/// macOS fullscreen offset bar's hit area (`34.0 - 6.0 = 28.0 <= 32.0`).
+const PIN_BAR_HOT_ZONE_HEIGHT: f32 = 32.0;
 /// Half-width fraction of the viewport around the horizontal center covered by the hot zone
-/// (the centered 40%–60% band on a typical wide window).
-const PIN_BAR_HOT_ZONE_HALF_WIDTH_FRACTION: f32 = 0.10;
+/// (the centered 30%–70% band, leaving 30% clear on each side for window buttons and outer tabs).
+const PIN_BAR_HOT_ZONE_HALF_WIDTH_FRACTION: f32 = 0.20;
+/// Default vertical anchor offset (logical points) for the floating connection bar in windowed
+/// mode and on non-macOS platforms.
+const PIN_BAR_TOP_OFFSET_DEFAULT: f32 = 8.0;
+/// Vertical anchor offset (logical points) on macOS fullscreen or edge-to-edge borderless spans,
+/// keeping the floating bar clear of the auto-revealed macOS system menu bar and window controls.
+const PIN_BAR_TOP_OFFSET_MACOS_FULLSCREEN: f32 = 34.0;
 /// How long the pointer must continuously touch the top-center hot zone before the pin bar
 /// appears.
 const PIN_BAR_SHOW_DELAY: Duration = Duration::from_millis(180);
@@ -275,10 +283,19 @@ const PIN_BAR_SHOW_DELAY: Duration = Duration::from_millis(180);
 /// unpinned bar auto-hides.
 const PIN_BAR_HIDE_LINGER: Duration = Duration::from_millis(600);
 
+/// Returns the top vertical anchor offset (logical points) for the floating connection bar.
+fn pin_bar_top_offset(is_macos: bool, fullscreen_or_edge_to_edge: bool) -> f32 {
+    if is_macos && fullscreen_or_edge_to_edge {
+        PIN_BAR_TOP_OFFSET_MACOS_FULLSCREEN
+    } else {
+        PIN_BAR_TOP_OFFSET_DEFAULT
+    }
+}
+
 /// Returns whether `pos` touches the top-center edge hot zone of `screen`.
 ///
-/// The zone spans the full top `PIN_BAR_HOT_ZONE_HEIGHT` points inside `screen` and the
-/// centered ±10% horizontal band (40%–60% of the width).
+/// The zone spans the top `PIN_BAR_HOT_ZONE_HEIGHT` logical points (32 pt) inside `screen` and
+/// the centered ±20% horizontal band (30%–70% of the width).
 fn point_in_pin_hot_zone(screen: egui::Rect, pos: egui::Pos2) -> bool {
     if screen.width() <= 0.0 || screen.height() <= 0.0 {
         return false;
@@ -5854,6 +5871,11 @@ impl DesktopApp {
         let mut focus_secondary_claim: Option<(SessionId, u32)> = None;
         let current_focused_satellite = self.input_targets.focused_satellite();
 
+        let session_count = self.sessions.len();
+        let broadcast_input = self.broadcast_input;
+        let requested_quality = self.cfg.quality_mode();
+        let bandwidth_profile = self.cfg.bandwidth_profile;
+
         for idx in 0..self.sessions.len() {
             if !self.sessions[idx].satellites_open {
                 continue;
@@ -5866,15 +5888,34 @@ impl DesktopApp {
             let host_label = self.sessions[idx].label.clone();
             let stats = self.sessions[idx].remote.session.stats();
             let audio_enabled = self.sessions[idx].audio_enabled;
+            let bw_status = self.sessions[idx]
+                .remote
+                .bandwidth_status(&self.cfg, audio_enabled);
+            let topology = self.sessions[idx].remote.session.topology();
+            let (ordered_display_ids, topology_sizes): (Vec<u32>, BTreeMap<u32, (u32, u32)>) =
+                match topology.as_ref() {
+                    Some(topo) => {
+                        let preferred_ids = self.sessions[idx].remote.preferred_display_ids(topo);
+                        let ordered =
+                            display_switch::ordered_preferred_displays(topo, &preferred_ids);
+                        let ids = ordered.iter().map(|d| d.display_id).collect();
+                        let sizes = topo
+                            .displays
+                            .iter()
+                            .map(|d| (d.display_id, (d.width, d.height)))
+                            .collect();
+                        (ids, sizes)
+                    }
+                    None => (Vec::new(), BTreeMap::new()),
+                };
+            let active_track_ids = self.sessions[idx].remote.session.active_track_ids();
+            let fallback_track_configs: Vec<prismadesk_proto::VideoTrackConfig> = active_track_ids
+                .iter()
+                .filter_map(|&tid| self.sessions[idx].remote.session.track_config(tid))
+                .collect();
+            let is_single_track_session = active_track_ids.len() <= 1;
             let privacy_active = self.sessions[idx].privacy_mode_active;
-            let privacy_label = match self.sessions[idx].privacy.phase() {
-                PrivacyModePhase::Off => "🕶".to_string(),
-                PrivacyModePhase::Pending => "🕶 待确认".to_string(),
-                PrivacyModePhase::Partial => "🕶 部分".to_string(),
-                PrivacyModePhase::Active => "🕶 已遮罩".to_string(),
-                PrivacyModePhase::Failed => "🕶 失败".to_string(),
-                PrivacyModePhase::Unconfirmed => "🕶 未确认".to_string(),
-            };
+            let privacy_label = session_bar::short_privacy_label(self.sessions[idx].privacy.phase());
             let privacy_summary = self.sessions[idx].privacy.component_summary();
             let mut any_sat_hw_cursor = false;
             let mut any_sat_sw_cursor = false;
@@ -6293,74 +6334,96 @@ impl DesktopApp {
                         let pinned = gate.is_pinned();
                         if !show_bar {
                             viewer.satellite_pin_bar_rects.remove(&win.display_id);
+                            session_bar::draw_top_hot_zone_hint(ui.ctx(), rect, ("sat", vp_id));
                         } else {
-                            let status = format!(
-                                "屏 #{} ({}×{}) · {} fps · RTT {:.0}ms",
+                            let track_metrics = viewer.remote.tracks.track_metrics(win.track_id);
+                            let track_config = viewer.remote.session.track_config(win.track_id);
+                            let telemetry = session_bar::build_display_telemetry_for_track(
                                 win.display_id,
-                                frame_size.0,
-                                frame_size.1,
-                                stats.fps,
-                                stats.rtt_ms,
+                                Some(frame_size),
+                                &ordered_display_ids,
+                                &topology_sizes,
+                                track_metrics.as_ref(),
+                                track_config,
+                                &fallback_track_configs,
+                                requested_quality,
+                                &stats,
+                                &bw_status,
+                                bandwidth_profile,
+                                audio_enabled,
+                                is_single_track_session,
+                            );
+                            let sat_fullscreen_or_edge = win.fullscreen
+                                || mode == ProjectionDisplayMode::BorderlessSpan
+                                || ui.input(|i| i.viewport().fullscreen == Some(true));
+                            let top_offset = pin_bar_top_offset(
+                                cfg!(target_os = "macos"),
+                                sat_fullscreen_or_edge,
                             );
                             let mut toggle_pin = false;
                             let bar_area = egui::Area::new(egui::Id::unique(("sat_bar", vp_id)))
                                 .order(egui::Order::Foreground)
-                                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 8.0))
+                                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, top_offset))
                                 .movable(false)
                                 .interactable(true)
                                 .show(ui.ctx(), |ui| {
-                                    egui::Frame::new()
-                                        .fill(egui::Color32::from_rgba_unmultiplied(15, 19, 27, 214))
-                                        .stroke(egui::Stroke::new(
-                                            1.0,
-                                            egui::Color32::from_rgba_unmultiplied(
-                                                88, 190, 255, 130,
-                                            ),
-                                        ))
-                                        .corner_radius(egui::CornerRadius::same(18))
-                                        .inner_margin(egui::Margin::symmetric(14, 8))
-                                        .show(ui, |ui| {
+                                    session_bar::session_bar_frame(broadcast_input).show(
+                                        ui,
+                                        |ui| {
                                             ui.horizontal(|ui| {
-                                                ui.label(egui::RichText::new(&host_label).strong());
-                                                ui.label(
-                                                    egui::RichText::new(&status).color(
-                                                        egui::Color32::from_rgb(175, 190, 205),
-                                                    ),
-                                                );
-                                                ui.separator();
-                                                let pin_label = if pinned { "📌" } else { "📍" };
-                                                if ui
-                                                    .selectable_label(pinned, pin_label)
-                                                    .on_hover_text(
-                                                        "固定连接栏：鼠标离开后仍保持显示",
+                                                ui.spacing_mut().item_spacing.x = 4.0;
+
+                                                let host_text = if session_count > 1 {
+                                                    format!(
+                                                        "🖥 {host_label} ({}/{session_count})",
+                                                        idx + 1
                                                     )
-                                                    .clicked()
-                                                {
-                                                    toggle_pin = true;
-                                                }
-                                                if ui
-                                                    .button("🗗 退出投送")
-                                                    .on_hover_text(
-                                                        "关闭所有投送视口并返回连接中心（Ctrl+Alt+Shift+W）",
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    exit_projection_session = Some(idx);
-                                                }
-                                                let fs_text = if win.fullscreen {
-                                                    "🗗 窗口"
                                                 } else {
-                                                    "⛶ 全屏"
+                                                    format!("🖥 {host_label}")
                                                 };
-                                                if ui
-                                                    .button(fs_text)
-                                                    .on_hover_text(
-                                                        "仅切换当前屏幕的全屏状态（Ctrl+Alt+Shift+F）",
+                                                ui.label(egui::RichText::new(host_text).strong());
+
+                                                if broadcast_input {
+                                                    ui.colored_label(
+                                                        egui::Color32::from_rgb(255, 195, 65),
+                                                        egui::RichText::new("⚡ 广播中")
+                                                            .strong()
+                                                            .size(12.0),
                                                     )
-                                                    .clicked()
-                                                {
-                                                    toggle_win_fullscreen = true;
+                                                    .on_hover_text(
+                                                        "当前键盘与剪贴板输入正在同步广播到所有已连接主机",
+                                                    );
                                                 }
+
+                                                if !telemetry.screen_label.is_empty() {
+                                                    ui.label(
+                                                        egui::RichText::new(
+                                                            &telemetry.screen_label,
+                                                        )
+                                                        .color(theme::TEXT_SECONDARY)
+                                                        .size(12.0),
+                                                    );
+                                                }
+
+                                                ui.label(
+                                                    egui::RichText::new(telemetry.metrics_text())
+                                                        .color(telemetry.signal_color())
+                                                        .size(12.0),
+                                                )
+                                                .on_hover_text(telemetry.hover_tooltip(false));
+
+                                                ui.separator();
+
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "📶 {}",
+                                                        telemetry.bandwidth_short
+                                                    ))
+                                                    .color(theme::TEXT_SECONDARY)
+                                                    .size(12.0),
+                                                )
+                                                .on_hover_text(telemetry.bandwidth_tooltip(false));
+
                                                 let audio_label = if audio_enabled {
                                                     "🔊"
                                                 } else {
@@ -6376,10 +6439,7 @@ impl DesktopApp {
                                                     toggle_audio_session_idx = Some(idx);
                                                 }
                                                 if ui
-                                                    .selectable_label(
-                                                        privacy_active,
-                                                        &privacy_label,
-                                                    )
+                                                    .selectable_label(privacy_active, privacy_label)
                                                     .on_hover_text(format!(
                                                         "{privacy_summary}（Ctrl+Alt+Shift+P）"
                                                     ))
@@ -6395,6 +6455,42 @@ impl DesktopApp {
                                                     .clicked()
                                                 {
                                                     send_cad_session_idx = Some(idx);
+                                                }
+
+                                                ui.separator();
+
+                                                let pin_label = if pinned { "📌" } else { "📍" };
+                                                if ui
+                                                    .selectable_label(pinned, pin_label)
+                                                    .on_hover_text(
+                                                        "固定连接栏：鼠标离开后仍保持显示",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    toggle_pin = true;
+                                                }
+                                                let fs_text = if win.fullscreen {
+                                                    "🗗 窗口"
+                                                } else {
+                                                    "⛶ 全屏"
+                                                };
+                                                if ui
+                                                    .button(fs_text)
+                                                    .on_hover_text(
+                                                        "仅切换当前屏幕的全屏状态（Ctrl+Alt+Shift+F）",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    toggle_win_fullscreen = true;
+                                                }
+                                                if ui
+                                                    .button("🗗 退出投送")
+                                                    .on_hover_text(
+                                                        "关闭所有投送视口并返回连接中心（Ctrl+Alt+Shift+W）",
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    exit_projection_session = Some(idx);
                                                 }
                                                 if ui
                                                     .button(
@@ -6414,7 +6510,8 @@ impl DesktopApp {
                                                     close_this_win = true;
                                                 }
                                             });
-                                        });
+                                        },
+                                    );
                                 });
                             if toggle_pin {
                                 gate.toggle_pin(now);
@@ -6728,7 +6825,11 @@ impl eframe::App for DesktopApp {
                         self.active_bar_rect = None;
                         self.active_popover_rect = None;
                         self.pin_bar_rect = None;
-                        session_bar::draw_top_hot_zone_hint(ui.ctx());
+                        session_bar::draw_top_hot_zone_hint(
+                            ui.ctx(),
+                            ui.ctx().content_rect(),
+                            "main",
+                        );
                     }
                 }
             }
@@ -12342,16 +12443,28 @@ mod tests {
     }
 
     #[test]
-    fn pin_bar_hot_zone_is_centered_top_six_pixels_only() {
+    fn pin_bar_hot_zone_covers_expanded_top_center_band() {
         let screen = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1920.0, 1080.0));
         assert!(point_in_pin_hot_zone(screen, egui::pos2(960.0, 0.0)));
-        assert!(point_in_pin_hot_zone(screen, egui::pos2(960.0, 6.0)));
-        assert!(point_in_pin_hot_zone(screen, egui::pos2(768.0, 3.0)));
-        assert!(point_in_pin_hot_zone(screen, egui::pos2(1152.0, 3.0)));
-        assert!(!point_in_pin_hot_zone(screen, egui::pos2(960.0, 7.0)));
-        assert!(!point_in_pin_hot_zone(screen, egui::pos2(767.0, 3.0)));
-        assert!(!point_in_pin_hot_zone(screen, egui::pos2(1153.0, 3.0)));
+        assert!(point_in_pin_hot_zone(screen, egui::pos2(960.0, 16.0)));
+        assert!(point_in_pin_hot_zone(screen, egui::pos2(960.0, 32.0)));
+        assert!(point_in_pin_hot_zone(screen, egui::pos2(576.0, 12.0)));
+        assert!(point_in_pin_hot_zone(screen, egui::pos2(1344.0, 12.0)));
+        assert!(!point_in_pin_hot_zone(screen, egui::pos2(960.0, 33.0)));
+        assert!(!point_in_pin_hot_zone(screen, egui::pos2(575.0, 12.0)));
+        assert!(!point_in_pin_hot_zone(screen, egui::pos2(1345.0, 12.0)));
         assert!(!point_in_pin_hot_zone(screen, egui::pos2(960.0, -1.0)));
+    }
+
+    #[test]
+    fn pin_bar_top_offset_avoids_macos_menu_bar_in_fullscreen_and_bridges_hot_zone() {
+        let mac_fs = pin_bar_top_offset(true, true);
+        assert_eq!(mac_fs, 34.0);
+        // The floating bar expands its pointer hit area by 6 pt upward, overlapping the hot zone.
+        assert!(mac_fs - 6.0 <= PIN_BAR_HOT_ZONE_HEIGHT);
+        assert_eq!(pin_bar_top_offset(true, false), 8.0);
+        assert_eq!(pin_bar_top_offset(false, true), 8.0);
+        assert_eq!(pin_bar_top_offset(false, false), 8.0);
     }
 
     #[test]
