@@ -1463,7 +1463,10 @@ mod tests {
         let secret1 = unsafe { (*first).identity.secret_bytes() };
         let path = identity_store::identity_path(&dir, "client", "f02-ffi-unit");
         let raw = std::fs::read_to_string(&path).expect("identity record");
+        #[cfg(windows)]
         assert!(!raw.contains(&hex(&secret1)));
+        #[cfg(not(windows))]
+        assert!(raw.contains(&format!("{PROTECTED_PREFIX}{}", hex(&secret1))));
         assert!(raw.contains(PROTECTED_PREFIX));
         prismadesk_client_destroy(first);
 

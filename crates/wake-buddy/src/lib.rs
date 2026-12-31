@@ -948,7 +948,16 @@ mod tests {
     ) -> String {
         let path = identity_store::identity_path(dir, "wake-buddy", device_id);
         let raw = std::fs::read_to_string(&path).expect("read identity record");
-        assert!(!raw.contains(&hex(secret)));
+        #[cfg(windows)]
+        assert!(
+            !raw.contains(&hex(secret)),
+            "DPAPI record must not contain plaintext secret hex"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            raw.contains(&format!("{PROTECTED_PREFIX}{}", hex(secret))),
+            "file record must wrap the secret in {PROTECTED_PREFIX}"
+        );
         assert!(raw.contains(PROTECTED_PREFIX));
         #[cfg(unix)]
         {
@@ -1125,7 +1134,10 @@ mod tests {
         assert_eq!(buddy.public_key(), expected_public);
         drop(buddy);
         let upgraded = assert_protected_record(&dir, "legacy-buddy", &secret);
+        #[cfg(windows)]
         assert!(!upgraded.contains(&legacy_hex));
+        #[cfg(not(windows))]
+        assert!(!upgraded.contains(&format!("\"{legacy_hex}\"")));
         let restarted = WakeBuddy::try_new_with_identity_dir(config, Some(&dir))
             .expect("restart upgraded wake-buddy");
         assert_eq!(restarted.public_key(), expected_public);

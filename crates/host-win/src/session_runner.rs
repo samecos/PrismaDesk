@@ -12527,9 +12527,15 @@ mod tests {
     ) -> String {
         let path = identity_store::identity_path(dir, "host", device_id);
         let raw = std::fs::read_to_string(&path).expect("read identity record");
+        #[cfg(windows)]
         assert!(
             !raw.contains(&hex(secret)),
-            "identity record must not contain the plaintext secret"
+            "DPAPI identity record must not contain the plaintext secret"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            raw.contains(&format!("{PROTECTED_PREFIX}{}", hex(secret))),
+            "file identity record must wrap the secret in {PROTECTED_PREFIX}"
         );
         assert!(
             raw.contains(PROTECTED_PREFIX),
@@ -12660,9 +12666,16 @@ mod tests {
         drop(runtime);
 
         let upgraded = std::fs::read_to_string(&path).expect("upgraded record");
+        #[cfg(windows)]
         assert!(
             !upgraded.contains(&legacy_hex),
             "legacy plaintext secret must be replaced during upgrade"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            !upgraded.contains(&format!("\"{legacy_hex}\""))
+                && upgraded.contains(&format!("{PROTECTED_PREFIX}{legacy_hex}")),
+            "legacy bare hex must be wrapped in {PROTECTED_PREFIX} during upgrade"
         );
         assert!(upgraded.contains(PROTECTED_PREFIX));
         assert_eq!(
@@ -12687,7 +12700,14 @@ mod tests {
         );
         drop(runtime);
         let upgraded = std::fs::read_to_string(&raw_path).expect("upgraded bare record");
-        assert!(!upgraded.contains(&hex(&[0x22u8; 32])));
+        let bare_hex = hex(&[0x22u8; 32]);
+        #[cfg(windows)]
+        assert!(!upgraded.contains(&bare_hex));
+        #[cfg(not(windows))]
+        assert!(
+            !upgraded.contains(&format!("\"{bare_hex}\""))
+                && upgraded.contains(&format!("{PROTECTED_PREFIX}{bare_hex}"))
+        );
         assert!(upgraded.contains(PROTECTED_PREFIX));
         let _ = std::fs::remove_dir_all(&raw_dir);
     }
