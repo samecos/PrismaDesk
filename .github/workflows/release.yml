@@ -342,9 +342,9 @@ jobs:
 
   release-macos:
     name: Build & package macOS Apple Silicon app
-    # Match ci.yml's macos-latest pool (macos-15 queue starved on first release run); deployment target stays 13.0.
-    runs-on: macos-latest
-    timeout-minutes: 120
+    # Primary macOS arm64 pool (explicit macos-26 avoids macos-latest mid-migration routing); deployment target stays 13.0.
+    runs-on: macos-26
+    timeout-minutes: 30
     needs: preflight
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
@@ -400,13 +400,87 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          gh release upload "${GITHUB_REF_NAME}" out/*.zip out/*.zip.sha256 --clobber
+          gh release upload "${GITHUB_REF_NAME}" out/*.zip out/*.zip.sha256 --clobber -R "${GITHUB_REPOSITORY}"
 
       - name: Upload dry-run Actions artifact
         if: ${{ !startsWith(github.ref, 'refs/tags/') }}
         uses: actions/upload-artifact@v7
         with:
           name: macos-aarch64-package
+          path: |
+            out/*.zip
+          if-no-files-found: error
+
+  release-macos-fallback:
+    name: Build & package macOS Apple Silicon app (macos-15 fallback)
+    # Fallback macOS arm64 pool: runs only when release-macos failed, timed out or never acquired a runner.
+    runs-on: macos-15
+    timeout-minutes: 30
+    needs:
+      - preflight
+      - release-macos
+    if: always() && !cancelled() && needs.preflight.result == 'success' && needs.release-macos.result != 'success'
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check macOS desktop client compiles
+        run: cargo check --locked -p prismadesk-desktop --bin prismadesk-desktop
+
+      - name: Build, bundle and ad-hoc sign PrismaDesk.app
+        run: ./scripts/build-desktop-client-macos.sh
+
+      - name: Package PrismaDesk.app zip and verify signature, arch and round-trip
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ "${GITHUB_REF_TYPE}" != "tag" ]; then TAG="dryrun"; fi
+          REL_DIR="target/aarch64-apple-darwin/release"
+          APP="${REL_DIR}/PrismaDesk.app"
+          codesign --verify --deep --strict "${APP}"
+          lipo -info "${APP}/Contents/MacOS/prismadesk-desktop" | grep -q "arm64"
+          MINOS="$(vtool -show-build "${APP}/Contents/MacOS/prismadesk-desktop" | awk '/minos/{print $2; exit}')"
+          echo "Linked minimum macOS version: ${MINOS}"
+          if [ "${MINOS}" != "13.0" ] && [ "${MINOS}" != "13" ]; then
+            echo "::error::Expected minimum macOS 13.0, got '${MINOS}'"
+            exit 1
+          fi
+
+          mkdir -p out
+          STEM="PrismaDesk-${TAG}-macos-aarch64"
+          (cd "${REL_DIR}" && ditto -c -k --sequesterRsrc --keepParent PrismaDesk.app "${GITHUB_WORKSPACE}/out/${STEM}.zip")
+
+          VERIFY="$(mktemp -d)"
+          ditto -x -k "out/${STEM}.zip" "${VERIFY}"
+          test -x "${VERIFY}/PrismaDesk.app/Contents/MacOS/prismadesk-desktop"
+          test -f "${VERIFY}/PrismaDesk.app/Contents/Resources/LICENSE"
+          test -f "${VERIFY}/PrismaDesk.app/Contents/Resources/README.md"
+          codesign --verify --deep --strict "${VERIFY}/PrismaDesk.app"
+          rm -rf "${VERIFY}"
+
+          (cd out && shasum -a 256 "${STEM}.zip" > "${STEM}.zip.sha256" && shasum -a 256 -c "${STEM}.zip.sha256")
+          ls -lh out
+
+      - name: Upload package to draft Release
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release upload "${GITHUB_REF_NAME}" out/*.zip out/*.zip.sha256 --clobber -R "${GITHUB_REPOSITORY}"
+
+      - name: Upload dry-run Actions artifact
+        if: ${{ !startsWith(github.ref, 'refs/tags/') }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: macos-aarch64-package-fallback
           path: |
             out/*.zip
           if-no-files-found: error
@@ -419,7 +493,14 @@ jobs:
       - release-windows
       - release-linux
       - release-macos
-    if: startsWith(github.ref, 'refs/tags/')
+      - release-macos-fallback
+    # Publish only when Windows + Linux succeeded and at least one macOS builder (primary or fallback) succeeded.
+    if: >-
+      startsWith(github.ref, 'refs/tags/') &&
+      !cancelled() &&
+      needs.release-windows.result == 'success' &&
+      needs.release-linux.result == 'success' &&
+      (needs.release-macos.result == 'success' || needs.release-macos-fallback.result == 'success')
     env:
       GH_TOKEN: ${{ github.token }}
       # gh resolves the repo from git remotes or GH_REPO / -R; it does not read GITHUB_REPOSITORY.
