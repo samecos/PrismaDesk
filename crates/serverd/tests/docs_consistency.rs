@@ -233,6 +233,19 @@ fn serverd_cli_help_matches_documented_flags() {
 }
 
 #[test]
+fn install_script_has_utf8_bom_for_powershell_51() {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join("scripts/install-windows-host.ps1");
+    let bytes = fs::read(&path).unwrap_or_else(|err| panic!("read {}: {err}", path.display()));
+    assert!(
+        bytes.starts_with(&[0xEF, 0xBB, 0xBF]),
+        "scripts/install-windows-host.ps1 must be UTF-8 with BOM so Windows PowerShell 5.1 \
+         decodes its non-ASCII text as UTF-8 on non-CJK ANSI code pages"
+    );
+}
+
+#[test]
 fn install_script_and_host_cli_arguments_agree() {
     let script = repo_file("scripts/install-windows-host.ps1");
     let task_line = script

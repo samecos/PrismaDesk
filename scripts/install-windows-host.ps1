@@ -1,4 +1,4 @@
-#Requires -RunAsAdministrator
+﻿#Requires -RunAsAdministrator
 <#
 .SYNOPSIS
     PrismaDesk Windows 独立宿主机部署、显卡能力检测、网卡远程唤醒 (WoL) 配置与可选开机计划任务注册脚本

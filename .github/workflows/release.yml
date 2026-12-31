@@ -110,9 +110,15 @@ jobs:
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          $scriptPath = (Resolve-Path 'scripts\install-windows-host.ps1').Path
+          $bytes = [System.IO.File]::ReadAllBytes($scriptPath)
+          # Without a BOM, Windows PowerShell 5.1 decodes non-ASCII scripts using the host ANSI code page.
+          if ($bytes.Length -lt 3 -or $bytes[0] -ne 0xEF -or $bytes[1] -ne 0xBB -or $bytes[2] -ne 0xBF) {
+              throw "install-windows-host.ps1 must be saved as UTF-8 with BOM"
+          }
           $tokens = $null
           $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path 'scripts\install-windows-host.ps1').Path, [ref]$tokens, [ref]$errors)
+          [void][System.Management.Automation.Language.Parser]::ParseFile($scriptPath, [ref]$tokens, [ref]$errors)
           if ($errors.Count -gt 0) {
               $errors | ForEach-Object { Write-Host $_.Message }
               throw "install-windows-host.ps1 failed PowerShell 5.1 parse with $($errors.Count) error(s)"
@@ -336,7 +342,8 @@ jobs:
 
   release-macos:
     name: Build & package macOS Apple Silicon app
-    runs-on: macos-15
+    # Match ci.yml's macos-latest pool (macos-15 queue starved on first release run); deployment target stays 13.0.
+    runs-on: macos-latest
     timeout-minutes: 120
     needs: preflight
     env:
