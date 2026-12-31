@@ -1378,6 +1378,7 @@ fn build_macos_topology(
                 logical_height: bounds.size.height.max(1.0),
                 pixel_width: width,
                 pixel_height: height,
+                safe_top_inset_pt: 0.0,
                 is_primary: id == main,
                 os_monitor_index,
             }

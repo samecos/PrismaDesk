@@ -106,6 +106,7 @@ impl DisplayProfile {
                     logical_height: f64::from(display.height),
                     pixel_width: spec.width,
                     pixel_height: spec.height,
+                    safe_top_inset_pt: 0.0,
                     is_primary: display.is_primary,
                     os_monitor_index: i,
                 })

@@ -203,6 +203,7 @@ pub fn connect(
     secs: u64,
     send_input: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    crate::local_displays::refresh_platform_display_metrics();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

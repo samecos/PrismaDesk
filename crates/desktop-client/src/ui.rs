@@ -1970,6 +1970,7 @@ impl DesktopApp {
         startup_target: Option<String>,
     ) -> Self {
         let ctx = cc.egui_ctx.clone();
+        crate::local_displays::refresh_platform_display_metrics();
         theme::apply_windows_app_theme(&ctx);
         install_cjk_font(&ctx);
 
@@ -2707,6 +2708,7 @@ impl DesktopApp {
             }
         }
         let label = queued.request.label.clone();
+        crate::local_displays::refresh_platform_display_metrics();
         self.connecting = Some(ConnectingAttempt { label });
         if self.cmd_tx.send((queued, self.cfg.clone())).is_err() {
             self.connecting = None;
@@ -15390,6 +15392,7 @@ mod tests {
             recovery_key,
             remote,
             cursor_texture: None,
+            hw_cursor_cache: cursor_cache::CursorShapeFifo::default(),
             label: "host".into(),
             route: route.describe(),
             track_textures: BTreeMap::new(),

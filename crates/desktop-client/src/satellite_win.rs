@@ -4592,12 +4592,19 @@ pub fn build_macos_monitor_rect_with_pixel_origin(
     pixel_left: i32,
     pixel_top: i32,
 ) -> LocalMonitorRect {
+    let inset_pt = if bounds.safe_top_inset_pt.is_finite() {
+        bounds
+            .safe_top_inset_pt
+            .clamp(0.0, (bounds.logical_height - 1.0).max(0.0))
+    } else {
+        0.0
+    };
     let work_left = bounds.origin_x.round() as i32;
-    let work_top = bounds.origin_y.round() as i32;
+    let work_top = (bounds.origin_y + inset_pt).round() as i32;
     let px_w = bounds.pixel_width.max(1) as i32;
     let px_h = bounds.pixel_height.max(1) as i32;
     let log_w = bounds.logical_width.round().max(1.0) as i32;
-    let log_h = bounds.logical_height.round().max(1.0) as i32;
+    let log_h = (bounds.logical_height - inset_pt).round().max(1.0) as i32;
     LocalMonitorRect {
         device_id: u64::from(bounds.display_id),
         left: pixel_left,
@@ -7374,6 +7381,7 @@ mod tests {
                 logical_height: 1080.0,
                 pixel_width: 1920,
                 pixel_height: 1080,
+                safe_top_inset_pt: 0.0,
                 is_primary: false,
                 os_monitor_index: 1,
             },
@@ -7389,6 +7397,7 @@ mod tests {
                 logical_height: 982.0,
                 pixel_width: 3024,
                 pixel_height: 1964,
+                safe_top_inset_pt: 0.0,
                 is_primary: true,
                 os_monitor_index: 0,
             },
@@ -7404,6 +7413,7 @@ mod tests {
                 logical_height: 1080.0,
                 pixel_width: 3840,
                 pixel_height: 2160,
+                safe_top_inset_pt: 0.0,
                 is_primary: false,
                 os_monitor_index: 2,
             },
@@ -7498,6 +7508,130 @@ mod tests {
             planned[2].device_id, 1,
             "display 0 maps to center Retina monitor"
         );
+    }
+
+    #[test]
+    fn macos_monitor_rect_with_notch_offsets_work_area_and_matches_slots() {
+        use crate::local_displays::LocalDisplayBounds;
+        use prismadesk_proto::{ClientMonitorSpec, DisplayMappingEntry, DisplayMappingStatus};
+
+        let notched_primary = build_macos_monitor_rect_with_pixel_origin(
+            &LocalDisplayBounds {
+                display_id: 1,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                logical_width: 1512.0,
+                logical_height: 982.0,
+                pixel_width: 3024,
+                pixel_height: 1890,
+                safe_top_inset_pt: 37.0,
+                is_primary: true,
+                os_monitor_index: 0,
+            },
+            0,
+            0,
+        );
+        let top_left = build_macos_monitor_rect_with_pixel_origin(
+            &LocalDisplayBounds {
+                display_id: 2,
+                origin_x: -1216.0,
+                origin_y: -1080.0,
+                logical_width: 1920.0,
+                logical_height: 1080.0,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                safe_top_inset_pt: 0.0,
+                is_primary: false,
+                os_monitor_index: 1,
+            },
+            -1216,
+            -1080,
+        );
+        let top_right = build_macos_monitor_rect_with_pixel_origin(
+            &LocalDisplayBounds {
+                display_id: 3,
+                origin_x: 704.0,
+                origin_y: -1080.0,
+                logical_width: 1920.0,
+                logical_height: 1080.0,
+                pixel_width: 1920,
+                pixel_height: 1080,
+                safe_top_inset_pt: 0.0,
+                is_primary: false,
+                os_monitor_index: 2,
+            },
+            704,
+            -1080,
+        );
+        assert_eq!(notched_primary.work_top, 37);
+        assert_eq!(notched_primary.work_height(), 945);
+        assert_eq!(notched_primary.work_width(), 1512);
+        assert_eq!(notched_primary.height(), 1890);
+        assert_eq!(notched_primary.width(), 3024);
+
+        let monitors = vec![notched_primary, top_left, top_right];
+        let displays = vec![
+            test_desc(223, 0, 0, 3024, 1890),
+            test_desc(1, -1216, -1080, 1920, 1080),
+            test_desc(224, 704, -1080, 1920, 1080),
+        ];
+        let report = DisplayMappingReport {
+            request_id: 11,
+            entries: vec![
+                DisplayMappingEntry {
+                    display_index: 0,
+                    requested: ClientMonitorSpec {
+                        display_index: 0,
+                        desktop_x: 0,
+                        desktop_y: 0,
+                        width: 3024,
+                        height: 1890,
+                        refresh_hz: 120,
+                        dpi_scale_percent: 200,
+                        is_primary: true,
+                    },
+                    applied: Some(displays[0].clone()),
+                    status: DisplayMappingStatus::Exact,
+                    detail: "primary".into(),
+                },
+                DisplayMappingEntry {
+                    display_index: 1,
+                    requested: ClientMonitorSpec {
+                        display_index: 1,
+                        desktop_x: -1216,
+                        desktop_y: -1080,
+                        width: 1920,
+                        height: 1080,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                        is_primary: false,
+                    },
+                    applied: Some(displays[1].clone()),
+                    status: DisplayMappingStatus::Exact,
+                    detail: "top_left".into(),
+                },
+                DisplayMappingEntry {
+                    display_index: 2,
+                    requested: ClientMonitorSpec {
+                        display_index: 2,
+                        desktop_x: 704,
+                        desktop_y: -1080,
+                        width: 1920,
+                        height: 1080,
+                        refresh_hz: 60,
+                        dpi_scale_percent: 100,
+                        is_primary: false,
+                    },
+                    applied: Some(displays[2].clone()),
+                    status: DisplayMappingStatus::Exact,
+                    detail: "top_right".into(),
+                },
+            ],
+        };
+        let planned = plan_satellite_monitors(&displays, &monitors, Some(&report));
+        assert_eq!(planned[0].device_id, 1);
+        assert_eq!(planned[1].device_id, 2);
+        assert_eq!(planned[2].device_id, 3);
     }
 
     #[test]

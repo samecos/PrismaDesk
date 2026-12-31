@@ -60,13 +60,66 @@ pub struct LocalDisplayBounds {
     pub logical_height: f64,
     /// Backing pixel width of the display's current mode.
     pub pixel_width: u32,
-    /// Backing pixel height of the display's current mode.
+    /// Backing pixel height of the display's current mode (excluding any macOS notch safe-area
+    /// band when queried for client projection).
     pub pixel_height: u32,
+    /// Top safe-area inset in macOS logical points (e.g. `37.0` on a notched MacBook Pro built-in
+    /// display; `0.0` on unnotched displays, external monitors, and Windows).
+    pub safe_top_inset_pt: f64,
     /// Whether this display is `CGMainDisplayID`.
     pub is_primary: bool,
     /// Original index returned by `CGGetActiveDisplayList`, matching `winit`'s monitor ordering
     /// for `ViewportCommand::SetMonitor`.
     pub os_monitor_index: usize,
+}
+
+/// Computes the usable display height after subtracting a macOS top safe-area (notch) inset.
+///
+/// The calculation is idempotent: whether AppKit reports the full screen frame plus a positive
+/// `safeAreaInsets.top`, or a compatibility-mode frame already shrunk below the notch with zero
+/// safe-area inset, or a user-selected notch-free resolution, the returned `(usable_pixel_height,
+/// top_inset_pt)` matches the full-screen canvas without double subtraction.
+#[allow(dead_code)]
+pub fn compute_usable_display_height(
+    cg_logical_height: f64,
+    pixel_height: u32,
+    ns_frame_height_pt: Option<f64>,
+    safe_top_pt: f64,
+) -> (u32, f64) {
+    if !cg_logical_height.is_finite() || cg_logical_height <= 1.0 || pixel_height <= 1 {
+        return (pixel_height, 0.0);
+    }
+    let clean_safe_top = if safe_top_pt.is_finite() && safe_top_pt > 0.0 {
+        safe_top_pt
+    } else {
+        0.0
+    };
+    let frame_h = ns_frame_height_pt
+        .filter(|h| h.is_finite() && *h > 1.0)
+        .unwrap_or(cg_logical_height);
+    let usable_logical_h = (frame_h - clean_safe_top).min(cg_logical_height);
+    let top_inset_pt = (cg_logical_height - usable_logical_h).max(0.0);
+    if top_inset_pt < 0.5 || top_inset_pt >= cg_logical_height * 0.25 {
+        return (pixel_height, 0.0);
+    }
+    let pixel_scale_y = f64::from(pixel_height) / cg_logical_height;
+    let inset_px = (top_inset_pt * pixel_scale_y).round() as u32;
+    let usable_px = pixel_height.saturating_sub(inset_px);
+    if usable_px < 480 {
+        return (pixel_height, 0.0);
+    }
+    (usable_px, top_inset_pt)
+}
+
+/// Refreshes cached platform display metrics that must be read on the UI main thread.
+///
+/// On macOS this snapshots `NSScreen.frame` and `NSScreen.safeAreaInsets` so background
+/// connection threads can compute notch-free projection resolutions without blocking on the main
+/// queue. On other platforms this is a no-op.
+#[allow(dead_code)]
+pub fn refresh_platform_display_metrics() {
+    #[cfg(target_os = "macos")]
+    imp::refresh_screen_safe_area_cache();
 }
 
 /// Computes non-overlapping desktop pixel coordinates `(desktop_x, desktop_y)` from macOS
@@ -551,18 +604,120 @@ mod imp {
 /// macOS implementation using CoreGraphics display APIs.
 #[cfg(target_os = "macos")]
 mod imp {
+    use std::collections::HashMap;
     use std::ptr;
+    use std::sync::{Mutex, OnceLock};
 
+    use objc2::rc::{Retained, autoreleasepool};
+    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::{MainThreadMarker, msg_send, sel};
+    use objc2_core_foundation::CGRect;
     use objc2_core_graphics::{
         CGDisplayBounds, CGDisplayCopyDisplayMode, CGDisplayMode, CGDisplayPixelsHigh,
         CGDisplayPixelsWide, CGError, CGGetActiveDisplayList, CGMainDisplayID,
     };
+    use objc2_foundation::{NSArray, NSEdgeInsets, NSString};
 
     use super::{LocalDisplay, LocalDisplayBounds, normalize_displays};
+
+    #[link(name = "AppKit", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[derive(Debug, Clone, Copy)]
+    struct ScreenSafeAreaMetrics {
+        frame_height_pt: f64,
+        safe_top_pt: f64,
+    }
+
+    static SCREEN_SAFE_AREA_CACHE: OnceLock<Mutex<HashMap<u32, ScreenSafeAreaMetrics>>> =
+        OnceLock::new();
+
+    fn safe_area_cache() -> &'static Mutex<HashMap<u32, ScreenSafeAreaMetrics>> {
+        SCREEN_SAFE_AREA_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    /// Snapshots `NSScreen.frame` and `NSScreen.safeAreaInsets` into a thread-safe cache.
+    ///
+    /// Must run on the main thread; calling from a background thread is a no-op so it never
+    /// deadlocks against the UI event loop or `--smoke-connect`.
+    pub(super) fn refresh_screen_safe_area_cache() {
+        if MainThreadMarker::new().is_none() {
+            return;
+        }
+        let queried = autoreleasepool(|_| -> HashMap<u32, ScreenSafeAreaMetrics> {
+            let mut map = HashMap::new();
+            let Some(cls) = AnyClass::get(c"NSScreen") else {
+                return map;
+            };
+            // SAFETY: executed on the main thread; `+[NSScreen screens]` returns `NSArray<NSScreen*>*`.
+            let screens: Option<Retained<NSArray<AnyObject>>> = unsafe { msg_send![cls, screens] };
+            let Some(screens) = screens else {
+                return map;
+            };
+            let key = NSString::from_str("NSScreenNumber");
+            let count = screens.count();
+            for i in 0..count {
+                let screen = screens.objectAtIndex(i);
+                // SAFETY: `deviceDescription` returns `NSDictionary*`, queried for `NSScreenNumber`.
+                let desc: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*screen, deviceDescription] };
+                let Some(desc) = desc else {
+                    continue;
+                };
+                // SAFETY: `objectForKey:` accepts `NSString*` and returns nullable `NSNumber*`.
+                let num: Option<Retained<AnyObject>> =
+                    unsafe { msg_send![&*desc, objectForKey: &*key] };
+                let Some(num) = num else {
+                    continue;
+                };
+                // SAFETY: guard with `respondsToSelector:` before calling `unsignedIntValue`.
+                let has_uint: bool =
+                    unsafe { msg_send![&*num, respondsToSelector: sel!(unsignedIntValue)] };
+                if !has_uint {
+                    continue;
+                }
+                let display_id: u32 = unsafe { msg_send![&*num, unsignedIntValue] };
+                // SAFETY: `-[NSScreen frame]` returns `NSRect` (`CGRect`) on macOS.
+                let frame: CGRect = unsafe { msg_send![&*screen, frame] };
+                // SAFETY: `safeAreaInsets` exists on macOS 12+; guarded via `respondsToSelector:`.
+                let has_safe_area: bool =
+                    unsafe { msg_send![&*screen, respondsToSelector: sel!(safeAreaInsets)] };
+                let safe_top_pt = if has_safe_area {
+                    let insets: NSEdgeInsets = unsafe { msg_send![&*screen, safeAreaInsets] };
+                    insets.top.max(0.0)
+                } else {
+                    0.0
+                };
+                map.insert(
+                    display_id,
+                    ScreenSafeAreaMetrics {
+                        frame_height_pt: frame.size.height,
+                        safe_top_pt,
+                    },
+                );
+            }
+            map
+        });
+        if !queried.is_empty() {
+            let mut guard = safe_area_cache()
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            *guard = queried;
+        }
+    }
+
+    fn safe_area_snapshot() -> HashMap<u32, ScreenSafeAreaMetrics> {
+        safe_area_cache()
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
 
     /// Enumerates active CoreGraphics displays with both logical-point bounds and backing pixel
     /// sizes, sorted deterministically left-to-right, top-to-bottom.
     pub(super) fn enumerate_display_bounds() -> Vec<LocalDisplayBounds> {
+        refresh_screen_safe_area_cache();
+        let safe_areas = safe_area_snapshot();
         let mut display_count = 0_u32;
         if check_cg_status(unsafe { CGGetActiveDisplayList(0, ptr::null_mut(), &mut display_count) })
             .is_err()
@@ -603,7 +758,7 @@ mod imp {
                 "width",
             )
             .unwrap_or_else(|_| bounds.size.width.round().max(1.0) as u32);
-            let pixel_height = checked_dimension(
+            let raw_pixel_height = checked_dimension(
                 if mode_px_h == 0 {
                     CGDisplayPixelsHigh(display_id)
                 } else {
@@ -613,14 +768,26 @@ mod imp {
                 "height",
             )
             .unwrap_or_else(|_| bounds.size.height.round().max(1.0) as u32);
+            let logical_height = bounds.size.height.max(1.0);
+            let (ns_frame_h, safe_top_pt) = match safe_areas.get(&display_id) {
+                Some(m) => (Some(m.frame_height_pt), m.safe_top_pt),
+                None => (None, 0.0),
+            };
+            let (pixel_height, safe_top_inset_pt) = super::compute_usable_display_height(
+                logical_height,
+                raw_pixel_height,
+                ns_frame_h,
+                safe_top_pt,
+            );
             out.push(LocalDisplayBounds {
                 display_id,
                 origin_x: bounds.origin.x,
                 origin_y: bounds.origin.y,
                 logical_width: bounds.size.width.max(1.0),
-                logical_height: bounds.size.height.max(1.0),
+                logical_height,
                 pixel_width,
                 pixel_height,
+                safe_top_inset_pt,
                 is_primary: display_id == main_display,
                 os_monitor_index,
             });
@@ -642,6 +809,8 @@ mod imp {
     /// Returns an error when CoreGraphics reports a failure, a display cannot be queried, or the
     /// topology changes between the count query and the fetch.
     pub(super) fn enumerate() -> Result<Vec<LocalDisplay>, String> {
+        refresh_screen_safe_area_cache();
+        let safe_areas = safe_area_snapshot();
         let mut display_count = 0_u32;
         // SAFETY: a null list with max_displays == 0 asks CoreGraphics for the required count;
         // display_count is a valid output pointer.
@@ -671,7 +840,12 @@ mod imp {
             .into_iter()
             .enumerate()
             .map(|(os_monitor_index, display_id)| {
-                query_display_with_bounds(display_id, main_display, os_monitor_index)
+                query_display_with_bounds(
+                    display_id,
+                    main_display,
+                    os_monitor_index,
+                    safe_areas.get(&display_id).copied(),
+                )
             })
             .collect::<Result<Vec<_>, _>>()?;
         let bounds_list: Vec<LocalDisplayBounds> = queried
@@ -723,6 +897,7 @@ mod imp {
         display_id: u32,
         main_display: u32,
         os_monitor_index: usize,
+        safe_area: Option<ScreenSafeAreaMetrics>,
     ) -> Result<(LocalDisplayBounds, u16, u16), String> {
         let bounds = CGDisplayBounds(display_id);
         let mode = CGDisplayCopyDisplayMode(display_id).ok_or_else(|| {
@@ -787,15 +962,24 @@ mod imp {
             100
         };
 
+        let logical_height = bounds.size.height.max(1.0);
+        let (ns_frame_h, safe_top_pt) = match safe_area {
+            Some(m) => (Some(m.frame_height_pt), m.safe_top_pt),
+            None => (None, 0.0),
+        };
+        let (usable_height, safe_top_inset_pt) =
+            super::compute_usable_display_height(logical_height, height, ns_frame_h, safe_top_pt);
+
         Ok((
             LocalDisplayBounds {
                 display_id,
                 origin_x: bounds.origin.x,
                 origin_y: bounds.origin.y,
                 logical_width: bounds.size.width.max(1.0),
-                logical_height: bounds.size.height.max(1.0),
+                logical_height,
                 pixel_width: width,
-                pixel_height: height,
+                pixel_height: usable_height,
+                safe_top_inset_pt,
                 is_primary: display_id == main_display,
                 os_monitor_index,
             },
@@ -943,6 +1127,7 @@ mod tests {
             logical_height,
             pixel_width,
             pixel_height,
+            safe_top_inset_pt: 0.0,
             is_primary,
             os_monitor_index,
         }
@@ -1009,5 +1194,79 @@ mod tests {
         let ipos = super::compute_pixel_desktop_positions(&isolated);
         assert_eq!(ipos[0], (0, 0));
         assert_no_pixel_overlap(&isolated, &ipos);
+    }
+
+    #[test]
+    fn usable_display_height_subtracts_notch_idempotently_and_guards_invalid_values() {
+        // 14-inch MacBook Pro default scaled mode (3024x1964 -> 3024x1890, 37pt notch).
+        assert_eq!(
+            super::compute_usable_display_height(982.0, 1964, Some(982.0), 37.0),
+            (1890, 37.0)
+        );
+        // 16-inch MacBook Pro default scaled mode (3456x2234 -> 3456x2160, 37pt notch).
+        assert_eq!(
+            super::compute_usable_display_height(1117.0, 2234, Some(1117.0), 37.0),
+            (2160, 37.0)
+        );
+        // 14-inch MacBook Pro "More Space" mode (1169pt / 2338px, 44pt notch).
+        assert_eq!(
+            super::compute_usable_display_height(1169.0, 2338, Some(1169.0), 44.0),
+            (2250, 44.0)
+        );
+        // 13.6-inch MacBook Air native mode (832pt / 1664px, 32pt notch).
+        assert_eq!(
+            super::compute_usable_display_height(832.0, 1664, Some(832.0), 32.0),
+            (1600, 32.0)
+        );
+        // User-selected notch-free resolution (no double subtraction).
+        assert_eq!(
+            super::compute_usable_display_height(945.0, 1890, Some(945.0), 0.0),
+            (1890, 0.0)
+        );
+        // Compatibility mode where AppKit already shrank NSScreen.frame below the notch.
+        assert_eq!(
+            super::compute_usable_display_height(982.0, 1964, Some(945.0), 0.0),
+            (1890, 37.0)
+        );
+        // Ordinary external monitor without notch.
+        assert_eq!(
+            super::compute_usable_display_height(1080.0, 2160, Some(1080.0), 0.0),
+            (2160, 0.0)
+        );
+        // Safety guards: NaN, negative, excessive (>=25%), or resulting height < 480 px.
+        assert_eq!(
+            super::compute_usable_display_height(982.0, 1964, Some(982.0), f64::NAN),
+            (1964, 0.0)
+        );
+        assert_eq!(
+            super::compute_usable_display_height(982.0, 1964, Some(982.0), -12.0),
+            (1964, 0.0)
+        );
+        assert_eq!(
+            super::compute_usable_display_height(982.0, 1964, Some(982.0), 250.0),
+            (1964, 0.0)
+        );
+        assert_eq!(
+            super::compute_usable_display_height(600.0, 600, Some(600.0), 140.0),
+            (600, 0.0)
+        );
+    }
+
+    #[test]
+    fn pixel_desktop_positions_t_shape_with_notched_primary_keeps_top_monitors_flush() {
+        let baseline_primary = test_bounds(1, 0.0, 0.0, 1512.0, 982.0, 3024, 1964, true, 0);
+        let mut notched_primary = test_bounds(1, 0.0, 0.0, 1512.0, 982.0, 3024, 1890, true, 0);
+        notched_primary.safe_top_inset_pt = 37.0;
+        let top_left = test_bounds(2, -1216.0, -1080.0, 1920.0, 1080.0, 3840, 2160, false, 1);
+        let top_right = test_bounds(3, 704.0, -1080.0, 1920.0, 1080.0, 3840, 2160, false, 2);
+
+        let baseline_pos =
+            super::compute_pixel_desktop_positions(&[baseline_primary, top_left.clone(), top_right.clone()]);
+        let bounds = vec![notched_primary, top_left, top_right];
+        let pos = super::compute_pixel_desktop_positions(&bounds);
+        assert_eq!(pos, vec![(0, 0), (-2432, -2160), (1408, -2160)]);
+        assert_eq!(pos[2].0, pos[1].0 + 3840);
+        assert_eq!(pos, baseline_pos);
+        assert_no_pixel_overlap(&bounds, &pos);
     }
 }
